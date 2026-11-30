@@ -4,8 +4,13 @@
     "outDir": "./dist",
     "types": ["mocha", "node"]
   },
-  "include": ["src", "test", "test/**/*.json"],
+  "include": ["src", "test", "test/**/*.json", "scripts"],
   "exclude": ["node_modules", "dist"],
+  "references": [
+    {
+      "path": "../filecoin-encryption-envelope/tsconfig.json"
+    }
+  ],
   "typedocOptions": {
     "entryPointStrategy": "resolve",
     "entryPoints": ["src/index.ts"]

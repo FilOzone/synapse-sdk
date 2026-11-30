@@ -9,6 +9,74 @@ If you are coming from an earlier version of any of the Synapse packages, you wi
 
 ---
 
+## synapse-core 0.11.0
+
+This release reports SP deletion hashes as `txHash`, moves the addPieces fit helpers to `/utils`, batches `createPieceBatcher` pulls, and moves the epoch helpers to bigint. synapse-react 0.6.0 includes the deletion change.
+
+### Action: Read `txHash` from piece deletions
+
+`deletePieces()`, `schedulePieceDeletions()`, and the deprecated `deletePiece()` and `schedulePieceDeletion()` in `@filoz/synapse-core/sp` return `{ txHash, dataSetId, pieceIds }` instead of `{ hash }`. Wait for the result with the new `waitForDeletePieces()`, which follows replace-by-fee replacements and confirms the removal was scheduled:
+
+```ts
+import * as SP from '@filoz/synapse-core/sp'
+
+// Before
+const { hash } = await SP.schedulePieceDeletions(client, options)
+await waitForTransactionReceipt(client, { hash })
+
+// After
+const result = await SP.schedulePieceDeletions(client, options)
+const { pieceIds, confirmedTxHash } = await SP.waitForDeletePieces({ client, ...result })
+```
+
+`StorageContext.deletePieces()` and `deletePiece()` in synapse-sdk still return the transaction hash and need no change.
+
+### Action: Update `useDeletePiece` result handling
+
+`useDeletePiece()` in synapse-react now resolves with `SP.waitForDeletePieces.OutputType` (`{ txHash, confirmedTxHash?, replacement?, dataSetId, pieceIds }`) instead of a viem `TransactionReceipt`. Read the confirmed hash from `confirmedTxHash`, and fetch the receipt with viem if you need its other fields.
+
+### Action: Import addPieces fit helpers from `/utils`
+
+The addPieces fit helpers moved from `@filoz/synapse-core/sp` to `@filoz/synapse-core/utils`, with the same names and behaviour: `addPiecesFits`, `checkAddPiecesFit`, `maxFittingPieces`, `assertAddPiecesFit`, `assertPieceValid`, `assertPieceCidSize`, `estimateAddPiecesCalldataSize`, and the `Limiter`, `LimiterOptions`, `LimiterPiece` and `AddPiecesFitResult` types.
+
+```ts
+// Before
+import { addPiecesFits, assertAddPiecesFit } from '@filoz/synapse-core/sp'
+
+// After
+import { addPiecesFits, assertAddPiecesFit } from '@filoz/synapse-core/utils'
+```
+
+### Action: Review `concurrency` in `createPieceBatcher`
+
+`createPieceBatcher` now sends pulls in batched requests of up to 10 pieces. Its `concurrency` option used to cap pulls per piece and now caps pull requests, so the same value allows up to ten times as many pieces in flight. `upload` transfers share the same limit and still take one slot per piece.
+
+### Action: Use bigint epochs with the epoch helpers
+
+The epoch helpers in `@filoz/synapse-core/utils` now use `bigint` epochs instead of `number`:
+
+- `epochToDate` and `calculateLastProofDate` take `bigint` epochs. `epochToDate` returns `Date | null`: `null` when the date is past the `Date` range, including the `maxUint256` runway sentinel.
+- `dateToEpoch` returns a `bigint`.
+- `timeUntilEpoch` takes `bigint` epochs and returns `epochs` as a `bigint`; `seconds`, `minutes`, `hours` and `days` stay `number`.
+
+Drop any `Number(...)` conversion and handle `null`.
+
+```ts
+// Before
+const due = epochToDate(Number(epoch), chain.genesisTimestamp) // Date
+const last = calculateLastProofDate(Number(nextChallengeEpoch), Number(maxProvingPeriod), chain.genesisTimestamp)
+const { hours } = timeUntilEpoch(Number(futureEpoch), Number(currentEpoch))
+
+// After
+const due = epochToDate(epoch, chain.genesisTimestamp) // Date | null
+const last = calculateLastProofDate(nextChallengeEpoch, maxProvingPeriod, chain.genesisTimestamp)
+const { hours } = timeUntilEpoch(futureEpoch, currentEpoch)
+```
+
+To show when an account runs out of funds, use the new `fundedUntilEpoch` and `fundedUntil` fields of `getAccountSummary` instead of converting `runwayInEpochs` yourself. A `null` `fundedUntil` with a positive `lockupRatePerEpoch` means the date is past the `Date` range, not that nothing is being spent.
+
+---
+
 ## synapse-core 0.10.0
 
 This release retains data sets and pieces whose provider no longer has an active PDP product, so they no longer block listings or downloads from healthy providers. synapse-react 0.5.0 includes the same change.
@@ -127,9 +195,9 @@ Batched secondary pulls sign their per-piece authorization separately from the e
 
 Newly added piece metadata is no longer stored in FWSS contract state, including additions to existing data sets. Upload and commit options still accept metadata, which is validated, signed, and emitted in `PieceAdded` events.
 
-`WarmStorageService.getPieceMetadata()` and `getPieceMetadataByKey()` were deprecated in 1.2.1 and are removed in 2.0.0. Read piece metadata from FWSS `PieceAdded` events or an indexer.
+`WarmStorageService.getPieceMetadata()` and `getPieceMetadataByKey()` were deprecated in 1.2.1 and are removed in 2.0.0. Piece metadata can no longer be read from chain. Fetch it from the [Filecoin API](https://api.filecoin.io/docs) instead: `GET /{network}/data-sets/{dataSetId}/pieces/{pieceId}` returns a piece with its `metadata`, and `GET /{network}/pieces` finds pieces by owner, PieceCID or provider. You can also decode FWSS `PieceAdded` events yourself.
 
-For React integrations using the updated core, each data set returned by `useDataSets()` now has a `pieces: Piece[]` array whose items have no `metadata` field. Update components that read `piece.metadata` to use event or indexer data. See the [core metadata migration](#action-replace-core-piece-metadata-reads) for the removed actions and replacement types.
+For React integrations using the updated core, each data set returned by `useDataSets()` now has a `pieces: Piece[]` array whose items have no `metadata` field. Update components that read `piece.metadata` to fetch it from the [Filecoin API](https://api.filecoin.io/docs). See the [core metadata migration](#action-replace-core-piece-metadata-reads) for the removed actions and replacement types.
 
 ---
 
@@ -207,6 +275,7 @@ Pass leaf counts directly to the new cost inputs. For custom rate calculations, 
 `validateAddPiecesBatch(count)` was removed from `@filoz/synapse-core/sp`. Use `assertAddPiecesFit()` with actual PieceCIDs and metadata:
 
 ```ts
+// From synapse-core 0.11.0, import from '@filoz/synapse-core/utils'
 import { assertAddPiecesFit } from '@filoz/synapse-core/sp'
 import { asChain } from '@filoz/synapse-core/chains'
 
@@ -253,7 +322,7 @@ const page = await getPieces(client, { dataSet, address, cursor })
 const pieces: Piece[] = page.items
 ```
 
-FWSS no longer persists piece metadata in contract state. Read it from FWSS `PieceAdded` events or an indexer. Upload and commit inputs continue to accept piece metadata for those events. Data-set metadata getters remain available.
+FWSS no longer persists piece metadata in contract state, so it can't be read from chain. Fetch it from the [Filecoin API](https://api.filecoin.io/docs), or decode FWSS `PieceAdded` events yourself. Upload and commit inputs continue to accept piece metadata for those events. Data-set metadata getters remain available.
 
 ---
 

@@ -29,16 +29,16 @@ import {
 } from '@filoz/synapse-core/pay'
 import { getDataSetLeafCounts } from '@filoz/synapse-core/pdp-verifier'
 import * as Piece from '@filoz/synapse-core/piece'
-import type { UploadPieceStreamingData } from '@filoz/synapse-core/sp'
+import type { Commit, UploadPieceStreamingData } from '@filoz/synapse-core/sp'
 import { getPDPProviderByAddress } from '@filoz/synapse-core/sp-registry'
-import { calculateUploadCosts } from '@filoz/synapse-core/utils'
+import { calculateUploadCosts, readAllBytes } from '@filoz/synapse-core/utils'
 import {
   getUploadCosts as coreGetUploadCosts,
   getDataSetsById,
   getPriceList,
   metadataMatches,
 } from '@filoz/synapse-core/warm-storage'
-import { type Address, type Hex, UserRejectedRequestError, zeroAddress } from 'viem'
+import { type Address, UserRejectedRequestError, zeroAddress } from 'viem'
 import { getBlockNumber } from 'viem/actions'
 import { CommitError, StoreError } from '../errors/storage.ts'
 import { SPRegistryService } from '../sp-registry/index.ts'
@@ -47,6 +47,7 @@ import type {
   CopyResult,
   CreateContextsOptions,
   DownloadOptions,
+  DownloadStreamOptions,
   EnhancedDataSetInfo,
   FailedAttempt,
   GetUploadCostsOptions,
@@ -146,6 +147,8 @@ export interface StorageManagerDownloadOptions extends DownloadOptions {
   providerAddress?: Address
 }
 
+export type StorageManagerDownloadStreamOptions = StorageManagerDownloadOptions & DownloadStreamOptions
+
 export interface StorageManagerOptions {
   /** The Synapse instance */
   synapse: Synapse
@@ -213,9 +216,9 @@ export class StorageManager {
    *
    * For manual control over providers, signing, or individual phases, use the
    * split operations API directly:
-   * createContexts() -> store() -> presignForCommit() -> pull() -> commit()
+   * createContexts() -> store() -> prepareCommit() -> pull() -> commit()
    *
-   * @param data - Raw bytes (Uint8Array) or ReadableStream to upload
+   * @param data - Raw bytes (Uint8Array), a ReadableStream, or an AsyncIterable<Uint8Array> (such as a Node.js `Readable`) to upload
    * @param options - Upload options including contexts, callbacks, and abort signal
    * @returns Upload result with pieceCid, copies, and completion status
    * @throws StoreError if primary store fails (before any data is committed)
@@ -255,7 +258,7 @@ export class StorageManager {
     // Pull to secondaries via SP-to-SP transfer
     let successfulSecondaries: StorageContext[] = []
     let pullFailures: FailedAttempt[] = []
-    let extraDataMap = new Map<StorageContext, Hex>()
+    let commitMap = new Map<StorageContext, Commit>()
 
     if (secondaries.length > 0) {
       const pullResult = await this._pullToSecondariesWithRetry(primary, secondaries, [storeResult.pieceCid], {
@@ -272,7 +275,7 @@ export class StorageManager {
       })
       successfulSecondaries = pullResult.successful
       pullFailures = pullResult.failedAttempts
-      extraDataMap = pullResult.extraDataMap
+      commitMap = pullResult.commitMap
     }
 
     // Commit on all providers in parallel
@@ -280,9 +283,9 @@ export class StorageManager {
       { ctx: primary, role: 'primary' as const },
       ...successfulSecondaries.map((ctx) => ({ ctx, role: 'secondary' as const })),
     ].map(async ({ ctx, role }) => {
+      const commit = commitMap.get(ctx)
       const result = await ctx.commit({
-        pieces: pieceInputs,
-        extraData: extraDataMap.get(ctx),
+        ...(commit == null ? { pieces: pieceInputs } : { commit }),
         signal: options?.signal,
         onSubmitted: (txHash) =>
           safeInvoke(options?.callbacks?.onPiecesAdded, txHash, ctx.provider.id, [{ pieceCid: storeResult.pieceCid }]),
@@ -730,12 +733,12 @@ export class StorageManager {
   ): Promise<{
     successful: StorageContext[]
     failedAttempts: FailedAttempt[]
-    extraDataMap: Map<StorageContext, Hex>
+    commitMap: Map<StorageContext, Commit>
   }> {
     const usedProviderIds = new Set<bigint>([primary.provider.id, ...secondaries.map((s) => s.provider.id)])
     const successful: StorageContext[] = []
     const failedAttempts: FailedAttempt[] = []
-    const extraDataMap = new Map<StorageContext, Hex>()
+    const commitMap = new Map<StorageContext, Commit>()
 
     for (let i = 0; i < secondaries.length; i++) {
       let currentSecondary = secondaries[i]
@@ -745,18 +748,17 @@ export class StorageManager {
       while (!succeeded && attempts < MAX_SECONDARY_ATTEMPTS) {
         throwIfAborted(options.signal)
         try {
-          // Pre-sign extraData so the same blob is reused for commit
-          let extraData: Hex | undefined
+          // Sign the commit first so the same signature authorizes the pull and the commit
+          let commit: Commit | undefined
           if (options.pieceInputs) {
-            extraData = await currentSecondary.presignForCommit(options.pieceInputs)
+            commit = await currentSecondary.prepareCommit(options.pieceInputs)
           }
 
           const providerId = currentSecondary.provider.id
           const pullResult = await currentSecondary.pull({
-            pieces: pieceCids,
+            ...(commit == null ? { pieces: pieceCids } : { commit }),
             from: (pieceCid) => primary.getPieceUrl(pieceCid),
             signal: options.signal,
-            extraData,
             onProgress: options.onProgress
               ? (cid, status) => safeInvoke(options.onProgress, providerId, cid, status)
               : undefined,
@@ -765,8 +767,8 @@ export class StorageManager {
           if (pullResult.status === 'complete') {
             succeeded = true
             successful.push(currentSecondary)
-            if (extraData) {
-              extraDataMap.set(currentSecondary, extraData)
+            if (commit) {
+              commitMap.set(currentSecondary, commit)
             }
 
             for (const pieceCid of pieceCids) {
@@ -832,17 +834,50 @@ export class StorageManager {
       }
     }
 
-    return { successful, failedAttempts, extraDataMap }
+    return { successful, failedAttempts, commitMap }
   }
 
   /**
    * Download data from storage
    * If context is provided, routes to context.download()
    * Otherwise performs SP-agnostic download
+   *
+   * Buffers the whole piece in memory. Use {@link downloadStream} for large pieces.
    */
   async download(options: StorageManagerDownloadOptions): Promise<Uint8Array> {
-    // Validate options - if context is provided, no other options should be set
+    return readAllBytes(await this._openDownload({ ...options, validate: true }, 'download'))
+  }
+
+  /**
+   * Download data from storage as a stream, with bounded memory use.
+   * If context is provided, routes to context.downloadStream()
+   * Otherwise performs SP-agnostic download
+   *
+   * The PieceCID is validated as the bytes flow through: if it doesn't match, the stream errors
+   * with a `DownloadPieceError` after the last chunk instead of closing. Treat the bytes as
+   * untrusted until the stream closes cleanly. Pass `validate: false` to opt out.
+   *
+   * @example
+   * ```ts
+   * const stream = await synapse.storage.downloadStream({ pieceCid })
+   * await stream.pipeTo(writable)
+   * ```
+   */
+  async downloadStream(options: StorageManagerDownloadStreamOptions): Promise<ReadableStream<Uint8Array>> {
+    return this._openDownload(options, 'downloadStream')
+  }
+
+  /**
+   * Shared implementation of {@link download} and {@link downloadStream}. `method` names the public
+   * method in error messages.
+   */
+  private async _openDownload(
+    options: StorageManagerDownloadStreamOptions,
+    method: 'download' | 'downloadStream'
+  ): Promise<ReadableStream<Uint8Array>> {
+    const { signal } = options
     if (options?.context != null) {
+      // If context is provided, no other options should be set
       const invalidOptions = []
       if (options.providerAddress !== undefined) invalidOptions.push('providerAddress')
       if (options.withCDN !== undefined) invalidOptions.push('withCDN')
@@ -850,61 +885,77 @@ export class StorageManager {
       if (invalidOptions.length > 0) {
         throw createError(
           'StorageManager',
-          'download',
+          method,
           `Cannot specify both 'context' and other options: ${invalidOptions.join(', ')}`
         )
       }
 
-      // Route to specific context
-      return await options.context.download({
+      return await options.context.downloadStream({
         pieceCid: options.pieceCid,
         withCDN: options.withCDN ?? this._withCDN,
+        validate: options.validate,
+        signal,
       })
     }
 
+    const { url, pieceCid } = await this._resolveDownloadUrl(options, method)
+    return options.validate === false
+      ? Piece.downloadStream({ url, validate: false, signal })
+      : Piece.downloadStream({ url, expectedPieceCid: pieceCid, signal })
+  }
+
+  /**
+   * Resolve the URL to download a piece from, either the given provider or any provider storing it.
+   */
+  private async _resolveDownloadUrl(
+    options: StorageManagerDownloadOptions,
+    method: 'download' | 'downloadStream'
+  ): Promise<{ url: string; pieceCid: PieceCID }> {
+    const { signal } = options
     const parsedPieceCID = Piece.tryFrom(options.pieceCid)
     if (parsedPieceCID == null) {
-      throw createError('StorageManager', 'download', `Invalid PieceCID: ${String(options.pieceCid)}`)
+      throw createError('StorageManager', method, `Invalid PieceCID: ${String(options.pieceCid)}`)
     }
-
-    const clientAddress = this._synapse.client.account.address
-    const withCDN = options.withCDN ?? this._withCDN
-    let pieceUrl: string
+    throwIfAborted(signal)
 
     if (options.providerAddress) {
       // Direct provider download
       const provider = await getPDPProviderByAddress(this._synapse.readClient, { address: options.providerAddress })
 
       if (provider == null) {
-        throw createError('StorageManager', 'download', `Provider ${options.providerAddress} not found`)
+        throw createError('StorageManager', method, `Provider ${options.providerAddress} not found`)
       }
-      pieceUrl = Piece.createPieceUrlPDP({ cid: parsedPieceCID.toString(), serviceURL: provider.pdp.serviceURL })
-    } else {
-      // Resolve piece URL from providers
-      try {
-        pieceUrl = await Piece.resolvePieceUrl({
-          client: this._synapse.readClient,
-          address: clientAddress,
-          pieceCid: parsedPieceCID,
-          resolvers: [
-            ...(withCDN ? [Piece.filbeamResolver] : []),
-            Piece.chainResolver,
-            Piece.providersResolver(this._defaultContexts?.map((context) => context.provider) ?? []),
-          ],
-        })
-      } catch (error) {
-        throw createError(
-          'StorageManager',
-          'download',
-          `All provider retrieval attempts failed and no additional retriever method was configured`,
-          error
-        )
+      return {
+        url: Piece.createPieceUrlPDP({ cid: parsedPieceCID.toString(), serviceURL: provider.pdp.serviceURL }),
+        pieceCid: parsedPieceCID,
       }
     }
-    return Piece.downloadAndValidate({
-      expectedPieceCid: parsedPieceCID,
-      url: pieceUrl,
-    })
+
+    // Resolve piece URL from providers
+    const withCDN = options.withCDN ?? this._withCDN
+    try {
+      const url = await Piece.resolvePieceUrl({
+        client: this._synapse.readClient,
+        address: this._synapse.client.account.address,
+        pieceCid: parsedPieceCID,
+        signal,
+        resolvers: [
+          ...(withCDN ? [Piece.filbeamResolver] : []),
+          Piece.chainResolver,
+          Piece.providersResolver(this._defaultContexts?.map((context) => context.provider) ?? []),
+        ],
+      })
+      return { url, pieceCid: parsedPieceCID }
+    } catch (error) {
+      // An abort is the caller giving up, not a provider failure: surface it as is.
+      throwIfAborted(signal)
+      throw createError(
+        'StorageManager',
+        method,
+        `All provider retrieval attempts failed and no additional retriever method was configured`,
+        error
+      )
+    }
   }
 
   /**
@@ -912,8 +963,9 @@ export class StorageManager {
    *
    * Wraps the synapse-core `getUploadCosts()` function, automatically injecting
    * the client address. No StorageContext is needed. For an existing data set,
-   * pass its current PDP leaf count, lifecycle reserve balance, and any pending one-time
-   * payments. {@link prepare} reads that state automatically from its contexts.
+   * pass its `dataSetId` and its state is read on-chain. {@link prepare} reads
+   * that state automatically from its contexts. The result's `account` holds the
+   * available funds, debt and runway used to price the deposit.
    *
    * @param options - Upload cost options (clientAddress auto-injected)
    * @returns Upload costs including rate, deposit needed, and readiness
@@ -1057,7 +1109,7 @@ export class StorageManager {
       }
     })
 
-    return calculateUploadCosts({
+    const costs = calculateUploadCosts({
       contexts: resolvedContexts,
       priceList,
       account: {
@@ -1070,6 +1122,11 @@ export class StorageManager {
       extraRunwayEpochs: options.extraRunwayEpochs,
       bufferEpochs: options.bufferEpochs,
     })
+
+    return {
+      ...costs,
+      account: { availableFunds, debt, runwayInEpochs },
+    }
   }
 
   /**

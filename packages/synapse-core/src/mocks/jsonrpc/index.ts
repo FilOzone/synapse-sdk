@@ -50,6 +50,25 @@ function encodeMockRevertData(error: unknown): Hex {
   return `0x08c379a0${encodeAbiParameters([{ type: 'string' }], [error.message]).slice(2)}`
 }
 
+/**
+ * Throw from a mock RPC method to answer with this JSON-RPC error as is, instead of a contract revert.
+ *
+ * @example
+ * ```ts
+ * eth_getBlockByNumber: () => {
+ *   throw new MockRpcError(12, 'requested epoch was a null round (280)')
+ * }
+ * ```
+ */
+export class MockRpcError extends Error {
+  readonly code: number
+  constructor(code: number, message: string) {
+    super(message)
+    this.name = 'MockRpcError'
+    this.code = code
+  }
+}
+
 function jsonrpcHandler(item: RpcRequest, options?: JSONRPCOptions): RpcResponse {
   const { id } = item
   try {
@@ -61,6 +80,9 @@ function jsonrpcHandler(item: RpcRequest, options?: JSONRPCOptions): RpcResponse
   } catch (error) {
     if (options?.debug) {
       console.error(error)
+    }
+    if (error instanceof MockRpcError) {
+      return { jsonrpc: '2.0', error: { code: error.code, message: error.message }, id: id ?? 1 }
     }
     return {
       jsonrpc: '2.0',
@@ -130,7 +152,7 @@ function handler(body: RpcRequest, options: JSONRPCOptions) {
       if (!options.eth_blockNumber) {
         throw new Error('eth_blockNumber is not defined')
       }
-      return options.eth_blockNumber
+      return typeof options.eth_blockNumber === 'function' ? options.eth_blockNumber() : options.eth_blockNumber
     }
     case 'eth_accounts':
       if (!options.eth_accounts) {
@@ -178,6 +200,12 @@ function handler(body: RpcRequest, options: JSONRPCOptions) {
         throw new Error('eth_getBlockByNumber is not defined')
       }
       return options.eth_getBlockByNumber(params)
+    }
+    case 'eth_getLogs': {
+      if (!options.eth_getLogs) {
+        throw new Error('eth_getLogs is not defined')
+      }
+      return options.eth_getLogs(params)
     }
     case 'eth_gasPrice': {
       if (!options.eth_gasPrice) {
@@ -394,6 +422,7 @@ export const presets = {
     },
     eth_getTransactionCount: () => '0x1',
     eth_gasPrice: () => '0x09184e72a000',
+    eth_getLogs: () => [],
     eth_maxPriorityFeePerGas: () => '0x5f5e100',
     eth_sendRawTransaction: (args) => keccak256(args[0]),
     warmStorage: {

@@ -19,7 +19,7 @@ Encrypted bytes may be publicly retrievable; reading their contents requires the
 
 ## Before you start
 
-This example uses **Node.js 24** and a dedicated owner account on **Calibration**. You'll need test FIL for transaction fees and test USDFC for storage; the [SDK setup guide](/getting-started/#prerequisites) links to both faucets. An upload session key [cannot derive the owner's encryption keys](/developer-guides/encryption/share-encrypted-data/#share-a-keyspace-or-scope-with-a-session-key).
+This example uses **Node.js 24** and a dedicated owner account on **Calibration**. You'll need test FIL for transaction fees and test USDFC for storage; the [SDK setup guide](/getting-started/#prerequisites) links to both faucets. An upload session key [cannot derive the owner's encryption keys](/developer-guides/encryption/share-encrypted-data/#share-a-group-key-or-group-with-a-session-key).
 
 Add `@filoz/keysmith`, `filecoin-encryption-envelope` and the CAR and UnixFS packages used for [the upload format](#the-upload-format) alongside your existing SDK dependencies. The setup below includes the tested versions and a required security override.
 
@@ -34,7 +34,7 @@ The example buffers a small file, its packed and encrypted bytes, and the decryp
 
 The setup commands use a POSIX shell, available on macOS, Linux, and Windows through WSL.
 
-Create an ESM project and install the packages. The override selects a [security-fixed version of Zod](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5), a validation dependency:
+Create an ESM project and install the packages:
 
 ```sh
 mkdir filecoin-encryption
@@ -42,7 +42,7 @@ cd filecoin-encryption
 npm init -y
 npm pkg set type=module
 npm pkg set overrides.zod=4.6.6
-npm install @filoz/synapse-sdk@2.0.2 @filoz/keysmith@0.1.0 filecoin-encryption-envelope@0.1.0 viem@2.55.19 \
+npm install @filoz/synapse-sdk@2.0.2 @filoz/keysmith@0.2.0 filecoin-encryption-envelope@0.1.0 viem@2.55.19 \
   @ipld/car@5.4.7 @ipld/dag-pb@4.1.7 ipfs-unixfs-importer@16.1.5 ipfs-unixfs-exporter@15.0.4 multiformats@14.0.5
 printf '.env\nnode_modules/\n' > .gitignore
 ```
@@ -91,9 +91,9 @@ Note: once encrypted, the inner car is treated as a single entry to fetch all or
 
 ## Encrypt, upload, and decrypt
 
-Save the following as `encrypt-file.ts`. Keysmith creates a keyspace for the encryption keys and uses the `documents` scope within it. A fresh salt derives a unique key for this file.
+Save the following as `encrypt-file.ts`. Keysmith creates a group key for the encryption keys and uses the `documents` group within it. A fresh salt derives a unique key for this file.
 
-Keep the generated recovery labels in the envelope and record the keyspace identifier and commitment in the data set metadata. The example does both, and packs the file [CAR-in-CAR](#the-upload-format). No encryption keys are written on-chain.
+Keep the generated recovery labels in the envelope and record the group key id and commitment in the data set metadata. The example does both, and packs the file [CAR-in-CAR](#the-upload-format). No encryption keys are written on-chain.
 
 ```ts twoslash title="encrypt-file.ts"
 // @types: node
@@ -122,12 +122,13 @@ const synapse = Synapse.create({
 const original = new Uint8Array(await readFile('sample.txt'))
 
 // 1. Derive the encryption key and public envelope metadata.
-const ref = { owner: account.address, keyspace: Keysmith.newKeyspace() }
-const { kk: keyspaceKey, commitment, descriptor } = await Keysmith.keyspaceKeys(account, ref)
-const target = Keysmith.writeTarget(descriptor, keyspaceKey, 'documents')
+const ref = { owner: account.address, groupKeyId: Keysmith.newGroupKeyId() }
+// Optionally add { password } so a phished signature alone cannot derive the key.
+const { groupKey, commitment, descriptor } = await Keysmith.deriveGroupKey(account, ref)
+const target = Keysmith.writeTarget(descriptor, groupKey, 'documents')
 const salt = Keysmith.newSalt()
 const key = Keysmith.pieceKey(target.key, salt)
-const appMetadata = Keysmith.pieceMetadata(target.ref, { salt, scope: target.scope })
+const appMetadata = Keysmith.pieceMetadata(target.ref, { salt, group: target.group })
 
 // 2. Pack and encrypt before preparing storage or uploading bytes: inner CAR, envelope, outer CAR.
 const inner = await toCar(original, 'sample.txt')
@@ -138,10 +139,7 @@ const envelope = await through(inner, fee.encrypt({
   contentType: 'application/vnd.ipld.car',
 }))
 const piece = await toCar(envelope)
-const metadata = {
-  'foc/ks': ref.keyspace,
-  'foc/kc': commitment,
-}
+const metadata = Keysmith.dataSetMetadata(ref, commitment)
 const contexts = await synapse.storage.createContexts({ metadata })
 const preparation = await synapse.storage.prepare({
   context: contexts,
@@ -159,7 +157,7 @@ if (!result.complete) {
 
 // 4. Download, unpack, fully decrypt, and compare before saving the restored file.
 const downloaded = await synapse.storage.download({ pieceCid: result.pieceCid })
-const decrypted = await through(await fromCar(downloaded), fee.decrypt(Keysmith.keyResolver(keyspaceKey, descriptor)))
+const decrypted = await through(await fromCar(downloaded), fee.decrypt(Keysmith.keyResolver(groupKey, descriptor)))
 const restored = await fromCar(decrypted)
 deepStrictEqual(restored, original)
 await writeFile('restored.txt', restored)
@@ -269,12 +267,13 @@ node --env-file=.env encrypt-file.ts
 
 Success prints a PieceCID, the replica data set IDs, and a verification message. `restored.txt` matches `sample.txt` byte for byte. Because the piece is CAR-in-CAR, `filecoin-pin decrypt` also opens it with the same account. Keep the PieceCID and data set IDs to retrieve this upload later.
 
-Each run creates a new keyspace and new data sets. In an application, read and reuse existing data set metadata when adding files to that keyspace. Generate a fresh salt and piece key for every encryption attempt.
+Each run creates a new group key and new data sets. In an application, read and reuse existing data set metadata when adding files to that group key. Generate a fresh salt and piece key for every encryption attempt.
 
 ## If the example fails
 
 - **Funding or approval fails:** check the test account's FIL and USDFC balances using the [payment guide](/developer-guides/payments/payment-operations/).
 - **Only some copies succeed:** those copies are already stored and billed. Inspect the [upload result](/developer-guides/storage/upload-pipeline/#when-upload-returns) before retrying.
-- **Decryption fails:** check that the key and envelope belong to the same keyspace, and that the piece was unpacked with `fromCar()` before decrypting. Modified or truncated encrypted data also fails authentication; do not use partial output.
+- **The key does not match the recorded commitment:** if the group key was created with a `password`, pass the same password again. See [Protect a group key with a password](/developer-guides/encryption/keysmith-encryption-keys/#protect-a-group-key-with-a-password).
+- **Decryption fails:** check that the key and envelope belong to the same group key, and that the piece was unpacked with `fromCar()` before decrypting. Modified or truncated encrypted data also fails authentication; do not use partial output.
 
 For recovery, sharing, and storage permissions, see [Keys and sharing](/developer-guides/encryption/keysmith-encryption-keys/).

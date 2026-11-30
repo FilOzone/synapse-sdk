@@ -4,6 +4,7 @@ import { SIZE_CONSTANTS } from '../utils/constants.ts'
 import { decodePDPError } from '../utils/decode-pdp-errors.ts'
 import type { MetadataObject } from '../utils/metadata.ts'
 import { isSynapseError, SynapseError } from './base.ts'
+import { ProviderError, type ProviderErrorOptions } from './provider.ts'
 
 export class LocationHeaderError extends SynapseError {
   override name: 'LocationHeaderError' = 'LocationHeaderError'
@@ -17,14 +18,11 @@ export class LocationHeaderError extends SynapseError {
   }
 }
 
-export class CreateDataSetError extends SynapseError {
+export class CreateDataSetError extends ProviderError {
   override name: 'CreateDataSetError' = 'CreateDataSetError'
 
-  constructor(error: string) {
-    const decodedError = decodePDPError(error)
-    super(`Failed to create data set.`, {
-      details: decodedError,
-    })
+  constructor(error: string, options?: ProviderErrorOptions) {
+    super(`Failed to create data set.`, decodePDPError(error), options)
   }
 
   static override is(value: unknown): value is CreateDataSetError {
@@ -32,13 +30,18 @@ export class CreateDataSetError extends SynapseError {
   }
 }
 
-export class GetDataSetError extends SynapseError {
+export class GetDataSetError extends ProviderError {
   override name: 'GetDataSetError' = 'GetDataSetError'
 
-  constructor(error: string) {
-    super(error ? 'Failed to get data set.' : 'Data set not found.', {
-      details: error ? decodePDPError(error) : undefined,
-    })
+  constructor(error: string, options: ProviderErrorOptions = {}) {
+    // Without a status, an empty body is the legacy signal for "not found".
+    const notFound = options.status === 404 || (options.status === undefined && !error)
+    super(
+      notFound ? 'Data set not found.' : 'Failed to get data set.',
+      error ? decodePDPError(error) : undefined,
+      options
+    )
+    this.notFound = notFound
   }
 
   static override is(value: unknown): value is GetDataSetError {
@@ -46,29 +49,42 @@ export class GetDataSetError extends SynapseError {
   }
 }
 
-export class PostPieceError extends SynapseError {
-  override name: 'PostPieceError' = 'PostPieceError'
+export class PostPieceError extends ProviderError {
+  override name: 'PostPieceError' | 'FinalizeUploadError' = 'PostPieceError'
+  /** The short message, overridden by subclasses for the step that failed. */
+  protected static summary = 'Failed to create upload session.'
 
-  constructor(error: string) {
-    const decodedError = decodePDPError(error)
-    super(`Failed to create upload session.`, {
-      details: decodedError,
-    })
+  constructor(error: string, options?: ProviderErrorOptions) {
+    super(new.target.summary, decodePDPError(error), options)
   }
 
+  /** Check if a value is a {@link PostPieceError}, including a {@link FinalizeUploadError}. */
   static override is(value: unknown): value is PostPieceError {
-    return isSynapseError(value) && value.name === 'PostPieceError'
+    return isSynapseError(value) && (value.name === 'PostPieceError' || value.name === 'FinalizeUploadError')
   }
 }
 
-export class UploadPieceError extends SynapseError {
+/**
+ * Finalizing a streaming upload (`POST /pdp/piece/uploads/{uuid}`) failed.
+ *
+ * Unlike a failure to create the upload session, the bytes were already sent to the provider, so
+ * the problem is the PieceCID or how the provider processed the upload. Extends {@link PostPieceError},
+ * which streaming uploads threw for this step before.
+ */
+export class FinalizeUploadError extends PostPieceError {
+  override name: 'FinalizeUploadError' = 'FinalizeUploadError'
+  protected static override summary = 'Failed to finalize upload.'
+
+  static override is(value: unknown): value is FinalizeUploadError {
+    return isSynapseError(value) && value.name === 'FinalizeUploadError'
+  }
+}
+
+export class UploadPieceError extends ProviderError {
   override name: 'UploadPieceError' = 'UploadPieceError'
 
-  constructor(error: string) {
-    const decodedError = decodePDPError(error)
-    super(`Failed to upload piece.`, {
-      details: decodedError,
-    })
+  constructor(error: string, options?: ProviderErrorOptions) {
+    super(`Failed to upload piece.`, decodePDPError(error), options)
   }
 
   static override is(value: unknown): value is UploadPieceError {
@@ -76,14 +92,36 @@ export class UploadPieceError extends SynapseError {
   }
 }
 
-export class FindPieceError extends SynapseError {
-  override name: 'FindPieceError' = 'FindPieceError'
+export class UploadRedirectError extends SynapseError {
+  override name: 'UploadRedirectError' = 'UploadRedirectError'
 
-  constructor(error: string) {
-    const decodedError = decodePDPError(error)
-    super(`Failed to find piece.`, {
-      details: decodedError,
+  constructor(url: string, cause: Error) {
+    super(`The storage provider redirected the upload at ${url}; its registered serviceURL may be out of date.`, {
+      cause,
     })
+  }
+
+  static override is(value: unknown): value is UploadRedirectError {
+    return isSynapseError(value) && value.name === 'UploadRedirectError'
+  }
+}
+
+export interface FindPieceErrorOptions extends ProviderErrorOptions {
+  /** Whether the provider answered that it does not have the piece, or not yet. Defaults to `status === 404`. */
+  notFound?: boolean
+}
+
+export class FindPieceError extends ProviderError {
+  override name: 'FindPieceError' = 'FindPieceError'
+  /**
+   * `true` when the provider answered that it does not have the piece (404) or is still
+   * processing it (202). `false` for other failures, such as a 5xx response or a timeout.
+   */
+  declare notFound: boolean
+
+  constructor(error: string, options: FindPieceErrorOptions = {}) {
+    super(`Failed to find piece.`, decodePDPError(error), options)
+    this.notFound = options.notFound ?? options.status === 404
   }
 
   static override is(value: unknown): value is FindPieceError {
@@ -91,14 +129,11 @@ export class FindPieceError extends SynapseError {
   }
 }
 
-export class AddPiecesError extends SynapseError {
+export class AddPiecesError extends ProviderError {
   override name: 'AddPiecesError' = 'AddPiecesError'
 
-  constructor(error: string) {
-    const decodedError = decodePDPError(error)
-    super(`Failed to add pieces.`, {
-      details: decodedError,
-    })
+  constructor(error: string, options?: ProviderErrorOptions) {
+    super(`Failed to add pieces.`, decodePDPError(error), options)
   }
 
   static override is(value: unknown): value is AddPiecesError {
@@ -170,14 +205,11 @@ export class TransactionNotAppliedError extends SynapseError {
   }
 }
 
-export class DeletePieceError extends SynapseError {
+export class DeletePieceError extends ProviderError {
   override name: 'DeletePieceError' = 'DeletePieceError'
 
-  constructor(error: string) {
-    const decodedError = decodePDPError(error)
-    super(`Failed to delete piece.`, {
-      details: decodedError,
-    })
+  constructor(error: string, options?: ProviderErrorOptions) {
+    super(`Failed to delete piece.`, decodePDPError(error), options)
   }
 
   static override is(value: unknown): value is DeletePieceError {
@@ -185,14 +217,11 @@ export class DeletePieceError extends SynapseError {
   }
 }
 
-export class TerminateServiceError extends SynapseError {
+export class TerminateServiceError extends ProviderError {
   override name: 'TerminateServiceError' = 'TerminateServiceError'
 
-  constructor(error: string) {
-    const decodedError = decodePDPError(error)
-    super(`Failed to request data set termination.`, {
-      details: decodedError,
-    })
+  constructor(error: string, options?: ProviderErrorOptions) {
+    super(`Failed to request data set termination.`, decodePDPError(error), options)
   }
 
   static override is(value: unknown): value is TerminateServiceError {
@@ -246,14 +275,11 @@ export class TerminateServiceNotSupportedError extends SynapseError {
   }
 }
 
-export class WaitForTerminateServiceError extends SynapseError {
+export class WaitForTerminateServiceError extends ProviderError {
   override name: 'WaitForTerminateServiceError' = 'WaitForTerminateServiceError'
 
-  constructor(error: string) {
-    const decodedError = decodePDPError(error)
-    super(`Failed to wait for data set termination.`, {
-      details: decodedError,
-    })
+  constructor(error: string, options?: ProviderErrorOptions) {
+    super(`Failed to wait for data set termination.`, decodePDPError(error), options)
   }
 
   static override is(value: unknown): value is WaitForTerminateServiceError {
@@ -306,13 +332,43 @@ export class InvalidUploadSizeError extends SynapseError {
   }
 }
 
-export class DownloadPieceError extends SynapseError {
-  override name: 'DownloadPieceError' = 'DownloadPieceError'
+/**
+ * Why a piece download failed.
+ *
+ * - `http`: the provider answered with a non-2xx status. See {@link DownloadPieceError.status}.
+ * - `empty`: the response had no body, or an empty one.
+ * - `size`: the body is larger than the size encoded in the expected PieceCID.
+ * - `mismatch`: the bytes hash to a different PieceCID.
+ *
+ * `empty`, `size` and `mismatch` are verification failures: the provider served bytes that are not the piece.
+ */
+export type DownloadPieceErrorReason = 'http' | 'empty' | 'size' | 'mismatch'
 
-  constructor(error: string) {
-    super(`Failed to download piece.`, {
-      details: error,
-    })
+export interface DownloadPieceErrorOptions extends ProviderErrorOptions {
+  /** Why the download failed. Defaults to `http` when `status` is set. */
+  reason?: DownloadPieceErrorReason
+}
+
+export class DownloadPieceError extends ProviderError {
+  override name: 'DownloadPieceError' = 'DownloadPieceError'
+  /** Why the download failed. `undefined` when the error was created without a reason or status. */
+  reason?: DownloadPieceErrorReason
+
+  constructor(error: string, options: DownloadPieceErrorOptions = {}) {
+    super(`Failed to download piece.`, error, options)
+    this.reason = options.reason ?? (options.status === undefined ? undefined : 'http')
+  }
+
+  /** `true` when the provider served bytes that do not match the expected PieceCID (`empty`, `size` or `mismatch`). */
+  get verificationFailed(): boolean {
+    return this.reason === 'empty' || this.reason === 'size' || this.reason === 'mismatch'
+  }
+
+  override toJSON(): Record<string, unknown> {
+    return {
+      ...super.toJSON(),
+      ...(this.reason === undefined ? {} : { reason: this.reason }),
+    }
   }
 
   static override is(value: unknown): value is DownloadPieceError {

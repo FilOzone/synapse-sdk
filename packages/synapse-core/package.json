@@ -1,6 +1,6 @@
 {
   "name": "@filoz/synapse-core",
-  "version": "0.10.3",
+  "version": "0.11.1",
   "description": "JavaScript Standard Library for Filecoin Onchain Cloud",
   "repository": {
     "type": "git",
@@ -175,79 +175,22 @@
   ],
   "scripts": {
     "generate-abi": "wagmi generate",
-    "build": "wireit",
-    "test": "wireit",
-    "test:node": "wireit",
-    "test:browser": "wireit",
-    "lint": "wireit",
+    "build": "tsc --build",
+    "test": "pnpm run test:node && pnpm run test:browser",
+    "test:node": "playwright-test \"test/**/*.test.ts\" \"test/csp.node.ts\" \"test/upload-streaming.node.ts\" --mode node",
+    "test:browser": "playwright-test \"test/**/*.test.ts\" --assets ./test/mocks",
+    "lint": "biome check .",
     "lint:fix": "biome check --fix .",
     "update:msw": "pnpx msw init test/mocks/ --save"
   },
-  "wireit": {
-    "build": {
-      "command": "tsc --build --pretty",
-      "clean": "if-file-deleted",
-      "files": [
-        "src/**/*.ts",
-        "test/**/*.ts",
-        "tsconfig.json"
-      ],
-      "output": [
-        "dist/**"
-      ]
-    },
-    "test": {
-      "command": "pnpm run test:node && pnpm run test:browser",
-      "files": [
-        "src/**/*.ts",
-        "test/**/*.ts"
-      ],
-      "output": [],
-      "dependencies": [
-        "lint"
-      ]
-    },
-    "test:node": {
-      "command": "playwright-test \"test/**/*.test.ts\" \"test/csp.node.ts\" --mode node",
-      "dependencies": [
-        "build"
-      ],
-      "files": [
-        "src/**/*.ts",
-        "test/**/*.ts"
-      ],
-      "output": []
-    },
-    "test:browser": {
-      "command": "playwright-test \"test/**/*.test.ts\" --assets ./test/mocks",
-      "files": [
-        "src/**/*.ts",
-        "test/**/*.ts"
-      ],
-      "output": []
-    },
-    "lint": {
-      "command": "biome check .",
-      "files": [
-        "src/**/*.ts",
-        "test/**/*.ts",
-        "../../biome.json"
-      ],
-      "output": [],
-      "dependencies": [
-        "build"
-      ]
-    }
-  },
   "dependencies": {
-    "@hugomrdias/commp-wasm": "0.1.4",
-    "dnum": "2.17.0",
+    "@hugomrdias/commp-wasm": "0.1.5",
+    "dnum": "2.18.1",
     "iso-web": "catalog:",
     "multiformats": "14.0.5",
     "ox": "catalog:",
     "p-locate": "7.0.0",
     "p-some": "7.0.0",
-    "sync-multihash-sha2": "1.0.0",
     "zod": "catalog:"
   },
   "devDependencies": {
@@ -256,14 +199,14 @@
     "@types/chai": "5.2.3",
     "@types/mocha": "catalog:",
     "@types/node": "catalog:",
-    "@wagmi/cli": "^2.7.0",
+    "@wagmi/cli": "^2.10.1",
     "abitype": "catalog:",
     "assert": "^2.1.0",
-    "chai": "6.2.2",
+    "chai": "6.3.0",
     "mocha": "catalog:",
     "msw": "catalog:",
     "playwright-test": "^15.0.1",
-    "type-fest": "^5.7.0",
+    "type-fest": "^5.10.0",
     "typescript": "catalog:",
     "viem": "catalog:"
   },
@@ -276,6 +219,6 @@
     ]
   },
   "peerDependencies": {
-    "viem": "2.x"
+    "viem": "^2.58.0"
   }
 }

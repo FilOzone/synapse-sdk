@@ -16,27 +16,41 @@ import {
 describe('Epoch Utilities', () => {
   describe('epochToDate', () => {
     it('should convert epoch 0 to genesis timestamp for mainnet', () => {
-      const date = epochToDate(0, mainnet.genesisTimestamp)
-      assert.equal(date.getTime(), mainnet.genesisTimestamp * 1000)
+      const date = epochToDate(0n, mainnet.genesisTimestamp)
+      assert.equal(date?.getTime(), mainnet.genesisTimestamp * 1000)
     })
 
     it('should convert epoch 0 to genesis timestamp for calibration', () => {
-      const date = epochToDate(0, calibration.genesisTimestamp)
-      assert.equal(date.getTime(), calibration.genesisTimestamp * 1000)
+      const date = epochToDate(0n, calibration.genesisTimestamp)
+      assert.equal(date?.getTime(), calibration.genesisTimestamp * 1000)
     })
 
     it('should calculate correct date for future epochs', () => {
-      const epochsPerDay = 24 * 60 * 2 // 2880 epochs per day
-      const date = epochToDate(epochsPerDay, mainnet.genesisTimestamp)
-      const expectedTime = (mainnet.genesisTimestamp + epochsPerDay * TIME_CONSTANTS.EPOCH_DURATION) * 1000
-      assert.equal(date.getTime(), expectedTime)
+      const date = epochToDate(TIME_CONSTANTS.EPOCHS_PER_DAY, mainnet.genesisTimestamp)
+      const expectedTime = (mainnet.genesisTimestamp + 2880 * TIME_CONSTANTS.EPOCH_DURATION) * 1000
+      assert.equal(date?.getTime(), expectedTime)
     })
 
     it('should handle large epoch numbers', () => {
-      const largeEpoch = 1000000
-      const date = epochToDate(largeEpoch, calibration.genesisTimestamp)
-      const expectedTime = (calibration.genesisTimestamp + largeEpoch * TIME_CONSTANTS.EPOCH_DURATION) * 1000
-      assert.equal(date.getTime(), expectedTime)
+      const date = epochToDate(1000000n, calibration.genesisTimestamp)
+      const expectedTime = (calibration.genesisTimestamp + 1000000 * TIME_CONSTANTS.EPOCH_DURATION) * 1000
+      assert.equal(date?.getTime(), expectedTime)
+    })
+
+    it('should return null for maxUint256', () => {
+      assert.isNull(epochToDate(maxUint256, mainnet.genesisTimestamp))
+      assert.isNull(epochToDate(maxUint256 + 1000n, mainnet.genesisTimestamp))
+    })
+
+    it('should return null when the date is out of range', () => {
+      assert.isNull(epochToDate(10n ** 12n, mainnet.genesisTimestamp))
+      assert.isNull(epochToDate(-(10n ** 12n), mainnet.genesisTimestamp))
+    })
+
+    it('should return the last representable date at the boundary', () => {
+      const maxEpoch = (8_640_000_000_000n - BigInt(mainnet.genesisTimestamp)) / 30n
+      assert.instanceOf(epochToDate(maxEpoch, mainnet.genesisTimestamp), Date)
+      assert.isNull(epochToDate(maxEpoch + 1n, mainnet.genesisTimestamp))
     })
   })
 
@@ -44,35 +58,35 @@ describe('Epoch Utilities', () => {
     it('should convert genesis date to epoch 0 for mainnet', () => {
       const genesisDate = new Date(mainnet.genesisTimestamp * 1000)
       const epoch = dateToEpoch(genesisDate, mainnet.genesisTimestamp)
-      assert.equal(epoch, 0)
+      assert.equal(epoch, 0n)
     })
 
     it('should convert genesis date to epoch 0 for calibration', () => {
       const genesisDate = new Date(calibration.genesisTimestamp * 1000)
       const epoch = dateToEpoch(genesisDate, calibration.genesisTimestamp)
-      assert.equal(epoch, 0)
+      assert.equal(epoch, 0n)
     })
 
     it('should calculate correct epoch for future dates', () => {
       const futureDate = new Date((mainnet.genesisTimestamp + 3600) * 1000) // 1 hour after genesis
       const epoch = dateToEpoch(futureDate, mainnet.genesisTimestamp)
-      assert.equal(epoch, 120) // 3600 seconds / 30 seconds per epoch
+      assert.equal(epoch, 120n) // 3600 seconds / 30 seconds per epoch
     })
 
     it('should round down to nearest epoch', () => {
       const partialEpochDate = new Date((calibration.genesisTimestamp + 45) * 1000) // 1.5 epochs
       const epoch = dateToEpoch(partialEpochDate, calibration.genesisTimestamp)
-      assert.equal(epoch, 1) // Should round down
+      assert.equal(epoch, 1n) // Should round down
     })
   })
 
   describe('timeUntilEpoch', () => {
     it('should calculate correct time difference', () => {
-      const currentEpoch = 1000
-      const futureEpoch = 1120 // 120 epochs in the future = 1 hour
+      const currentEpoch = 1000n
+      const futureEpoch = 1120n // 120 epochs in the future = 1 hour
       const result = timeUntilEpoch(futureEpoch, currentEpoch)
 
-      assert.equal(result.epochs, 120)
+      assert.equal(result.epochs, 120n)
       assert.equal(result.seconds, 3600)
       assert.equal(result.minutes, 60)
       assert.equal(result.hours, 1)
@@ -80,9 +94,9 @@ describe('Epoch Utilities', () => {
     })
 
     it('should handle same epoch', () => {
-      const result = timeUntilEpoch(1000, 1000)
+      const result = timeUntilEpoch(1000n, 1000n)
 
-      assert.equal(result.epochs, 0)
+      assert.equal(result.epochs, 0n)
       assert.equal(result.seconds, 0)
       assert.equal(result.minutes, 0)
       assert.equal(result.hours, 0)
@@ -90,9 +104,9 @@ describe('Epoch Utilities', () => {
     })
 
     it('should handle negative differences (past epochs)', () => {
-      const result = timeUntilEpoch(1000, 1120)
+      const result = timeUntilEpoch(1000n, 1120n)
 
-      assert.equal(result.epochs, -120)
+      assert.equal(result.epochs, -120n)
       assert.equal(result.seconds, -3600)
       assert.equal(result.minutes, -60)
       assert.equal(result.hours, -1)
@@ -142,29 +156,29 @@ describe('Epoch Utilities', () => {
 
   describe('calculateLastProofDate', () => {
     it('should return null when nextChallengeEpoch is 0', () => {
-      const result = calculateLastProofDate(0, 2880, mainnet.genesisTimestamp)
+      const result = calculateLastProofDate(0n, 2880n, mainnet.genesisTimestamp)
       assert.isNull(result)
     })
 
     it('should return null when in first proving period', () => {
-      const result = calculateLastProofDate(100, 2880, mainnet.genesisTimestamp)
+      const result = calculateLastProofDate(100n, 2880n, mainnet.genesisTimestamp)
       assert.isNull(result)
     })
 
     it('should calculate correct last proof date', () => {
-      const nextChallengeEpoch = 5760 // 2 days worth of epochs
-      const maxProvingPeriod = 2880 // 1 day
+      const nextChallengeEpoch = 5760n // 2 days worth of epochs
+      const maxProvingPeriod = 2880n // 1 day
       const result = calculateLastProofDate(nextChallengeEpoch, maxProvingPeriod, mainnet.genesisTimestamp)
 
       assert.isNotNull(result)
       // Last proof should be at epoch 2880 (5760 - 2880)
-      const expectedDate = epochToDate(2880, mainnet.genesisTimestamp)
-      assert.equal(result?.getTime(), expectedDate.getTime())
+      const expectedDate = epochToDate(2880n, mainnet.genesisTimestamp)
+      assert.equal(result?.getTime(), expectedDate?.getTime())
     })
 
     it('should handle edge case at proving period boundary', () => {
-      const nextChallengeEpoch = 2880
-      const maxProvingPeriod = 2880
+      const nextChallengeEpoch = 2880n
+      const maxProvingPeriod = 2880n
       const result = calculateLastProofDate(nextChallengeEpoch, maxProvingPeriod, mainnet.genesisTimestamp)
 
       // Should return null since lastProofEpoch would be 0

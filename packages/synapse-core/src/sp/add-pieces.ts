@@ -8,10 +8,11 @@ import type { AtLeastOnePieceRequiredError } from '../errors/warm-storage.ts'
 import type { PieceCID } from '../piece/piece-cid.ts'
 import { signAddPieces } from '../typed-data/sign-add-pieces.ts'
 import { throwIfAborted } from '../utils/abort.ts'
+import { assertAddPiecesFit } from '../utils/add-pieces-fits.ts'
 import { RETRY_CONSTANTS } from '../utils/constants.ts'
 import { type DroppedPiece, dedupePieces } from '../utils/dedupe-pieces.ts'
 import { type MetadataObject, pieceMetadataObjectToEntry } from '../utils/metadata.ts'
-import { assertAddPiecesFit } from './add-pieces-fits.ts'
+import { serviceURLJoin } from '../utils/service-url.ts'
 
 export namespace addPiecesApiRequest {
   export type OptionsType = {
@@ -65,7 +66,7 @@ export async function addPiecesApiRequest(
   options: addPiecesApiRequest.OptionsType
 ): Promise<addPiecesApiRequest.OutputType> {
   const { serviceURL, dataSetId, pieces, extraData } = options
-  const response = await request.post(new URL(`pdp/data-sets/${dataSetId}/pieces`, serviceURL), {
+  const response = await request.post(serviceURLJoin(`pdp/data-sets/${dataSetId}/pieces`, serviceURL), {
     json: {
       pieces: pieces.map((piece) => ({
         pieceCid: piece.toString(),
@@ -84,7 +85,7 @@ export async function addPiecesApiRequest(
 
   if (response.error) {
     if (HttpError.is(response.error)) {
-      throw new AddPiecesError(await response.error.response.text())
+      throw await AddPiecesError.fromHttpError(response.error)
     }
     throw response.error
   }

@@ -7,12 +7,13 @@
  */
 
 import assert from 'assert'
-import { AbortError } from 'iso-web/http'
+import { AbortError, HttpError } from 'iso-web/http'
 import { setup } from 'iso-web/msw'
 import { HttpResponse, http } from 'msw'
 import { createWalletClient, decodeAbiParameters, type Hex, http as viemHttp } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { calibration } from '../src/chains.ts'
+import { ProviderError } from '../src/errors/provider.ts'
 import { PullError } from '../src/errors/pull.ts'
 import * as Mocks from '../src/mocks/index.ts'
 import * as Piece from '../src/piece/index.ts'
@@ -33,7 +34,7 @@ describe('Pull', () => {
   const TEST_RECORD_KEEPER = '0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f' as const
   const TEST_EXTRA_DATA = '0x1234567890abcdef' as const
   const TEST_PIECE_CID = 'bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy'
-  const TEST_SOURCE_URL = `https://other-sp.example.com/piece/${TEST_PIECE_CID}`
+  const TEST_SOURCE_URL = `https://other-sp.example.com/public/${TEST_PIECE_CID}`
 
   const baseOptions = (): pullPiecesApiRequest.OptionsType => ({
     serviceURL: TEST_ENDPOINT,
@@ -133,7 +134,37 @@ describe('Pull', () => {
           (error as PullError).message.includes('Failed to pull pieces'),
           'Error message should mention pull failure'
         )
+        assert.strictEqual(error.status, 400)
+        assert.strictEqual(error.notFound, false)
+        assert.ok(HttpError.is(error.cause), 'cause should be the HttpError')
       }
+    })
+
+    it('should keep the 429 status when the pull queue is full', async () => {
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, () => {
+          return new HttpResponse('pull queue backpressure', { status: 429 })
+        })
+      )
+
+      await assert.rejects(
+        pullPiecesApiRequest({ ...baseOptions(), retryCount: 0 }),
+        (error: unknown) =>
+          error instanceof PullError &&
+          error.status === 429 &&
+          error.details?.endsWith('pull queue backpressure') === true &&
+          HttpError.is(error.cause)
+      )
+    })
+
+    it('should use the status as details when the body is empty', async () => {
+      server.use(http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, () => new HttpResponse(null, { status: 502 })))
+
+      await assert.rejects(
+        pullPiecesApiRequest({ ...baseOptions(), retryCount: 0 }),
+        (error: unknown) =>
+          error instanceof PullError && error.status === 502 && error.details?.endsWith('HTTP 502') === true
+      )
     })
 
     it('should handle network errors', async () => {
@@ -170,7 +201,7 @@ describe('Pull', () => {
         ...baseOptions(),
         pieces: [
           { pieceCid: TEST_PIECE_CID, sourceUrl: TEST_SOURCE_URL },
-          { pieceCid: pieceCid2, sourceUrl: `https://other-sp.example.com/piece/${pieceCid2}` },
+          { pieceCid: pieceCid2, sourceUrl: `https://other-sp.example.com/public/${pieceCid2}` },
         ],
       })
 
@@ -207,6 +238,57 @@ describe('Pull', () => {
       assert.strictEqual(result.status, 'failed')
     })
 
+    it('should keep polling past an overall failed status until every piece settles', async () => {
+      const OTHER_PIECE_CID = 'bafkzcibcaabffs4jcd4iheeo5wisbmurjb7l4xgpmzgyzrenebvjjhsbwgx4smy'
+      let calls = 0
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, () => {
+          calls++
+          return HttpResponse.json(
+            Mocks.pdp.createPullResponse('failed', [
+              { pieceCid: TEST_PIECE_CID, status: 'failed' },
+              { pieceCid: OTHER_PIECE_CID, status: calls < 2 ? 'inProgress' : 'complete' },
+            ])
+          )
+        })
+      )
+      const options = {
+        ...baseOptions(),
+        pieces: [
+          { pieceCid: TEST_PIECE_CID, sourceUrl: TEST_SOURCE_URL },
+          { pieceCid: OTHER_PIECE_CID, sourceUrl: `https://other-sp.example.com/public/${OTHER_PIECE_CID}` },
+        ],
+        pollInterval: 10,
+      }
+
+      // Older Curio versions report the worst piece status, so the overall status is `failed` on the first poll.
+      const result = await waitForPullPiecesApiRequest(options)
+      assert.strictEqual(calls, 2)
+      assert.deepStrictEqual(
+        result.pieces.map((piece) => piece.status),
+        ['failed', 'complete']
+      )
+    })
+
+    it('should keep polling while the response has no pieces yet', async () => {
+      let calls = 0
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, () => {
+          calls++
+          return HttpResponse.json(
+            calls < 2
+              ? Mocks.pdp.createPullResponse('pending', [])
+              : Mocks.pdp.createPullResponse('complete', [{ pieceCid: TEST_PIECE_CID }])
+          )
+        })
+      )
+
+      const result = await waitForPullPiecesApiRequest({ ...baseOptions(), pollInterval: 10 })
+
+      assert.strictEqual(calls, 2)
+      assert.strictEqual(result.status, 'complete')
+    })
+
     it('should call onStatus callback for each poll', async () => {
       server.use(
         Mocks.pdp.pullPiecesProgressionHandler(['pending', 'inProgress', 'complete'], [{ pieceCid: TEST_PIECE_CID }])
@@ -235,6 +317,70 @@ describe('Pull', () => {
       )
     })
 
+    it('should keep retrying 429 past retryCount until the pull is admitted', async () => {
+      let calls = 0
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, () => {
+          calls++
+          if (calls <= 4) {
+            return new HttpResponse('pull queue backpressure', { status: 429, headers: { 'Retry-After': '0' } })
+          }
+          return HttpResponse.json(Mocks.pdp.createPullResponse('complete', [{ pieceCid: TEST_PIECE_CID }]))
+        })
+      )
+
+      const result = await waitForPullPiecesApiRequest({ ...baseOptions(), pollInterval: 10, retryCount: 1 })
+
+      assert.strictEqual(result.status, 'complete')
+      assert.strictEqual(calls, 5)
+    })
+
+    it('should time out while the SP keeps answering 429', async () => {
+      server.use(
+        http.post(
+          `${TEST_ENDPOINT}/pdp/piece/pull`,
+          () => new HttpResponse('pull queue backpressure', { status: 429, headers: { 'Retry-After': '0' } })
+        )
+      )
+
+      await assert.rejects(
+        waitForPullPiecesApiRequest({ ...baseOptions(), pollInterval: 10, timeout: 200 }),
+        (error: Error) => error.name === 'TimeoutError'
+      )
+    })
+
+    it('should fail right away when Retry-After is longer than the time left', async () => {
+      let calls = 0
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, () => {
+          calls++
+          return new HttpResponse('pull queue backpressure', { status: 429, headers: { 'Retry-After': '60' } })
+        })
+      )
+
+      await assert.rejects(
+        waitForPullPiecesApiRequest({ ...baseOptions(), pollInterval: 10, timeout: 1000 }),
+        (error: unknown) => error instanceof PullError && error.status === 429
+      )
+      assert.strictEqual(calls, 1)
+    })
+
+    it('should still cap other retryable errors at retryCount', async () => {
+      let calls = 0
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, () => {
+          calls++
+          return new HttpResponse('unavailable', { status: 503 })
+        })
+      )
+
+      await assert.rejects(
+        waitForPullPiecesApiRequest({ ...baseOptions(), pollInterval: 10, retryCount: 1 }),
+        (error: unknown) => error instanceof PullError && error.status === 503
+      )
+      assert.strictEqual(calls, 2)
+    })
+
     it('should handle server errors during polling', async () => {
       server.use(Mocks.pdp.pullPiecesErrorHandler('Internal server error', 500))
 
@@ -249,7 +395,7 @@ describe('Pull', () => {
 
   describe('input index and dedupe', () => {
     const PIECE_CID_2 = 'bafkzcibdy4hapci46px57mg3znrwydsv7x7rxisg7l7ti245wxwwfmiftgmdmbqk'
-    const sourceUrl = (pieceCid: string, host = 'other-sp.example.com') => `https://${host}/piece/${pieceCid}`
+    const sourceUrl = (pieceCid: string, host = 'other-sp.example.com') => `https://${host}/public/${pieceCid}`
     const client = createWalletClient({
       account: privateKeyToAccount(Mocks.PRIVATE_KEYS.key1),
       chain: calibration,
@@ -520,7 +666,24 @@ describe('Pull', () => {
     it('should have static is() type guard', () => {
       const error = new PullError('test error')
       assert.strictEqual(PullError.is(error), true)
+      assert.strictEqual(ProviderError.is(error), true)
       assert.strictEqual(PullError.is(new Error('not pull error')), false)
+    })
+
+    it('should keep the one-argument constructor working', () => {
+      const error = new PullError('test error')
+      assert.ok(error.details?.endsWith('test error'))
+      assert.strictEqual(error.status, undefined)
+      assert.strictEqual(error.notFound, false)
+      assert.strictEqual(error.cause, undefined)
+    })
+
+    it('should include the status in toJSON', () => {
+      const error = new PullError('too many pieces', { status: 400 })
+      assert.strictEqual(error.toJSON().status, 400)
+      assert.strictEqual(new PullError('test error').toJSON().status, undefined)
+      assert.strictEqual(error.toJSON().notFound, false)
+      assert.strictEqual(new PullError('missing', { status: 404 }).toJSON().notFound, true)
     })
   })
 })

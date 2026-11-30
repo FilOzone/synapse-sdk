@@ -1,3 +1,5 @@
+import { abortable } from './abort.ts'
+
 /**
  * Type guard to check if a value is a ReadableStream
  * @param value - The value to check
@@ -23,6 +25,45 @@ export function isAsyncIterable(value: unknown): value is AsyncIterable<Uint8Arr
     value !== null &&
     Symbol.asyncIterator in value &&
     typeof (value as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] === 'function'
+  )
+}
+
+/**
+ * Wrap an AsyncIterable in a ReadableStream. The first chunk is read before returning, so the
+ * source's own errors reject here; cancelling the stream calls the iterator's `return`.
+ *
+ * @param iterable - The source to read
+ * @param signal - Aborts the wait for the first chunk
+ * @returns A stream of the iterable's chunks
+ */
+export async function readableStreamFromAsyncIterable<T>(
+  iterable: AsyncIterable<T>,
+  signal?: AbortSignal
+): Promise<ReadableStream<T>> {
+  const iterator = iterable[Symbol.asyncIterator]()
+  let first: IteratorResult<T> | undefined
+  try {
+    first = await abortable(iterator.next(), signal)
+  } catch (error) {
+    Promise.resolve(iterator.return?.()).catch(() => undefined)
+    throw error
+  }
+  return new ReadableStream<T>(
+    {
+      async pull(controller) {
+        const result = first ?? (await iterator.next())
+        first = undefined
+        if (result.done) {
+          controller.close()
+          return
+        }
+        controller.enqueue(result.value)
+      },
+      async cancel(reason) {
+        await iterator.return?.(reason)
+      },
+    },
+    { highWaterMark: 0 }
   )
 }
 
@@ -70,4 +111,40 @@ export function supportsStreamingFetchBody(): boolean {
     _supportsStreamBody = false
   }
   return _supportsStreamBody
+}
+
+/**
+ * Read a byte stream to the end and concatenate its chunks.
+ *
+ * Rejects with the stream's own error if it errors. `new Response(stream).arrayBuffer()` is not a
+ * substitute: browsers replace the stream's error with a generic `TypeError`.
+ *
+ * @param stream - The stream to read
+ * @returns All bytes from the stream
+ */
+export async function readAllBytes(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = []
+  let totalLength = 0
+  const reader = stream.getReader()
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(value)
+      totalLength += value.length
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  if (chunks.length === 1 && chunks[0] != null) {
+    return chunks[0]
+  }
+  const result = new Uint8Array(totalLength)
+  let offset = 0
+  for (const chunk of chunks) {
+    result.set(chunk, offset)
+    offset += chunk.length
+  }
+  return result
 }

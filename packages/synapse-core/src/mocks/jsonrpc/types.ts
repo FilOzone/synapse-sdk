@@ -6,6 +6,7 @@ import type {
   BlockNumber,
   BlockTag,
   Hex,
+  RpcLog,
   RpcStateOverride,
   RpcTransaction,
   TransactionRequest,
@@ -32,7 +33,8 @@ export type AbiToType<
 export interface JSONRPCOptions {
   debug?: boolean
   eth_chainId?: string
-  eth_blockNumber?: string
+  /** The head block number, or a function answering it per request (e.g. to advance the head). */
+  eth_blockNumber?: string | (() => string)
   eth_getBalance?: (params: [address: Address, block: BlockNumber | BlockTag]) => Hex
   eth_getTransactionByHash?: (params: any) => any
   eth_getTransactionReceipt?: (params: any) => any
@@ -57,6 +59,17 @@ export interface JSONRPCOptions {
     ]
   ) => Block<Hex, boolean, BlockTag, RpcTransaction<false>> | null
   eth_gasPrice?: () => Hex
+  eth_getLogs?: (
+    params: [
+      filter: {
+        address?: Address | Address[]
+        topics?: (Hex | Hex[] | null)[]
+        fromBlock?: Hex | BlockTag
+        toBlock?: Hex | BlockTag
+        blockHash?: Hex
+      },
+    ]
+  ) => RpcLog[]
   eth_maxPriorityFeePerGas?: () => Hex
   eth_sendRawTransaction?: (params: [transaction: Hex]) => Hex
   eth_accounts?: string[]

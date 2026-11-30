@@ -7,7 +7,7 @@ import { ZodValidationError } from './src/errors/base.ts'
 import { zAddress } from './src/utils/schemas.ts'
 
 // GIT_REF can be one of: '<branch name>', '<commit>' or 'tags/<tag>'
-const FILECOIN_SERVICES_GIT_REF = '649e23f3329abf6a24d01c30359958ee7d0e0948' // v1.5.0
+const FILECOIN_SERVICES_GIT_REF = 'f25aa0cbd68c699e5af986990f1b86616f9abdd3' // v1.6.0
 const FILECOIN_SERVICES_REF = FILECOIN_SERVICES_GIT_REF.replace(/^(?![a-f0-9]{40}$)/, 'refs/')
 const BASE_URL = `https://raw.githubusercontent.com/FilOzone/filecoin-services/${FILECOIN_SERVICES_REF}/service_contracts/abi`
 const DEPLOYMENTS_URL = `https://raw.githubusercontent.com/FilOzone/filecoin-services/${FILECOIN_SERVICES_REF}/service_contracts/deployments.json`
@@ -30,6 +30,8 @@ const DeploymentSchema = z
     FWSS_IMPLEMENTATION_ADDRESS: zAddress,
     FWSS_VIEW_ADDRESS: zAddress,
     ENDORSEMENT_SET_ADDRESS: zAddress,
+    FWSS_DISPATCHER_ADDRESS: zAddress.optional(),
+    FWSS_DISPATCHER_TRANSITION_ADDRESS: zAddress.optional(),
     // Deployment-planning metadata is intentionally opaque to ABI generation.
     contracts: z.record(z.string(), z.unknown()).optional(),
   })

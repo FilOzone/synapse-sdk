@@ -279,11 +279,15 @@ console.log(`Data set ${dataSetId} created and piece ${pieceCid.toString()} adde
 import * as sp from "@filoz/synapse-core/sp"
 const serviceURL = "https://provider.example.com"
 // ---cut---
-// Stream upload — PieceCID is calculated during transfer
+// Stream upload — PieceCID is calculated during transfer.
+// `data` can be a Uint8Array, a ReadableStream, or any AsyncIterable<Uint8Array>,
+// such as a Node.js `fs.createReadStream(path)`.
 const stream = new ReadableStream<Uint8Array>({ /* ... */ })
 const uploaded = await sp.uploadPieceStreaming({
   data: stream,
   serviceURL,
+  // Resolve only once the provider has parked the piece, so it can be committed
+  waitForParked: true,
   onProgress(bytes) {
     console.log(`${bytes} bytes uploaded`)
   },
@@ -307,14 +311,29 @@ const publicClient = createPublicClient({ chain: calibration, transport: http() 
 const provider = await getPDPProvider(publicClient, { providerId: 1n })
 if (!provider) throw new Error('Provider not found.')
 // ---cut---
-import { downloadAndValidate } from "@filoz/synapse-core/piece"
+import { createPieceUrlPDP, downloadAndValidate } from "@filoz/synapse-core/piece"
 
 // Download a piece
 const data = await downloadAndValidate({
-  url: `${provider.pdp.serviceURL}/piece`,
+  url: createPieceUrlPDP({ serviceURL: provider.pdp.serviceURL, cid: "bafkzcib..." }),
   expectedPieceCid: "bafkzcib...",
 })
 console.log(data) // Uint8Array — downloaded piece data
+```
+
+`downloadAndValidate` holds the whole piece in memory. For large pieces, `downloadStream` returns a `ReadableStream<Uint8Array>` and validates the PieceCID as the bytes pass through. On a mismatch the stream errors with a `DownloadPieceError` after the last chunk, so discard anything written from it unless it closes cleanly. Pass `validate: false` to skip the check.
+
+```ts twoslash
+// @lib: esnext,dom
+const writable = null as unknown as WritableStream<Uint8Array>
+// ---cut---
+import { downloadStream } from "@filoz/synapse-core/piece"
+
+const stream = await downloadStream({
+  url: "https://provider.example.com/public/bafkzcib...",
+  expectedPieceCid: "bafkzcib...",
+})
+await stream.pipeTo(writable) // Rejects if the PieceCID doesn't match
 ```
 
 ### Provider Selection
@@ -361,6 +380,30 @@ const [secondary] = selectProviders({
 
 The `endorsedIds` parameter controls which providers are eligible. When non-empty, **only** endorsed providers can be selected (no fallback to non-endorsed). When empty, all approved providers are eligible. See [Storage Provider Tiers](/core-concepts/storage-providers) for what approval and endorsement mean and how providers qualify.
 
+Pass `providerId` to `selectProviders()` to target one provider: it returns that provider's best matching data set, or a new data set location, regardless of `endorsedIds`.
+
+`selectProviders()` does not check that a provider answers. `selectReachableProviders()` fetches the selection input, pings each ranked candidate, and skips the ones that fail, so every returned location is from a reachable provider:
+
+```ts twoslash
+// @lib: esnext,dom
+import { createPublicClient, http } from "viem"
+import { privateKeyToAccount } from "viem/accounts"
+import { calibration } from "@filoz/synapse-core/chains"
+const account = privateKeyToAccount("0x...")
+const publicClient = createPublicClient({ chain: calibration, transport: http() })
+// ---cut---
+import { selectReachableProviders } from "@filoz/synapse-core/warm-storage"
+
+// The primary must be endorsed; the secondary can be any approved provider.
+// Throws NoEndorsedProviderError if no endorsed provider answers.
+const [primary, secondary] = await selectReachableProviders(publicClient, {
+  address: account.address,
+  metadata: { source: "my-app" },
+  count: 2,
+  requireEndorsedPrimary: true,
+})
+```
+
 ### SP-to-SP Pull
 
 Transfer pieces between providers without using client bandwidth:
@@ -380,13 +423,14 @@ if (!secondaryProvider) throw Error('not found')
 if (!primaryProvider) throw Error('not found')
 const pieceCid = "bafkzcib..." as any;
 // ---cut---
+import { createPieceUrlPDP } from "@filoz/synapse-core/piece"
 import * as SP from "@filoz/synapse-core/sp"
 
 const response = await SP.waitForPullPieces(walletClient, {
   serviceURL: secondaryProvider.pdp.serviceURL,
   pieces: [{
     pieceCid,
-    sourceUrl: `${primaryProvider.pdp.serviceURL}/pdp/piece/${pieceCid}`,
+    sourceUrl: createPieceUrlPDP({ serviceURL: primaryProvider.pdp.serviceURL, cid: pieceCid.toString() }),
   }],
   payee: secondaryProvider.payee,
   payer: account.address,

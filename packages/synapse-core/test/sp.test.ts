@@ -1,4 +1,5 @@
 import { assert } from 'chai'
+import { HttpError } from 'iso-web/http'
 import { setup } from 'iso-web/msw'
 import { delay, HttpResponse, http } from 'msw'
 import { createWalletClient, decodeAbiParameters, http as viemHttp } from 'viem'
@@ -8,6 +9,7 @@ import {
   AddPiecesError,
   CreateDataSetError,
   DeletePieceError,
+  FinalizeUploadError,
   FindPieceError,
   GetDataSetError,
   InvalidUploadSizeError,
@@ -15,6 +17,7 @@ import {
   PostPieceError,
   UploadPieceError,
 } from '../src/errors/pdp.ts'
+import { ProviderError } from '../src/errors/provider.ts'
 import { AtLeastOnePieceRequiredError } from '../src/errors/warm-storage.ts'
 import { ADDRESSES, PRIVATE_KEYS } from '../src/mocks/index.ts'
 import {
@@ -90,6 +93,20 @@ describe('SP', () => {
       await ping('http://pdp.local', { timeout: 5000 })
 
       assert.equal(attempts, 3)
+    })
+
+    it('keeps the serviceURL path when it has no trailing slash', async () => {
+      let hit = false
+      server.use(
+        http.get('http://pdp.local/curio/pdp/ping', () => {
+          hit = true
+          return new HttpResponse(null, { status: 200 })
+        })
+      )
+
+      await ping('http://pdp.local/curio', { timeout: 5000 })
+
+      assert.isTrue(hit)
     })
 
     it('honors a custom total timeout', async () => {
@@ -287,6 +304,30 @@ describe('SP', () => {
 Details: 
 invariant failure: insufficient funds to cover lockup after function execution`
         )
+        assert.equal(error.status, 500)
+        assert.isTrue(HttpError.is(error.cause))
+      }
+    })
+
+    it('should keep the 5xx status on CreateDataSetError', async () => {
+      server.use(http.post('http://pdp.local/pdp/data-sets', () => new HttpResponse(null, { status: 503 })))
+      try {
+        await createDataSetApiRequest({
+          serviceURL: 'http://pdp.local',
+          recordKeeper: ADDRESSES.calibration.warmStorage,
+          extraData: await TypedData.signCreateDataSet(client, {
+            clientDataSetId: 0n,
+            payee: ADDRESSES.client1,
+          }),
+          retryCount: 0,
+        })
+        assert.fail('Should have thrown CreateDataSetError')
+      } catch (error) {
+        assert.instanceOf(error, CreateDataSetError)
+        assert.equal(error.status, 503)
+        assert.include(error.details, 'HTTP 503')
+        assert.isFalse(error.notFound)
+        assert.isTrue(HttpError.is(error.cause))
       }
     })
 
@@ -978,7 +1019,21 @@ InvalidSignature(address expected, address actual)
         extraData,
       })
 
-      assert.strictEqual(result.hash, mockTxHash)
+      assert.strictEqual(result.txHash, mockTxHash)
+    })
+
+    it('should reject a response without a valid txHash', async () => {
+      for (const body of [{}, { txHash: '0x1234' }, { txHash: 42 }]) {
+        server.use(http.delete('http://pdp.local/pdp/data-sets/1/pieces/2', () => HttpResponse.json(body)))
+
+        try {
+          await deletePiece({ serviceURL: 'http://pdp.local', dataSetId: 1n, pieceId: 2n, extraData: '0x' })
+          assert.fail('Should have thrown DeletePieceError')
+        } catch (error) {
+          assert.instanceOf(error, DeletePieceError)
+          assert.include(error.message, 'Invalid txHash')
+        }
+      }
     })
 
     it('should handle server errors', async () => {
@@ -1041,7 +1096,7 @@ InvalidSignature(address expected, address actual)
         pieceIds: submittedPieceIds,
       })
 
-      assert.equal(result.hash, mockTxHash)
+      assert.deepStrictEqual(result, { txHash: mockTxHash, dataSetId: 1n, pieceIds: expectedPieceIds })
     })
 
     it('preserves the response body for HTTP 429 errors', async () => {
@@ -1107,7 +1162,7 @@ InvalidSignature(address expected, address actual)
         clientDataSetId: 0n,
         pieceIds,
       })
-      assert.equal(result.hash, mockTxHash)
+      assert.equal(result.txHash, mockTxHash)
       assert.equal(requests, 1)
     })
 
@@ -1183,6 +1238,85 @@ InvalidSignature(address expected, address actual)
         assert.instanceOf(error, FindPieceError)
         assert.equal(error.shortMessage, 'Failed to find piece.')
         assert.include(error.message, 'Database error')
+      }
+    })
+
+    it('keeps the HTTP error as cause and retries transient failures', async () => {
+      const pieceCid = Piece.from(mockPieceCidStr)
+      let attempts = 0
+      server.use(
+        http.get('https://pdp.example.com/pdp/piece', () => {
+          attempts++
+          return HttpResponse.text('Database error', { status: 500 })
+        })
+      )
+
+      try {
+        await findPiece({ serviceURL: 'https://pdp.example.com', pieceCid, retryDelay: 10 })
+        assert.fail('Should have thrown error for server error')
+      } catch (error) {
+        assert.instanceOf(error, FindPieceError)
+        assert.isFalse(error.notFound)
+        assert.equal(error.status, 500)
+        assert.instanceOf(error.cause, HttpError)
+        assert.equal((error.cause as HttpError).code, 500)
+      }
+      assert.equal(attempts, 3)
+    })
+
+    it('throws notFound on 404 without retrying when not polling', async () => {
+      const pieceCid = Piece.from(mockPieceCidStr)
+      let attempts = 0
+      server.use(
+        http.get('https://pdp.example.com/pdp/piece', () => {
+          attempts++
+          return HttpResponse.text(null, { status: 404 })
+        })
+      )
+
+      try {
+        await findPiece({ serviceURL: 'https://pdp.example.com', pieceCid })
+        assert.fail('Should have thrown error for not found')
+      } catch (error) {
+        assert.instanceOf(error, FindPieceError)
+        assert.isTrue(error.notFound)
+        assert.equal(error.status, 404)
+        assert.include(error.details, 'HTTP 404')
+        assert.instanceOf(error.cause, HttpError)
+      }
+      assert.equal(attempts, 1)
+    })
+
+    it('throws notFound on 202 when not polling', async () => {
+      const pieceCid = Piece.from(mockPieceCidStr)
+      server.use(
+        http.get('https://pdp.example.com/pdp/piece', () =>
+          HttpResponse.json({ message: 'Processing' }, { status: 202 })
+        )
+      )
+
+      try {
+        await findPiece({ serviceURL: 'https://pdp.example.com', pieceCid })
+        assert.fail('Should have thrown error for processing piece')
+      } catch (error) {
+        assert.instanceOf(error, FindPieceError)
+        assert.isTrue(error.notFound)
+        assert.equal(error.status, 202)
+      }
+    })
+
+    it('keeps the TimeoutError as cause', async () => {
+      const pieceCid = Piece.from(mockPieceCidStr)
+      server.use(findPieceHandler(mockPieceCidStr, false))
+
+      try {
+        await findPiece({ serviceURL: 'https://pdp.example.com', pieceCid, poll: true, timeout: 10 })
+        assert.fail('Should have timed out')
+      } catch (error) {
+        assert.instanceOf(error, FindPieceError)
+        assert.isFalse(error.notFound)
+        assert.isUndefined(error.status)
+        assert.instanceOf(error.cause, TimeoutError)
       }
     })
 
@@ -1358,6 +1492,9 @@ InvalidSignature(address expected, address actual)
       } catch (error) {
         assert.instanceOf(error, PostPieceError)
         assert.include(error.message, 'Failed to create upload session')
+        assert.include(error.details, 'Server error')
+        assert.equal(error.status, 500)
+        assert.isTrue(HttpError.is(error.cause))
       }
     })
 
@@ -1383,6 +1520,9 @@ InvalidSignature(address expected, address actual)
       } catch (error) {
         assert.instanceOf(error, UploadPieceError)
         assert.include(error.message, 'Failed to upload piece')
+        assert.include(error.details, 'Upload failed')
+        assert.equal(error.status, 500)
+        assert.isTrue(HttpError.is(error.cause))
       }
     })
 
@@ -1464,6 +1604,192 @@ InvalidSignature(address expected, address actual)
       assert.strictEqual(result.size, testData.length)
     })
 
+    it('should upload an AsyncIterable and calculate its PieceCID', async () => {
+      const chunk = new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE).fill(0x42)
+      const expected = await Piece.calculate(new Uint8Array([...chunk, ...chunk]))
+      let received = 0
+      let returned = false
+      async function* source() {
+        try {
+          yield chunk
+          yield chunk
+        } finally {
+          returned = true
+        }
+      }
+
+      server.use(
+        postPieceUploadsHandler(mockUuid),
+        http.put(`https://pdp.example.com/pdp/piece/uploads/${mockUuid}`, async ({ request }) => {
+          received = (await request.arrayBuffer()).byteLength
+          return HttpResponse.text('No Content', { status: 204 })
+        }),
+        finalizePieceUploadHandler(mockUuid, expected.toString())
+      )
+
+      const result = await uploadPieceStreaming({ serviceURL: 'https://pdp.example.com', data: source() })
+
+      assert.strictEqual(result.pieceCid.toString(), expected.toString())
+      assert.strictEqual(result.size, chunk.length * 2)
+      assert.strictEqual(received, chunk.length * 2)
+      assert.isTrue(returned)
+    })
+
+    it('should close the AsyncIterable when the upload fails', async () => {
+      const pieceCid = Piece.from(mockPieceCidStr)
+      let yielded = 0
+      let returned = false
+      async function* source() {
+        try {
+          yielded++
+          yield new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE)
+          yielded++
+          yield 'not bytes' as unknown as Uint8Array
+          yielded++
+          yield new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE)
+        } finally {
+          returned = true
+        }
+      }
+
+      server.use(
+        postPieceUploadsHandler(mockUuid),
+        http.put(`https://pdp.example.com/pdp/piece/uploads/${mockUuid}`, async ({ request }) => {
+          await request.arrayBuffer()
+          return HttpResponse.text('No Content', { status: 204 })
+        }),
+        finalizePieceUploadHandler(mockUuid, mockPieceCidStr)
+      )
+
+      let rejected = false
+      try {
+        await uploadPieceStreaming({ serviceURL: 'https://pdp.example.com', data: source(), pieceCid })
+      } catch {
+        rejected = true
+      }
+      assert.isTrue(rejected, 'upload should reject on the invalid chunk')
+      assert.isTrue(returned, 'the source should be closed')
+      assert.strictEqual(yielded, 2, 'the source should stop at the invalid chunk')
+    })
+
+    it('should reject with the source error before creating an upload session', async () => {
+      let sessions = 0
+      server.use(
+        http.post('https://pdp.example.com/pdp/piece/uploads', () => {
+          sessions++
+          return HttpResponse.text('Created', { status: 201 })
+        })
+      )
+      const sourceError = new Error('source failed')
+      // biome-ignore lint/correctness/useYield: fails before its first chunk
+      async function* source(): AsyncGenerator<Uint8Array> {
+        throw sourceError
+      }
+
+      let error: unknown
+      try {
+        await uploadPieceStreaming({
+          serviceURL: 'https://pdp.example.com',
+          data: source(),
+          pieceCid: Piece.from(mockPieceCidStr),
+        })
+      } catch (e) {
+        error = e
+      }
+      assert.strictEqual(error, sourceError)
+      assert.strictEqual(sessions, 0)
+    })
+
+    it('should reject data that is not bytes, a stream, or an AsyncIterable', async () => {
+      server.use(postPieceUploadsHandler(mockUuid))
+      try {
+        await uploadPieceStreaming({
+          serviceURL: 'https://pdp.example.com',
+          data: {} as unknown as Uint8Array,
+          pieceCid: Piece.from(mockPieceCidStr),
+        })
+        assert.fail('Should have thrown')
+      } catch (error) {
+        assert.instanceOf(error, TypeError)
+        assert.include((error as Error).message, 'AsyncIterable')
+      }
+    })
+
+    it('should wait for the piece to be parked with waitForParked', async () => {
+      const pieceCid = Piece.from(mockPieceCidStr)
+      const testData = new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE).fill(0x42)
+      let lookups = 0
+
+      server.use(
+        postPieceUploadsHandler(mockUuid),
+        uploadPieceStreamingHandler(mockUuid),
+        finalizePieceUploadHandler(mockUuid, mockPieceCidStr),
+        http.get('https://pdp.example.com/pdp/piece', () => {
+          lookups++
+          if (lookups === 1) {
+            return HttpResponse.text(null, { status: 404 })
+          }
+          return HttpResponse.json({ pieceCid: mockPieceCidStr })
+        })
+      )
+
+      const result = await uploadPieceStreaming({
+        serviceURL: 'https://pdp.example.com',
+        data: testData,
+        pieceCid,
+        waitForParked: true,
+      })
+
+      assert.strictEqual(result.pieceCid.toString(), mockPieceCidStr)
+      assert.strictEqual(lookups, 2)
+    })
+
+    it('should not look the piece up without waitForParked', async () => {
+      const pieceCid = Piece.from(mockPieceCidStr)
+      let lookups = 0
+
+      server.use(
+        postPieceUploadsHandler(mockUuid),
+        uploadPieceStreamingHandler(mockUuid),
+        finalizePieceUploadHandler(mockUuid, mockPieceCidStr),
+        http.get('https://pdp.example.com/pdp/piece', () => {
+          lookups++
+          return HttpResponse.json({ pieceCid: mockPieceCidStr })
+        })
+      )
+
+      await uploadPieceStreaming({
+        serviceURL: 'https://pdp.example.com',
+        data: new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE),
+        pieceCid,
+      })
+
+      assert.strictEqual(lookups, 0)
+    })
+
+    it('should throw FindPieceError when waitForParked fails', async () => {
+      const pieceCid = Piece.from(mockPieceCidStr)
+
+      server.use(
+        postPieceUploadsHandler(mockUuid),
+        uploadPieceStreamingHandler(mockUuid),
+        finalizePieceUploadHandler(mockUuid, mockPieceCidStr),
+        http.get('https://pdp.example.com/pdp/piece', () => HttpResponse.text('bad request', { status: 400 }))
+      )
+
+      try {
+        await uploadPieceStreaming({
+          serviceURL: 'https://pdp.example.com',
+          data: new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE),
+          pieceCid,
+          waitForParked: true,
+        })
+        assert.fail('Should have thrown')
+      } catch (error) {
+        assert.instanceOf(error, FindPieceError)
+      }
+    })
+
     it('should track progress during upload', async () => {
       const pieceCid = Piece.from(mockPieceCidStr)
       const testData = new Uint8Array(256).fill(0x42)
@@ -1542,6 +1868,10 @@ InvalidSignature(address expected, address actual)
       } catch (error) {
         assert.instanceOf(error, PostPieceError)
         assert.include(error.message, 'Failed to create upload session')
+        assert.include(error.details, 'Server error')
+        assert.notInclude(error.details, 'Failed to')
+        assert.equal(error.status, 500)
+        assert.isTrue(HttpError.is(error.cause))
       }
     })
 
@@ -1638,6 +1968,10 @@ InvalidSignature(address expected, address actual)
       } catch (error) {
         assert.instanceOf(error, UploadPieceError)
         assert.include(error.message, 'Failed to upload piece')
+        assert.include(error.details, 'Upload failed')
+        assert.notInclude(error.details, 'Failed to')
+        assert.equal(error.status, 500)
+        assert.isTrue(HttpError.is(error.cause))
       }
     })
 
@@ -1686,8 +2020,15 @@ InvalidSignature(address expected, address actual)
         })
         assert.fail('Should have thrown error for finalize failure')
       } catch (error) {
+        assert.instanceOf(error, FinalizeUploadError)
         assert.instanceOf(error, PostPieceError)
-        assert.include(error.message, 'Failed to finalize upload')
+        assert.isTrue(FinalizeUploadError.is(error))
+        assert.isTrue(PostPieceError.is(error))
+        assert.equal(error.shortMessage, 'Failed to finalize upload.')
+        assert.include(error.details, 'Finalize failed')
+        assert.notInclude(error.details, 'Failed to')
+        assert.equal(error.status, 500)
+        assert.isTrue(HttpError.is(error.cause))
       }
     })
 
@@ -1711,9 +2052,57 @@ InvalidSignature(address expected, address actual)
         })
         assert.fail('Should have thrown error for wrong finalize status')
       } catch (error) {
-        assert.instanceOf(error, PostPieceError)
+        assert.instanceOf(error, FinalizeUploadError)
         assert.include(error.message, 'Expected 200 OK for finalization')
       }
+    })
+  })
+
+  describe('ProviderError subclasses', () => {
+    it('keep the one-argument constructors working', () => {
+      for (const ErrorClass of [
+        CreateDataSetError,
+        PostPieceError,
+        UploadPieceError,
+        AddPiecesError,
+        DeletePieceError,
+      ]) {
+        const error = new ErrorClass('boom')
+        assert.include(error.details, 'boom')
+        assert.isUndefined(error.status)
+        assert.isFalse(error.notFound)
+        assert.isUndefined(error.cause)
+        assert.isTrue(ErrorClass.is(error))
+        assert.isTrue(ProviderError.is(error))
+      }
+      assert.isFalse(ProviderError.is(new LocationHeaderError('x')))
+    })
+
+    it('keep the legacy GetDataSetError not-found message for an empty body', () => {
+      assert.equal(new GetDataSetError('').shortMessage, 'Data set not found.')
+      assert.equal(new GetDataSetError('boom').shortMessage, 'Failed to get data set.')
+      assert.equal(new GetDataSetError('boom', { status: 404 }).shortMessage, 'Data set not found.')
+      assert.equal(new GetDataSetError('', { status: 500 }).shortMessage, 'Failed to get data set.')
+      assert.isTrue(new GetDataSetError('').notFound)
+      assert.isFalse(new GetDataSetError('boom').notFound)
+      assert.isFalse(new GetDataSetError('', { status: 500 }).notFound)
+    })
+
+    it('keep PostPieceError and FinalizeUploadError apart', () => {
+      const create = new PostPieceError('boom')
+      const finalize = new FinalizeUploadError('boom', { status: 500 })
+      assert.equal(create.shortMessage, 'Failed to create upload session.')
+      assert.equal(finalize.shortMessage, 'Failed to finalize upload.')
+      assert.equal(finalize.name, 'FinalizeUploadError')
+      assert.equal(finalize.status, 500)
+      assert.isTrue(PostPieceError.is(finalize))
+      assert.isFalse(FinalizeUploadError.is(create))
+    })
+
+    it('default FindPieceError notFound to a 404 status', () => {
+      assert.isTrue(new FindPieceError('x', { status: 404 }).notFound)
+      assert.isFalse(new FindPieceError('x', { status: 500 }).notFound)
+      assert.isTrue(new FindPieceError('x', { status: 202, notFound: true }).notFound)
     })
   })
 
@@ -1776,6 +2165,10 @@ InvalidSignature(address expected, address actual)
       } catch (error) {
         assert.instanceOf(error, GetDataSetError)
         assert.equal(error.shortMessage, 'Data set not found.')
+        assert.equal(error.status, 404)
+        assert.isTrue(error.notFound)
+        assert.include(error.details, 'HTTP 404')
+        assert.isTrue(HttpError.is(error.cause))
       }
     })
 
@@ -1799,6 +2192,8 @@ InvalidSignature(address expected, address actual)
         assert.instanceOf(error, GetDataSetError)
         assert.equal(error.shortMessage, 'Failed to get data set.')
         assert.include(error.message, 'Database error')
+        assert.equal(error.status, 500)
+        assert.isFalse(error.notFound)
       }
     })
 

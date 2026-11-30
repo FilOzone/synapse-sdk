@@ -1,6 +1,8 @@
 import type { Address, Chain, Client, Transport } from 'viem'
 import { getBlockNumber } from 'viem/actions'
+import { asChain } from '../chains.ts'
 import { TIME_CONSTANTS } from '../utils/constants.ts'
+import { epochToDate } from '../utils/epoch.ts'
 import { calculateAccountDebt } from './account-debt.ts'
 import { accounts } from './accounts.ts'
 import { resolveAccountState } from './resolve-account-state.ts'
@@ -76,6 +78,22 @@ export namespace getAccountSummary {
      */
     runwayInEpochs: bigint
     /**
+     * Epoch at which the account enters deficit, in the past when it
+     * already has. `maxUint256` when `lockupRatePerEpoch` is 0n (nothing is
+     * being spent).
+     */
+    fundedUntilEpoch: bigint
+    /**
+     * Check `lockupRatePerEpoch` before treating `null` as "no spend": `null`
+     * also means the date is past the `Date` range, which is common with
+     * active spend on small data sets.
+     *
+     * Date of {@link fundedUntilEpoch}: when the account enters deficit, in
+     * the past when it already has. `null` when nothing is being spent or
+     * the date is past the `Date` range. Not meaningful on devnet.
+     */
+    fundedUntil: Date | null
+    /**
      * Total spend the account's `funds` would cover at `lockupRatePerEpoch`,
      * calculated as `funds / lockupRatePerEpoch`. Treat as "how much
      * coverage has the user prepaid in total?".
@@ -131,6 +149,7 @@ export namespace getAccountSummary {
  *
  * console.log('Available:', summary.availableFunds)
  * console.log('Runway in epochs:', summary.runwayInEpochs)
+ * console.log('Funded until:', summary.fundedUntil?.toISOString())
  * console.log('Gross coverage in epochs:', summary.grossCoverageInEpochs)
  * ```
  */
@@ -139,6 +158,7 @@ export async function getAccountSummary(
   options: getAccountSummary.OptionsType
 ): Promise<getAccountSummary.OutputType> {
   const { address, token, epoch, contractAddress } = options
+  const chain = asChain(client.chain)
 
   // Parallel RPC: accounts + fixedLockup + (optionally) blockNumber
   const [accountInfo, fixedLockupResult, resolvedEpoch] = await Promise.all([
@@ -155,7 +175,7 @@ export async function getAccountSummary(
     currentEpoch: resolvedEpoch,
   }
 
-  const { availableFunds, runwayInEpochs, grossCoverageInEpochs } = resolveAccountState(params)
+  const { availableFunds, runwayInEpochs, grossCoverageInEpochs, fundedUntilEpoch } = resolveAccountState(params)
   const debt = calculateAccountDebt(params)
 
   const totalLockup = accountInfo.funds > availableFunds ? accountInfo.funds - availableFunds : 0n
@@ -175,6 +195,8 @@ export async function getAccountSummary(
     totalRateBasedLockup,
 
     runwayInEpochs,
+    fundedUntilEpoch,
+    fundedUntil: epochToDate(fundedUntilEpoch, chain.genesisTimestamp),
     grossCoverageInEpochs,
     epoch: resolvedEpoch,
   }

@@ -7,47 +7,47 @@ import { TIME_CONSTANTS } from './constants.ts'
 
 /**
  * Convert a Filecoin epoch to a JavaScript Date
- * @param epoch - The epoch number to convert
+ *
+ * @param epoch - The epoch to convert
  * @param genesisTimestamp - The genesis timestamp of the chain in seconds (Unix timestamp)
- * @returns Date object representing the epoch time
+ * @returns Date of the epoch, or `null` when it is past the `Date` range
+ * (e.g. the `maxUint256` "never" sentinel used by `runwayInEpochs`)
  */
-export function epochToDate(epoch: number, genesisTimestamp: number): Date {
-  const epochDuration = TIME_CONSTANTS.EPOCH_DURATION
-  const timestampSeconds = genesisTimestamp + epoch * epochDuration
-  return new Date(timestampSeconds * 1000) // Convert to milliseconds
+export function epochToDate(epoch: bigint, genesisTimestamp: number): Date | null {
+  const ms = (BigInt(genesisTimestamp) + epoch * BigInt(TIME_CONSTANTS.EPOCH_DURATION)) * 1000n
+  const date = new Date(Number(ms))
+  return Number.isNaN(date.getTime()) ? null : date
 }
 
 /**
  * Convert a JavaScript Date to a Filecoin epoch
  * @param date - The date to convert
  * @param genesisTimestamp - The genesis timestamp of the chain in seconds (Unix timestamp)
- * @returns The epoch number (rounded down to nearest epoch)
+ * @returns The epoch (rounded down to nearest epoch)
  */
-export function dateToEpoch(date: Date, genesisTimestamp: number): number {
-  const epochDuration = TIME_CONSTANTS.EPOCH_DURATION
-  const timestampSeconds = Math.floor(date.getTime() / 1000)
-  const secondsSinceGenesis = timestampSeconds - genesisTimestamp
-  return Math.floor(secondsSinceGenesis / epochDuration)
+export function dateToEpoch(date: Date, genesisTimestamp: number): bigint {
+  const secondsSinceGenesis = Math.floor(date.getTime() / 1000) - genesisTimestamp
+  return BigInt(Math.floor(secondsSinceGenesis / TIME_CONSTANTS.EPOCH_DURATION))
 }
 
 /**
  * Calculate the time until a future epoch
- * @param futureEpoch - The future epoch number
- * @param currentEpoch - The current epoch number
+ * @param futureEpoch - The future epoch
+ * @param currentEpoch - The current epoch
  * @returns Object with time until the epoch in various units
  */
 export function timeUntilEpoch(
-  futureEpoch: number,
-  currentEpoch: number
+  futureEpoch: bigint,
+  currentEpoch: bigint
 ): {
-  epochs: number
+  epochs: bigint
   seconds: number
   minutes: number
   hours: number
   days: number
 } {
   const epochDifference = futureEpoch - currentEpoch
-  const seconds = epochDifference * TIME_CONSTANTS.EPOCH_DURATION
+  const seconds = Number(epochDifference) * TIME_CONSTANTS.EPOCH_DURATION
 
   return {
     epochs: epochDifference,
@@ -116,12 +116,12 @@ export function epochsToDays(epochs: bigint): bigint {
  * @returns Date when the last proof should have been submitted, or null if no proof submitted yet
  */
 export function calculateLastProofDate(
-  nextChallengeEpoch: number,
-  maxProvingPeriod: number,
+  nextChallengeEpoch: bigint,
+  maxProvingPeriod: bigint,
   genesisTimestamp: number
 ): Date | null {
   // If nextChallengeEpoch is 0, no proofs scheduled
-  if (nextChallengeEpoch === 0) {
+  if (nextChallengeEpoch === 0n) {
     return null
   }
 
@@ -130,7 +130,7 @@ export function calculateLastProofDate(
   const lastProofEpoch = nextChallengeEpoch - maxProvingPeriod
 
   // If this is negative, we're in the first proving period
-  if (lastProofEpoch <= 0) {
+  if (lastProofEpoch <= 0n) {
     return null
   }
 

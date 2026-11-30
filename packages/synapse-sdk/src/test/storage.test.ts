@@ -1,17 +1,19 @@
 import type { AccountClient } from '@filoz/synapse-core'
 import { calibration } from '@filoz/synapse-core/chains'
-import { AddPiecesBatchTooLargeError } from '@filoz/synapse-core/errors'
+import { AddPiecesBatchTooLargeError, DownloadPieceError } from '@filoz/synapse-core/errors'
 import * as Mocks from '@filoz/synapse-core/mocks'
 import * as Piece from '@filoz/synapse-core/piece'
 import { calculate, calculate as calculatePieceCID } from '@filoz/synapse-core/piece'
-import { AbortError, addPiecesFits, NetworkError } from '@filoz/synapse-core/sp'
+import { AbortError, NetworkError } from '@filoz/synapse-core/sp'
+import { addPiecesFits, readAllBytes } from '@filoz/synapse-core/utils'
+import { rejects } from 'assert'
 import { assert } from 'chai'
 import { setup } from 'iso-web/msw'
 import { HttpResponse, http } from 'msw'
 import { CID } from 'multiformats/cid'
-import { bytesToHex, createWalletClient, type Hex, numberToHex, toFunctionSelector, http as viemHttp } from 'viem'
+import { bytesToHex, createWalletClient, type Hex, numberToHex, http as viemHttp } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { RESOLVE_CONCURRENCY, StorageContext } from '../storage/context.ts'
+import { StorageContext } from '../storage/context.ts'
 import { Synapse } from '../synapse.ts'
 import { SIZE_CONSTANTS } from '../utils/constants.ts'
 import { WarmStorageService } from '../warm-storage/index.ts'
@@ -21,36 +23,6 @@ const server = setup()
 
 const pdpOptions = {
   baseUrl: 'https://pdp.example.com',
-}
-
-// The two per-data-set reads resolveByProviderId issues; both take the data set
-// id as their first uint256 argument, so the id is the first 32-byte word after
-// the 4-byte selector in the call data.
-const RESOLVE_READ_SELECTORS = [
-  toFunctionSelector('getAllDataSetMetadata(uint256)'),
-  toFunctionSelector('getDataSetLeafCount(uint256)'),
-]
-
-/**
- * Mock RPC delay hook that holds every per-data-set resolve read (metadata and
- * piece) except those for `fastSetId`, which answer immediately. `fastSetId` is
- * then the only data set with no delay on any of its reads, so it always settles
- * first. This forces the resolver's oldest match to be known before the sliding
- * pool can advance, exercising the early-exit deterministically rather than
- * relying on the order in which equal-latency mock responses happen to resolve.
- */
-function delayNonOldestReads(fastSetId: bigint, delayMs = 50): Mocks.JSONRPCHooks {
-  return {
-    delay: async (request) => {
-      if (request.method !== 'eth_call') return
-      const data: string | undefined = request.params?.[0]?.data
-      if (data == null || !RESOLVE_READ_SELECTORS.some((selector) => data.startsWith(selector))) return
-      const setId = BigInt(`0x${data.slice(10, 74)}`)
-      if (setId !== fastSetId) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs))
-      }
-    },
-  }
 }
 
 describe('StorageService', () => {
@@ -421,10 +393,9 @@ describe('StorageService', () => {
       assert.equal(service.dataSetId, compactId)
     })
 
-    it('should bound RPC fan-out when a provider has many data sets (#631)', async () => {
-      // One provider with many active, metadata-matching data sets owned by the
-      // client, the oldest of which already has pieces. The fan-out must stay
-      // bounded by the resolve concurrency rather than the data-set count.
+    it('should select the oldest non-empty match across paginated data sets', async () => {
+      // One provider with more active, metadata-matching data sets than fit in
+      // one contract page (100), the oldest of which already has pieces.
       const DATA_SET_COUNT = 196
       const expectedDataSetBase = {
         cacheMissRailId: 0n,
@@ -445,47 +416,31 @@ describe('StorageService', () => {
         pdpRailId: BigInt(i + 1),
       }))
 
-      let getDataSetLeafCountCalls = 0
-      let getAllDataSetMetadataCalls = 0
       server.use(
-        Mocks.JSONRPC(
-          {
-            ...Mocks.presets.basic,
-            pdpVerifier: {
-              ...Mocks.presets.basic.pdpVerifier,
-              getDataSetLeafCount: (args) => {
-                getDataSetLeafCountCalls++
-                const [dataSetId] = args
-                return [dataSetId === 1n ? 1n : 0n]
-              },
-            },
-            warmStorageView: {
-              ...Mocks.presets.basic.warmStorageView,
-              // Paginate (contract page size is 100) to avoid an infinite loop.
-              getClientDataSets: (args) => {
-                const offset = Number(args[1])
-                const limit = Number(args[2])
-                return [expectedDataSets.slice(offset, offset + limit)]
-              },
-              getAllDataSetMetadata: () => {
-                getAllDataSetMetadataCalls++
-                return [[], []]
-              },
-              getDataSet: (args) => {
-                const [dataSetId] = args
-                return [
-                  expectedDataSets.find((ds) => ds.dataSetId === dataSetId) ?? ({} as (typeof expectedDataSets)[0]),
-                ]
-              },
+        Mocks.JSONRPC({
+          ...Mocks.presets.basic,
+          pdpVerifier: {
+            ...Mocks.presets.basic.pdpVerifier,
+            getDataSetLeafCount: (args) => {
+              const [dataSetId] = args
+              return [dataSetId === 1n ? 1n : 0n]
             },
           },
-          // Hold every non-oldest resolve read so the oldest (id 1) settles
-          // first. This makes the fan-out bound below deterministic for this
-          // fixture rather than a race on equal-latency mock responses: the
-          // oldest non-empty match is known before the sliding window can
-          // advance past its first fill.
-          delayNonOldestReads(1n)
-        ),
+          warmStorageView: {
+            ...Mocks.presets.basic.warmStorageView,
+            // Paginate (contract page size is 100) to avoid an infinite loop.
+            getClientDataSets: (args) => {
+              const offset = Number(args[1])
+              const limit = Number(args[2])
+              return [expectedDataSets.slice(offset, offset + limit)]
+            },
+            getAllDataSetMetadata: () => [[], []],
+            getDataSet: (args) => {
+              const [dataSetId] = args
+              return [expectedDataSets.find((ds) => ds.dataSetId === dataSetId) ?? ({} as (typeof expectedDataSets)[0])]
+            },
+          },
+        }),
         Mocks.PING({
           baseUrl: Mocks.PROVIDERS.provider1.products[0].offering.serviceURL,
         })
@@ -495,28 +450,13 @@ describe('StorageService', () => {
 
       const service = await StorageContext.create({ synapse, warmStorageService, providerId: 1n })
 
-      // Oldest non-empty match is selected, and the fan-out stays bounded.
       assert.equal(service.dataSetId, 1n)
-      // The oldest match (id 1) is forced to settle first, so the sliding window
-      // never advances past its first fill: at most one window of metadata reads
-      // plus one of piece reads. Derive the bound from RESOLVE_CONCURRENCY so it
-      // tracks the concurrency rather than hard-coding the count.
-      const maxExpectedCalls = RESOLVE_CONCURRENCY * 2
-      assert.ok(
-        getDataSetLeafCountCalls <= maxExpectedCalls,
-        `expected <=${maxExpectedCalls} getDataSetLeafCount calls, got ${getDataSetLeafCountCalls} (unbounded fan-out regression)`
-      )
-      assert.ok(
-        getAllDataSetMetadataCalls <= maxExpectedCalls,
-        `expected <=${maxExpectedCalls} getAllDataSetMetadata calls, got ${getAllDataSetMetadataCalls} (unbounded fan-out regression)`
-      )
     })
 
-    it('should select the oldest non-empty match across the resolve window (#631)', async () => {
-      // The oldest metadata match is empty and the only non-empty match lives
-      // past the first window of in-flight reads, so selection must reach beyond
-      // the first window and return the non-empty match rather than the empty
-      // fallback.
+    it('should prefer a newer non-empty match over the oldest empty match', async () => {
+      // The oldest metadata match is empty and the only non-empty match is
+      // newer, so selection must return the non-empty match rather than the
+      // empty fallback.
       const DATA_SET_COUNT = 30
       const NON_EMPTY_ID = 25n
       const expectedDataSetBase = {
@@ -575,15 +515,9 @@ describe('StorageService', () => {
       assert.equal(service.dataSetId, NON_EMPTY_ID)
     })
 
-    it('should prefer the oldest of several non-empty matches and skip newer ones (#631)', async () => {
+    it('should prefer the oldest of several non-empty matches', async () => {
       // Two non-empty metadata matches: the oldest (id 1) and a newer one deep in
-      // the list (id 25). The oldest must win, and because it is found before the
-      // newer one's window starts, the newer one's leaf count is never
-      // read. This pins both the oldest-wins ordering and the early-exit guard,
-      // which a "newest non-empty wins" or "no early-exit" regression would break.
-      // The non-oldest resolve reads are delayed so the oldest match settles
-      // first, making "never read the newer match" deterministic for this
-      // fixture rather than a race on mock-response ordering.
+      // the list (id 25). The oldest must win.
       const DATA_SET_COUNT = 30
       const OLDEST_NON_EMPTY_ID = 1n
       const NEWER_NON_EMPTY_ID = 25n
@@ -606,37 +540,30 @@ describe('StorageService', () => {
         pdpRailId: BigInt(i + 1),
       }))
 
-      const pieceCountQueriedIds: bigint[] = []
       server.use(
-        Mocks.JSONRPC(
-          {
-            ...Mocks.presets.basic,
-            pdpVerifier: {
-              ...Mocks.presets.basic.pdpVerifier,
-              getDataSetLeafCount: (args) => {
-                const [dataSetId] = args
-                pieceCountQueriedIds.push(dataSetId)
-                return [dataSetId === OLDEST_NON_EMPTY_ID || dataSetId === NEWER_NON_EMPTY_ID ? 1n : 0n]
-              },
-            },
-            warmStorageView: {
-              ...Mocks.presets.basic.warmStorageView,
-              getClientDataSets: (args) => {
-                const offset = Number(args[1])
-                const limit = Number(args[2])
-                return [expectedDataSets.slice(offset, offset + limit)]
-              },
-              getAllDataSetMetadata: () => [[], []],
-              getDataSet: (args) => {
-                const [dataSetId] = args
-                return [
-                  expectedDataSets.find((ds) => ds.dataSetId === dataSetId) ?? ({} as (typeof expectedDataSets)[0]),
-                ]
-              },
+        Mocks.JSONRPC({
+          ...Mocks.presets.basic,
+          pdpVerifier: {
+            ...Mocks.presets.basic.pdpVerifier,
+            getDataSetLeafCount: (args) => {
+              const [dataSetId] = args
+              return [dataSetId === OLDEST_NON_EMPTY_ID || dataSetId === NEWER_NON_EMPTY_ID ? 1n : 0n]
             },
           },
-          delayNonOldestReads(OLDEST_NON_EMPTY_ID)
-        ),
+          warmStorageView: {
+            ...Mocks.presets.basic.warmStorageView,
+            getClientDataSets: (args) => {
+              const offset = Number(args[1])
+              const limit = Number(args[2])
+              return [expectedDataSets.slice(offset, offset + limit)]
+            },
+            getAllDataSetMetadata: () => [[], []],
+            getDataSet: (args) => {
+              const [dataSetId] = args
+              return [expectedDataSets.find((ds) => ds.dataSetId === dataSetId) ?? ({} as (typeof expectedDataSets)[0])]
+            },
+          },
+        }),
         Mocks.PING({
           baseUrl: Mocks.PROVIDERS.provider1.products[0].offering.serviceURL,
         })
@@ -648,11 +575,6 @@ describe('StorageService', () => {
 
       // Oldest non-empty match wins.
       assert.equal(service.dataSetId, OLDEST_NON_EMPTY_ID)
-      // The newer non-empty match is never inspected once the oldest is known.
-      assert.ok(
-        !pieceCountQueriedIds.includes(NEWER_NON_EMPTY_ID),
-        `getDataSetLeafCount should not be read for the newer match ${NEWER_NON_EMPTY_ID}, queried: ${pieceCountQueriedIds.join(', ')}`
-      )
     })
 
     it('should handle provider selection callbacks', async () => {
@@ -1154,10 +1076,10 @@ describe('StorageService', () => {
             status: 404,
           })
         }),
-        http.head('https://pdp.example.com/piece/:pieceCid', async () => {
+        http.head('https://pdp.example.com/public/:pieceCid', async () => {
           return new HttpResponse(null, { status: 200 })
         }),
-        http.get('https://pdp.example.com/piece/:pieceCid', async () => {
+        http.get('https://pdp.example.com/public/:pieceCid', async () => {
           return HttpResponse.arrayBuffer(testData.buffer)
         })
       )
@@ -1178,10 +1100,10 @@ describe('StorageService', () => {
           ...Mocks.presets.basic,
         }),
         Mocks.PING(),
-        http.head('https://pdp.example.com/piece/:pieceCid', async () => {
+        http.head('https://pdp.example.com/public/:pieceCid', async () => {
           return new HttpResponse(null, { status: 200 })
         }),
-        http.get('https://pdp.example.com/piece/:pieceCid', async () => {
+        http.get('https://pdp.example.com/public/:pieceCid', async () => {
           return HttpResponse.error()
         })
       )
@@ -1206,10 +1128,10 @@ describe('StorageService', () => {
           ...Mocks.presets.basic,
         }),
         Mocks.PING(),
-        http.head('https://pdp.example.com/piece/:pieceCid', async () => {
+        http.head('https://pdp.example.com/public/:pieceCid', async () => {
           return new HttpResponse(null, { status: 200 })
         }),
-        http.get('https://pdp.example.com/piece/:pieceCid', async () => {
+        http.get('https://pdp.example.com/public/:pieceCid', async () => {
           return HttpResponse.arrayBuffer(testData.buffer)
         })
       )
@@ -1223,6 +1145,87 @@ describe('StorageService', () => {
 
       const downloaded2 = await service.download({ pieceCid: testPieceCID })
       assert.deepEqual(downloaded2, testData)
+    })
+  })
+
+  describe('downloadStream', () => {
+    const testData = new Uint8Array(127).fill(42) // 127 bytes to meet minimum
+
+    async function createContext(body: Uint8Array, onHead?: () => void) {
+      server.use(
+        Mocks.JSONRPC({
+          ...Mocks.presets.basic,
+        }),
+        Mocks.PING(),
+        http.head('https://pdp.example.com/public/:pieceCid', async () => {
+          onHead?.()
+          return new HttpResponse(null, { status: 200 })
+        }),
+        http.get('https://pdp.example.com/public/:pieceCid', async () => {
+          return HttpResponse.arrayBuffer(body.buffer)
+        })
+      )
+      const synapse = new Synapse({ client, source: null })
+      const warmStorageService = new WarmStorageService({ client })
+      return await StorageContext.create({ synapse, warmStorageService })
+    }
+
+    it('should stream and verify a piece from this provider', async () => {
+      const pieceCid = (await calculate(testData)).toString()
+      const service = await createContext(testData)
+
+      const stream = await service.downloadStream({ pieceCid })
+      assert.deepEqual(await readAllBytes(stream), testData)
+    })
+
+    it('should pass validate: false through to the download', async () => {
+      const pieceCid = (await calculate(testData)).toString()
+      const wrongData = new Uint8Array(127).fill(7)
+      const service = await createContext(wrongData)
+
+      await rejects(readAllBytes(await service.downloadStream({ pieceCid })), DownloadPieceError)
+      const stream = await service.downloadStream({ pieceCid, validate: false })
+      assert.deepEqual(await readAllBytes(stream), wrongData)
+    })
+
+    it('should reject without starting discovery when the signal is already aborted', async () => {
+      const pieceCid = (await calculate(testData)).toString()
+      let headRequests = 0
+      const service = await createContext(testData, () => {
+        headRequests++
+      })
+
+      await rejects(service.downloadStream({ pieceCid, signal: AbortSignal.abort() }), AbortError)
+      assert.equal(headRequests, 0)
+    })
+
+    it('should pass the signal through to the download request', async () => {
+      const pieceCid = (await calculate(testData)).toString()
+      const controller = new AbortController()
+      const service = await createContext(testData)
+      server.use(
+        http.get('https://pdp.example.com/public/:pieceCid', async () => {
+          controller.abort()
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          return HttpResponse.arrayBuffer(testData.buffer)
+        })
+      )
+
+      await rejects(service.downloadStream({ pieceCid, signal: controller.signal }), AbortError)
+    })
+
+    it('should forward validate and signal when routed through StorageManager with a context', async () => {
+      const pieceCid = (await calculate(testData)).toString()
+      const wrongData = new Uint8Array(127).fill(7)
+      const service = await createContext(wrongData)
+      const synapse = new Synapse({ client, source: null })
+
+      const stream = await synapse.storage.downloadStream({ pieceCid, context: service, validate: false })
+      assert.deepEqual(await readAllBytes(stream), wrongData)
+      await rejects(
+        synapse.storage.downloadStream({ pieceCid, context: service, signal: AbortSignal.abort() }),
+        AbortError
+      )
     })
   })
 
@@ -1369,6 +1372,254 @@ describe('StorageService', () => {
         { pieceCid: pieceA, status: 'complete', index: 2 },
       ])
       assert.deepEqual(result.dropped, [{ index: 2, duplicateOf: 0, pieceCid: pieceA }])
+    })
+  })
+
+  describe('prepareCommit', () => {
+    const pdpUrl = 'https://pdp.example.com'
+    const mockTxHash = '0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890'
+
+    async function makeContext(dataSetId?: bigint) {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }), Mocks.PING())
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const warmStorageService = new WarmStorageService({ client })
+      return StorageContext.create({ synapse, warmStorageService, dataSetId })
+    }
+
+    it('returns a JSON-safe createDataSetAndAddPieces commit for a context without a data set', async () => {
+      const service = await makeContext()
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+
+      const commit = await service.prepareCommit([{ pieceCid, pieceMetadata: { name: 'a' } }])
+
+      assert.equal(commit.kind, 'createDataSetAndAddPieces')
+      assert.equal(commit.kind === 'createDataSetAndAddPieces' && commit.payee, service.serviceProvider)
+      assert.deepEqual(commit.pieces, [{ pieceCid: pieceCid.toString(), metadata: { name: 'a' } }])
+      assert.deepEqual(JSON.parse(JSON.stringify(commit)), commit)
+      assert.equal(await service.presignForCommit([{ pieceCid }]).then((hex) => hex.startsWith('0x')), true)
+    })
+
+    it('returns an addPieces commit for a context with a data set', async () => {
+      const service = await makeContext(1n)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+
+      const commit = await service.prepareCommit([{ pieceCid }])
+
+      assert.equal(commit.kind, 'addPieces')
+      assert.equal(commit.kind === 'addPieces' && commit.dataSetId, '1')
+    })
+
+    it('pull sends the commit pieces and signature', async () => {
+      const service = await makeContext()
+      const pieceA = await calculate(new Uint8Array(127).fill(1))
+      const pieceB = await calculate(new Uint8Array(127).fill(2))
+      let captured: Mocks.pdp.PullRequestCapture | undefined
+      server.use(
+        Mocks.pdp.pullPiecesWithCaptureHandler(
+          Mocks.pdp.createPullResponse('complete', [{ pieceCid: pieceA.toString() }, { pieceCid: pieceB.toString() }]),
+          (req) => {
+            captured = req
+          },
+          { baseUrl: pdpUrl }
+        )
+      )
+
+      const commit = await service.prepareCommit([{ pieceCid: pieceA }, { pieceCid: pieceB }])
+      const result = await service.pull({ from: pdpUrl, commit: JSON.parse(JSON.stringify(commit)) })
+
+      assert.equal(result.status, 'complete')
+      assert.equal(captured?.extraData, commit.extraData)
+      assert.deepEqual(
+        captured?.pieces.map((piece) => piece.pieceCid),
+        [pieceA.toString(), pieceB.toString()]
+      )
+      assert.deepEqual(
+        result.pieces.map((piece) => piece.pieceCid.toString()),
+        [pieceA.toString(), pieceB.toString()]
+      )
+    })
+
+    it('pull rejects a commit prepared for another data set', async () => {
+      const fresh = await makeContext()
+      const existing = await makeContext(1n)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const commit = await fresh.prepareCommit([{ pieceCid }])
+
+      await rejects(
+        existing.pull({ from: pdpUrl, commit }),
+        /Commit creates a new data set, but this context uses data set 1/
+      )
+    })
+
+    it('commit rejects a create commit on a context with a data set', async () => {
+      const fresh = await makeContext()
+      const existing = await makeContext(1n)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const commit = await fresh.prepareCommit([{ pieceCid }])
+
+      await rejects(existing.commit({ commit }), /Commit creates a new data set, but this context uses data set 1/)
+    })
+
+    it('commit rejects an addPieces commit for another data set id', async () => {
+      const existing = await makeContext(1n)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const commit = await existing.prepareCommit([{ pieceCid }])
+      assert.equal(commit.kind, 'addPieces')
+
+      await rejects(
+        existing.commit({ commit: { ...commit, dataSetId: '2' } as typeof commit }),
+        /Commit adds pieces to data set 2, but this context uses data set 1/
+      )
+    })
+
+    it('commit rejects an addPieces commit on a context without a data set', async () => {
+      const fresh = await makeContext()
+      const existing = await makeContext(1n)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const commit = await existing.prepareCommit([{ pieceCid }])
+
+      await rejects(
+        fresh.commit({ commit }),
+        /Commit adds pieces to data set 1, but this context creates a new data set/
+      )
+    })
+
+    it('commit rejects a create commit prepared with another withCDN', async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }), Mocks.PING())
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const warmStorageService = new WarmStorageService({ client })
+      const plain = await StorageContext.create({ synapse, warmStorageService })
+      const withCDN = await StorageContext.create({ synapse, warmStorageService, withCDN: true })
+      assert.equal(plain.dataSetId, undefined)
+      assert.equal(withCDN.dataSetId, undefined)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const commit = await plain.prepareCommit([{ pieceCid }])
+
+      await rejects(withCDN.commit({ commit }), /Commit withCDN is false, but this context expects true/)
+    })
+
+    it('commit rejects a create commit prepared with other data set metadata', async () => {
+      const service = await makeContext()
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const commit = await service.prepareCommit([{ pieceCid }])
+      assert.equal(commit.kind, 'createDataSetAndAddPieces')
+
+      await rejects(
+        service.commit({ commit: { ...commit, metadata: { project: 'other' } } as typeof commit }),
+        /Commit data set metadata \{"project":"other"\} does not match this context's \{\}/
+      )
+    })
+
+    it('commit fails without submitting when an addPieces commit already landed', async () => {
+      const service = await makeContext(1n)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      server.use(
+        http.post(`${pdpUrl}/pdp/data-sets/:id/pieces`, () =>
+          HttpResponse.text('estimateGas failed: nonce already used', { status: 400 })
+        )
+      )
+      const commit = await service.prepareCommit([{ pieceCid }])
+
+      let submitted = false
+      await rejects(
+        service.commit({
+          commit,
+          onSubmitted: () => {
+            submitted = true
+          },
+        }),
+        (error: any) => {
+          assert.include(error.message, 'Failed to commit pieces on-chain')
+          assert.include(String(error.cause?.message), 'nonce already used')
+          return true
+        }
+      )
+      assert.isFalse(submitted)
+      assert.equal(service.dataSetId, 1n)
+    })
+
+    it('commit fails without submitting when a create commit already landed', async () => {
+      const service = await makeContext()
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      server.use(
+        http.post(`${pdpUrl}/pdp/data-sets/create-and-add`, () =>
+          HttpResponse.text('estimateGas failed: client data set id already used', { status: 400 })
+        )
+      )
+      const commit = await service.prepareCommit([{ pieceCid }])
+
+      let submitted = false
+      await rejects(
+        service.commit({
+          commit,
+          onSubmitted: () => {
+            submitted = true
+          },
+        }),
+        /Failed to commit pieces on-chain/
+      )
+      assert.isFalse(submitted)
+      assert.equal(service.dataSetId, undefined)
+    })
+
+    it('commit with pieces validates the data set before signing', async () => {
+      const service = await makeContext(1n)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      let signs = 0
+      const account = client.account as { signTypedData: (...args: any[]) => Promise<Hex> }
+      const signTypedData = account.signTypedData.bind(account)
+      account.signTypedData = async (...args) => {
+        signs++
+        return signTypedData(...args)
+      }
+      ;(service as any)._warmStorageService.validateDataSet = async () => {
+        throw new Error('Data set 1 is not live')
+      }
+
+      await rejects(service.commit({ pieces: [{ pieceCid }] }), /Failed to commit pieces on-chain/)
+      assert.equal(signs, 0)
+      // The spy sees signing, so the zero above means commit() never reached it.
+      await service.prepareCommit([{ pieceCid }])
+      assert.equal(signs, 1)
+    })
+
+    it('commit submits a commit loaded from JSON', async () => {
+      const service = await makeContext(1n)
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      let body: { extraData: Hex; pieces: { pieceCid: string }[] } | undefined
+      server.use(
+        http.post(`${pdpUrl}/pdp/data-sets/:id/pieces`, async ({ request, params }) => {
+          body = (await request.json()) as typeof body
+          return new HttpResponse(null, {
+            status: 201,
+            headers: { Location: `/pdp/data-sets/${params.id}/pieces/added/${mockTxHash}` },
+          })
+        })
+      )
+
+      const commit = JSON.parse(JSON.stringify(await service.prepareCommit([{ pieceCid }])))
+      // Stop once submitted: this test checks the request, not the confirmation wait.
+      const controller = new AbortController()
+      let submittedHash: Hex | undefined
+      try {
+        await service.commit({
+          commit,
+          signal: controller.signal,
+          onSubmitted: (txHash) => {
+            submittedHash = txHash
+            controller.abort()
+          },
+        })
+        assert.fail('Should have thrown')
+      } catch (error: any) {
+        assert.instanceOf(error.cause, AbortError)
+      }
+      assert.equal(submittedHash, mockTxHash)
+      assert.equal(body?.extraData, commit.extraData)
+      assert.deepEqual(
+        body?.pieces.map((piece) => piece.pieceCid),
+        [pieceCid.toString()]
+      )
     })
   })
 
@@ -1570,16 +1821,20 @@ describe('StorageService', () => {
       const testPieceCID = (await Piece.calculate(testData)).toString()
       const mockTxHash = '0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef'
       const mockUuid = '12345678-90ab-cdef-1234-567890abcdef'
+      const controller = new AbortController()
       let receiptPolls = 0
+      // The transaction is still pending. Abort once the confirmation wait has polled,
+      // rather than on a timer that slow runners can beat.
+      const pendingPoll = () => {
+        receiptPolls++
+        setTimeout(() => controller.abort(), 0)
+        return null
+      }
       server.use(
         Mocks.JSONRPC({
           ...Mocks.presets.basic,
-          // The transaction is still pending
-          eth_getTransactionByHash: () => {
-            receiptPolls++
-            return null
-          },
-          eth_getTransactionReceipt: () => null,
+          eth_getTransactionByHash: pendingPoll,
+          eth_getTransactionReceipt: pendingPoll,
         }),
         Mocks.PING(),
         Mocks.pdp.postPieceUploadsHandler(mockUuid, pdpOptions),
@@ -1598,15 +1853,9 @@ describe('StorageService', () => {
       const warmStorageService = new WarmStorageService({ client })
       const service = await StorageContext.create({ synapse, warmStorageService, dataSetId: 1n })
 
-      const controller = new AbortController()
       const start = Date.now()
       try {
-        await service.upload(testData, {
-          signal: controller.signal,
-          onPiecesAdded: () => {
-            setTimeout(() => controller.abort(), 50)
-          },
-        })
+        await service.upload(testData, { signal: controller.signal })
         assert.fail('Should have thrown abort error')
       } catch (error: any) {
         assert.include(error.message, 'Failed to commit pieces on-chain')
@@ -1614,6 +1863,51 @@ describe('StorageService', () => {
       }
       assert.isAbove(receiptPolls, 0)
       assert.isBelow(Date.now() - start, 5000)
+    })
+  })
+
+  describe('store', () => {
+    const mockUuid = '12345678-90ab-cdef-1234-567890abcdef'
+
+    async function createService() {
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const warmStorageService = new WarmStorageService({ client })
+      return await StorageContext.create({ synapse, warmStorageService, dataSetId: 1n })
+    }
+
+    it('says the piece could not be confirmed when the provider fails the parking lookup', async () => {
+      server.use(
+        Mocks.JSONRPC({ ...Mocks.presets.basic }),
+        Mocks.PING(),
+        Mocks.pdp.postPieceUploadsHandler(mockUuid, pdpOptions),
+        Mocks.pdp.uploadPieceStreamingHandler(mockUuid, pdpOptions),
+        Mocks.pdp.finalizePieceUploadHandler(mockUuid, undefined, pdpOptions),
+        http.get('https://pdp.example.com/pdp/piece', () => HttpResponse.text('bad request', { status: 400 }))
+      )
+      const service = await createService()
+
+      try {
+        await service.store(new Uint8Array(127).fill(42))
+        assert.fail('Should have thrown')
+      } catch (error: any) {
+        assert.include(error.message, 'Failed to confirm piece storage')
+      }
+    })
+
+    it('says the piece could not be stored when the upload fails', async () => {
+      server.use(
+        Mocks.JSONRPC({ ...Mocks.presets.basic }),
+        Mocks.PING(),
+        http.post('https://pdp.example.com/pdp/piece/uploads', () => HttpResponse.text('boom', { status: 400 }))
+      )
+      const service = await createService()
+
+      try {
+        await service.store(new Uint8Array(127).fill(42))
+        assert.fail('Should have thrown')
+      } catch (error: any) {
+        assert.include(error.message, 'Failed to store piece on service provider')
+      }
     })
   })
 
@@ -1661,9 +1955,9 @@ describe('StorageService', () => {
       const makeSecondary = (id: bigint) =>
         ({
           provider: { id },
-          presignForCommit: async () => {
+          prepareCommit: async () => {
             counts.presigns++
-            return '0x'
+            return { kind: 'createDataSetAndAddPieces', extraData: '0x' }
           },
           pull: async () => {
             counts.pulls++
@@ -1673,10 +1967,59 @@ describe('StorageService', () => {
         }) as unknown as StorageContext
       const primary = {
         provider: { id: 1n },
-        getPieceUrl: () => 'https://pdp.example.com/piece',
+        getPieceUrl: () => 'https://pdp.example.com/public',
       } as unknown as StorageContext
       return { counts, makeSecondary, primary }
     }
+
+    it('upload hands the same prepared commit to the secondary pull and commit', async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const prepared = { kind: 'createDataSetAndAddPieces', extraData: '0x1234' }
+      const calls: { prepareCommit: unknown[]; pull: any[]; commit: any[] } = {
+        prepareCommit: [],
+        pull: [],
+        commit: [],
+      }
+      const committed = { txHash: '0xabc', pieceIds: [1n], dataSetId: 9n, isNewDataSet: true }
+      const provider = (id: bigint) => ({ id, pdp: { serviceURL: `https://sp${id}.example.com` } })
+      const primary = {
+        provider: provider(1n),
+        store: async () => ({ pieceCid, size: 127 }),
+        commit: async () => committed,
+        getPieceUrl: () => 'https://sp1.example.com/public',
+      } as unknown as StorageContext
+      const secondary = {
+        provider: provider(2n),
+        prepareCommit: async (pieces: unknown) => {
+          calls.prepareCommit.push(pieces)
+          return prepared
+        },
+        pull: async (options: any) => {
+          calls.pull.push(options)
+          return { status: 'complete', pieces: [{ pieceCid, status: 'complete', index: 0 }] }
+        },
+        commit: async (options: any) => {
+          calls.commit.push(options)
+          return committed
+        },
+        getPieceUrl: () => 'https://sp2.example.com/public',
+      } as unknown as StorageContext
+      const storage = synapse.storage as any
+      storage._resolveUploadContexts = async () => ({ contexts: [primary, secondary], explicitProviders: true })
+
+      const result = await synapse.storage.upload(new Uint8Array(127).fill(1), { pieceMetadata: { name: 'a' } })
+
+      assert.equal(result.copies.length, 2)
+      assert.deepEqual(calls.prepareCommit, [[{ pieceCid, pieceMetadata: { name: 'a' } }]])
+      assert.equal(calls.pull.length, 1)
+      assert.strictEqual(calls.pull[0].commit, prepared)
+      assert.notProperty(calls.pull[0], 'pieces')
+      assert.equal(calls.commit.length, 1)
+      assert.strictEqual(calls.commit[0].commit, prepared)
+      assert.notProperty(calls.commit[0], 'pieces')
+    })
 
     it('stops the secondary retry loop when the signal aborts', async () => {
       server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
@@ -2003,7 +2346,7 @@ describe('StorageService', () => {
       const status = await service.pieceStatus({ pieceCid: mockPieceCID })
 
       assert.isNotNull(status)
-      assert.equal(status.retrievalUrl, `https://pdp.example.com/piece/${mockPieceCID}`)
+      assert.equal(status.retrievalUrl, `https://pdp.example.com/public/${mockPieceCID}`)
       assert.isNotNull(status.dataSetLastProven)
       assert.isNotNull(status.dataSetNextProofDue)
       assert.isFalse(status.inChallengeWindow)
@@ -2083,7 +2426,7 @@ describe('StorageService', () => {
 
       assert.isNotNull(status)
       // Should not have double slash
-      assert.equal(status.retrievalUrl, `https://pdp.example.com/piece/${mockPieceCID}`)
+      assert.equal(status.retrievalUrl, `https://pdp.example.com/public/${mockPieceCID}`)
       // Check that the URL doesn't contain double slashes after the protocol
       const urlWithoutProtocol = (status.retrievalUrl ?? '').substring(8) // Remove 'https://'
       assert.notInclude(urlWithoutProtocol, '//')

@@ -1,6 +1,6 @@
 ---
 title: Share encrypted data
-description: Give session keys, agents and other people access to encrypted files, from a whole keyspace down to one piece.
+description: Give session keys, agents and other people access to encrypted files, from a whole group key down to one piece.
 sidebar:
   order: 2
 ---
@@ -9,18 +9,18 @@ Share encrypted data by giving the recipient a key, not by re-encrypting the dat
 
 | Key shared | What the recipient can decrypt |
 | --- | --- |
-| Keyspace key | Every piece in the keyspace. |
-| Scope key | Pieces in that scope and its descendants, including future pieces. |
+| Group key | Every piece in the group key. |
+| A group’s key | Pieces in that group and its descendants, including future pieces. |
 | Piece key | One piece, effectively read-only. |
 | Share link | One piece. |
 
 :::note[]
-The examples follow on from [Encrypt a file](/developer-guides/encryption/encrypt-a-file/): `keyspaceKey` and `ref` come from `keyspaceKeys()`, and `through()`, `toCar()` and `fromCar()` are the helpers defined there for [the upload format](/developer-guides/encryption/encrypt-a-file/#the-upload-format).
+The examples follow on from [Encrypt a file](/developer-guides/encryption/encrypt-a-file/): `groupKey` comes from `deriveGroupKey(account, ref)`, and `through()`, `toCar()` and `fromCar()` are the helpers defined there for [the upload format](/developer-guides/encryption/encrypt-a-file/#the-upload-format).
 :::
 
-## Share a keyspace or scope with a session key
+## Share a group key or group with a session key
 
-A [session key](/developer-guides/session-keys/) cannot sign as the owner, so it cannot derive encryption keys itself. Instead, the owner signs a root claim for it with [`rootClaim()`](/reference/filoz/keysmith/functions/rootclaim/), which costs one wallet prompt beyond deriving the keyspace key, and wraps the claimed node's key to the session key's public key. Share a scope rather than the whole keyspace when the session needs only one branch of your data.
+A [session key](/developer-guides/session-keys/) cannot sign as the owner, so it cannot derive encryption keys itself. Instead, the owner signs a root claim for it with [`rootClaim()`](/reference/filoz/keysmith/functions/rootclaim/), which costs one wallet prompt beyond deriving the group key, and wraps the claimed node's key to the session key's public key. Share a group rather than the whole group key when the session needs only one branch of your data.
 
 ```ts twoslash
 // @lib: esnext,dom
@@ -29,25 +29,25 @@ import { calibration } from '@filoz/synapse-sdk'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 
 const account = privateKeyToAccount('0x...')
-declare const keyspaceKey: Uint8Array
-declare const ref: Keysmith.KeyspaceRef
+declare const groupKey: Uint8Array
+declare const ref: Keysmith.GroupKeyRef
 const sessionPrivateKey = generatePrivateKey()
 // ---cut---
 // The session key publishes its address and its key-agreement public key.
 const sessionAddress = privateKeyToAccount(sessionPrivateKey).address
 const sessionPublicKey = Keysmith.publicKeyOf(sessionPrivateKey)
 
-// The owner claims one scope (or 'keyspace') for the session key, and wraps that node's key to it.
+// The owner claims one group (or 'groupKey') for the session key, and wraps that node's key to it.
 const { chain, nodeKey } = await Keysmith.rootClaim(account, {
   ...ref,
   chainId: BigInt(calibration.id),
-  kk: keyspaceKey,
-  node: 'scope:agent-memory',
+  groupKey,
+  node: 'group:agent-memory',
   bearer: sessionAddress,
   maxDepth: 1, // the session key may delegate one more level; 0 forbids it
   expires: Math.floor(Date.now() / 1000) + 24 * 60 * 60, // unix seconds: use the session key's expiry
 })
-const grant = await Keysmith.wrapTo(sessionPublicKey, nodeKey, Keysmith.grantDescriptor(ref, 'scope:agent-memory'))
+const grant = await Keysmith.wrapTo(sessionPublicKey, nodeKey, Keysmith.grantDescriptor(ref, 'group:agent-memory'))
 
 // Bytes to send or store. Use Base64 or similar over a text channel.
 const delivery = Keysmith.encodeDelivery(chain, grant)
@@ -57,9 +57,9 @@ The delivery covers reading: decrypting, and fetching from restricted data sets 
 
 ## Encrypt and decrypt with a received delivery
 
-The recipient opens the delivery with its private key. [`openDelivery()`](/reference/filoz/keysmith/functions/opendelivery/) checks the chain's signatures, expiry and narrowing, that the recipient is its final bearer, and that the key matches the commitment the owner signed. [`writeTarget()`](/reference/filoz/keysmith/functions/writetarget/) then picks the key for a new piece: it takes the keyspace from the grant and refuses a scope the grant does not cover.
+The recipient opens the delivery with its private key. [`openDelivery()`](/reference/filoz/keysmith/functions/opendelivery/) checks the chain's signatures, expiry and narrowing, that the recipient is its final bearer, and that the key matches the commitment the owner signed. [`writeTarget()`](/reference/filoz/keysmith/functions/writetarget/) then picks the key for a new piece: it takes the group key id from the grant and refuses a group the grant does not cover.
 
-Anyone can send anyone a delivery, so check that it names the owner and keyspace you expect before writing with it.
+Anyone can send anyone a delivery, so check that it names the owner and group key id you expect before writing with it.
 
 ```ts twoslash
 // @lib: esnext,dom
@@ -69,7 +69,7 @@ import type { Hex } from 'viem'
 
 declare const sessionPrivateKey: Hex
 declare const delivery: Uint8Array
-declare const expected: Keysmith.KeyspaceRef
+declare const expected: Keysmith.GroupKeyRef
 declare const original: Uint8Array
 declare const downloaded: Uint8Array
 declare function through(bytes: Uint8Array, transform: ReadableWritablePair<Uint8Array, Uint8Array>): Promise<Uint8Array>
@@ -77,17 +77,17 @@ declare function toCar(content: Uint8Array, name?: string): Promise<Uint8Array>
 declare function fromCar(car: Uint8Array): Promise<Uint8Array>
 // ---cut---
 const { key, grant, claim } = await Keysmith.openDelivery(sessionPrivateKey, delivery)
-if (claim.owner.toLowerCase() !== expected.owner.toLowerCase() || claim.keyspace !== expected.keyspace) {
-  throw new Error('This delivery is for another keyspace')
+if (claim.owner.toLowerCase() !== expected.owner.toLowerCase() || claim.groupKeyId !== expected.groupKeyId) {
+  throw new Error('This delivery is for another group key')
 }
 
-// Encrypt a new piece in the agent-memory scope, packed CAR-in-CAR.
+// Encrypt a new piece in the agent-memory group, packed CAR-in-CAR.
 const target = Keysmith.writeTarget(grant, key, 'agent-memory')
 const salt = Keysmith.newSalt()
 const inner = await toCar(original, 'notes.txt')
 const piece = await toCar(await through(inner, fee.encrypt({
   cek: Keysmith.pieceKey(target.key, salt),
-  appMetadata: Keysmith.pieceMetadata(target.ref, { salt, scope: target.scope }),
+  appMetadata: Keysmith.pieceMetadata(target.ref, { salt, group: target.group }),
   contentLength: inner.byteLength,
   contentType: 'application/vnd.ipld.car',
 })))
@@ -98,9 +98,9 @@ const restored = await fromCar(await through(await fromCar(downloaded), fee.decr
 
 To fetch from a restricted data set, the recipient signs each request with the delivery's chain: see [Fetch a gated piece](/developer-guides/encryption/access-control/#fetch-a-gated-piece).
 
-## Pass a narrower scope on
+## Pass a narrower group on
 
-A recipient holding a scope can share a scope beneath it, for example with a sub-agent, without involving the owner's wallet, as long as its link's `maxDepth` is above 0. [`delegateClaim()`](/reference/filoz/keysmith/functions/delegateclaim/) adds a link to the chain and derives the narrower key. Keys derive only downward, so the sub-agent cannot reach data outside of the narrow area allowed, and a link can never widen access or extend the owner's expiry.
+A recipient holding a group can share a group beneath it, for example with a sub-agent, without involving the owner's wallet, as long as its link's `maxDepth` is above 0. [`delegateClaim()`](/reference/filoz/keysmith/functions/delegateclaim/) adds a link to the chain and derives the narrower key. Keys derive only downward, so the sub-agent cannot reach data outside of the narrow area allowed, and a link can never widen access or extend the owner's expiry.
 
 ```ts twoslash
 // @lib: esnext,dom
@@ -117,14 +117,14 @@ const { key, claim, chain } = await Keysmith.openDelivery(sessionPrivateKey, del
 
 const { chain: next, nodeKey } = await Keysmith.delegateClaim(privateKeyToAccount(sessionPrivateKey), chain, {
   parentKey: key,
-  node: 'scope:agent-memory/notes',
+  node: 'group:agent-memory/notes',
   bearer: agentAddress,
   maxDepth: 0, // the sub-agent may not pass it on
 })
 const agentGrant = await Keysmith.wrapTo(
   agentPublicKey,
   nodeKey,
-  Keysmith.grantDescriptor(claim, 'scope:agent-memory/notes'),
+  Keysmith.grantDescriptor(claim, 'group:agent-memory/notes'),
 )
 const agentDelivery = Keysmith.encodeDelivery(next, agentGrant)
 ```
@@ -149,8 +149,8 @@ import type { PieceCID } from '@filoz/synapse-sdk'
 import * as fee from 'filecoin-encryption-envelope'
 import type { Hex } from 'viem'
 
-declare const keyspaceKey: Uint8Array
-declare const ref: Keysmith.KeyspaceRef
+declare const groupKey: Uint8Array
+declare const ref: Keysmith.GroupKeyRef
 declare const piece: Uint8Array
 declare const pieceCid: PieceCID
 declare const recipientPublicKey: Hex
@@ -160,7 +160,7 @@ const { appMetadata } = await fee.parse(await fromCar(piece))
 const metadata = appMetadata as Keysmith.PieceMetadata
 const grant = await Keysmith.wrapTo(
   recipientPublicKey,
-  Keysmith.keyForEnvelope(keyspaceKey, metadata),
+  Keysmith.keyForEnvelope(groupKey, metadata),
   Keysmith.grantDescriptor(ref, Keysmith.pieceNode(metadata)),
 )
 // The PieceCID is informational: it is not part of what the grant authenticates.
@@ -205,7 +205,7 @@ The key material sits in the URL fragment, which browsers do not send to any ser
 ## From the command line
 
 :::note[]
-At the current time the packaged `filecoin-pin` utility and Filecoin Pay login console only support sharing the entire Keyspace, meaning that all delegated sessions have access to all data in a user's dataset. However the Keysmith API supports finer-grained sharing of just a subset of data uploads for fine-grained encryption control.
+At the current time the packaged `filecoin-pin` utility and Filecoin Pay login console only support sharing the entire group key, meaning that all delegated sessions have access to all data in a user's dataset. However the Keysmith API supports finer-grained sharing of just a subset of data uploads for fine-grained encryption control.
 :::
 
 Filecoin Pin encrypts, shares and decrypts without any code:
@@ -227,5 +227,5 @@ See [Encrypted Uploads](https://github.com/filecoin-project/filecoin-pin#encrypt
 
 ## Limits
 
-* **Keys cannot be revoked.** A shared key keeps opening what it covers, including future pieces under a shared scope. A claim's expiry stops fetching from restricted data sets, not decrypting.
-* **Check who a delivery is from.** `openDelivery()` proves the chain starts at the owner it names, but not that this is the owner you expected. If your app accepts deliveries from someone else they could send you a key from the wrong keyspace, and make your data unrecoverable, so compare the claim's owner and keyspace before writing with it. The `filecoin-pin` utility does this for you.
+* **Keys cannot be revoked.** A shared key keeps opening what it covers, including future pieces under a shared group. A claim's expiry stops fetching from restricted data sets, not decrypting.
+* **Check who a delivery is from.** `openDelivery()` proves the chain starts at the owner it names, but not that this is the owner you expected. If your app accepts deliveries from someone else they could send you a key from the wrong group key, and make your data unrecoverable, so compare the claim's owner and group key id before writing with it. The `filecoin-pin` utility does this for you.

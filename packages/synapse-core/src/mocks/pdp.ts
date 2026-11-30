@@ -75,25 +75,29 @@ export function findAnyPieceHandler(found: boolean, options: PDPMockOptions = {}
  */
 export function postPieceHandler(pieceCid: string, uuid?: string, options: PDPMockOptions = {}) {
   const baseUrl = options.baseUrl ?? 'https://pdp.example.com'
-  return http.post<Record<string, never>, { pieceCid: string }>(`${baseUrl}/pdp/piece`, async ({ request }) => {
-    const body = await request.json()
-    assert(body != null, 'Body should be defined')
-    assert(body.pieceCid != null, 'PieceCID should be defined')
-    assert.strictEqual(body.pieceCid, pieceCid, 'PieceCID should match expected value')
-    if (uuid == null) {
-      // parked piece found
-      return HttpResponse.json({
-        pieceCid,
+  return http.post<Record<string, never>, { pieceCid: string; read?: string }>(
+    `${baseUrl}/pdp/piece`,
+    async ({ request }) => {
+      const body = await request.json()
+      assert(body != null, 'Body should be defined')
+      assert(body.pieceCid != null, 'PieceCID should be defined')
+      assert.strictEqual(body.pieceCid, pieceCid, 'PieceCID should match expected value')
+      assert.strictEqual(body.read, 'public', 'read should be public')
+      if (uuid == null) {
+        // parked piece found
+        return HttpResponse.json({
+          pieceCid,
+        })
+      }
+      // Piece does not exist, proceed to create a new upload request
+      return HttpResponse.text('Created', {
+        status: 201,
+        headers: {
+          Location: `/pdp/piece/upload/${uuid}`,
+        },
       })
     }
-    // Piece does not exist, proceed to create a new upload request
-    return HttpResponse.text('Created', {
-      status: 201,
-      headers: {
-        Location: `/pdp/piece/upload/${uuid}`,
-      },
-    })
-  })
+  )
 }
 
 export function uploadPieceHandler(uuid: string, options: PDPMockOptions = {}) {
@@ -143,10 +147,11 @@ export function uploadPieceStreamingHandler(uuid: string, options: PDPMockOption
  */
 export function finalizePieceUploadHandler(uuid: string, expectedPieceCid?: string, options: PDPMockOptions = {}) {
   const baseUrl = options.baseUrl ?? 'https://pdp.example.com'
-  return http.post<{ uuid: string }, { pieceCid: string }>(
+  return http.post<{ uuid: string }, { pieceCid: string; read?: string }>(
     `${baseUrl}/pdp/piece/uploads/${uuid}`,
     async ({ request }) => {
       const body = await request.json()
+      assert.strictEqual(body.read, 'public', 'read should be public')
       if (expectedPieceCid != null) {
         assert.equal(body.pieceCid, expectedPieceCid, 'PieceCID should match expected value')
       }
@@ -191,15 +196,19 @@ export function streamingUploadHandlers(options: PDPMockOptions = {}) {
     }),
 
     // Step 3: Finalize with PieceCID
-    http.post<{ uuid: string }, { pieceCid: string }>(`${baseUrl}/pdp/piece/uploads/:uuid`, async ({ request }) => {
-      const body = await request.json()
-      return HttpResponse.json(
-        { pieceCid: body.pieceCid },
-        {
-          status: 200,
-        }
-      )
-    }),
+    http.post<{ uuid: string }, { pieceCid: string; read?: string }>(
+      `${baseUrl}/pdp/piece/uploads/:uuid`,
+      async ({ request }) => {
+        const body = await request.json()
+        assert.strictEqual(body.read, 'public', 'read should be public')
+        return HttpResponse.json(
+          { pieceCid: body.pieceCid },
+          {
+            status: 200,
+          }
+        )
+      }
+    ),
   ]
 }
 
@@ -443,6 +452,56 @@ export function pullPiecesProgressionHandler(
         pieceCid: p.pieceCid,
         status: currentStatus,
       })),
+    }
+
+    return HttpResponse.json(response, { status: 200 })
+  })
+}
+
+/**
+ * Overall pull status the way Curio's `ComputeOverallStatus` derives it: non-terminal while any piece is still
+ * running, then `failed` only when every piece failed, otherwise `complete`.
+ */
+function overallPullStatus(statuses: pullPiecesApiRequest.PullStatus[]): pullPiecesApiRequest.PullStatus {
+  for (const running of ['retrying', 'inProgress', 'pending'] as const) {
+    if (statuses.includes(running)) {
+      return running
+    }
+  }
+  if (statuses.length === 0) {
+    return 'pending'
+  }
+  return statuses.every((status) => status === 'failed') ? 'failed' : 'complete'
+}
+
+/**
+ * Creates a handler that answers each requested piece with its own status, like Curio does for a batched pull.
+ * The overall status follows Curio's rules (see `overallPullStatus`). Like Curio, it answers 400 when a
+ * request repeats a PieceCID.
+ */
+export function pullPiecesPerPieceHandler(
+  statusFor: (pieceCid: string) => pullPiecesApiRequest.PullStatus,
+  captureCallback?: (request: PullRequestCapture) => void,
+  options: PDPMockOptions = {}
+) {
+  const baseUrl = options.baseUrl ?? 'http://pdp.local'
+
+  return http.post(`${baseUrl}/pdp/piece/pull`, async ({ request }) => {
+    const body = (await request.json()) as PullRequestCapture
+    captureCallback?.(body)
+
+    if (new Set(body.pieces.map((piece) => piece.pieceCid)).size !== body.pieces.length) {
+      return HttpResponse.text('duplicate pieceCid', { status: 400 })
+    }
+
+    const pieces = body.pieces.map((piece) => ({ pieceCid: piece.pieceCid, status: statusFor(piece.pieceCid) }))
+    const response: pullPiecesApiRequest.ReturnType = {
+      status: overallPullStatus(pieces.map((piece) => piece.status)),
+      pieces,
+    }
+
+    if (options.debug) {
+      console.debug('SP Pull Mock: returning per-piece response', response)
     }
 
     return HttpResponse.json(response, { status: 200 })

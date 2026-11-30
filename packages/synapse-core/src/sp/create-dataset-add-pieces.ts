@@ -8,10 +8,11 @@ import type { AtLeastOnePieceRequiredError } from '../errors/warm-storage.ts'
 import type { PieceCID } from '../piece/piece-cid.ts'
 import { signCreateDataSetAndAddPieces } from '../typed-data/sign-create-dataset-add-pieces.ts'
 import { throwIfAborted } from '../utils/abort.ts'
+import { assertAddPiecesFit } from '../utils/add-pieces-fits.ts'
 import { RETRY_CONSTANTS } from '../utils/constants.ts'
 import { type DroppedPiece, dedupePieces } from '../utils/dedupe-pieces.ts'
 import { datasetMetadataObjectToEntry, type MetadataObject, pieceMetadataObjectToEntry } from '../utils/metadata.ts'
-import { assertAddPiecesFit } from './add-pieces-fits.ts'
+import { serviceURLJoin } from '../utils/service-url.ts'
 
 export namespace createDataSetAndAddPiecesApiRequest {
   export type OptionsType = {
@@ -66,7 +67,7 @@ export async function createDataSetAndAddPiecesApiRequest(
   options: createDataSetAndAddPiecesApiRequest.OptionsType
 ): Promise<createDataSetAndAddPiecesApiRequest.OutputType> {
   // Send the create data set message to the PDP
-  const response = await request.post(new URL(`pdp/data-sets/create-and-add`, options.serviceURL), {
+  const response = await request.post(serviceURLJoin(`pdp/data-sets/create-and-add`, options.serviceURL), {
     json: {
       recordKeeper: options.recordKeeper,
       extraData: options.extraData,
@@ -86,7 +87,7 @@ export async function createDataSetAndAddPiecesApiRequest(
 
   if (response.error) {
     if (HttpError.is(response.error)) {
-      throw new CreateDataSetError(await response.error.response.text())
+      throw await CreateDataSetError.fromHttpError(response.error)
     }
     throw response.error
   }
