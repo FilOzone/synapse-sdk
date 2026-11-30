@@ -134,7 +134,7 @@ Sharing combines three pieces. Most applications only handle the last one, the d
 
 | Piece | What it is | Made with | Opened or checked with |
 | --- | --- | --- | --- |
-| **Wrap** (a **grant**) | One node's key (keyspace, scope or piece), encrypted to the recipient's key-agreement public key, with a descriptor naming the owner, keyspace and node | [`wrapTo()`](/reference/filoz/keysmith/functions/wrapto/) | [`unwrapWith()`](/reference/filoz/keysmith/functions/unwrapwith/), with the recipient's private key |
+| **Wrap** (a **grant**) | One node's key (group key, group or piece), encrypted to the recipient's key-agreement public key, with a descriptor naming the owner, group key id and node | [`wrapTo()`](/reference/filoz/keysmith/functions/wrapto/) | [`unwrapWith()`](/reference/filoz/keysmith/functions/unwrapwith/), with the recipient's private key |
 | **Claim** | A signed link: *this bearer may read this node until this time, and add this many more links*. The owner's wallet signs the root; each later link is signed by the bearer before it. A **claim chain** is the root and its links, up to 8 | [`rootClaim()`](/reference/filoz/keysmith/functions/rootclaim/), [`delegateClaim()`](/reference/filoz/keysmith/functions/delegateclaim/) | [`verifyChain()`](/reference/filoz/keysmith/functions/verifychain/) |
 | **Delivery** | A claim chain and the grant for its last link, as one blob | [`encodeDelivery()`](/reference/filoz/keysmith/functions/encodedelivery/) | [`openDelivery()`](/reference/filoz/keysmith/functions/opendelivery/) |
 
@@ -146,7 +146,7 @@ owner wallet ──root claim──▶ session key ──link──▶ sub-agent
 
 * **The grant decrypts; the chain fetches.** A grant on its own is enough to decrypt, but nothing in it shows who made it, and a Storage Provider cannot check it. The chain proves the owner allowed this bearer, and providers check it before serving [restricted data sets](/developer-guides/encryption/access-control/).
 * **They check each other.** Each link commits to its node's key, so `openDelivery()` checks that the unwrapped key is the one the claim's signer committed to, and that the recipient is the chain's final bearer.
-* **The key never travels to a provider.** To fetch, the bearer signs a short-lived request for one piece and sends it with the chain as a *presentation*, in the `Authorization` header. The grant stays with the bearer.
+* **The key never travels to a provider.** To fetch, the bearer signs a short-lived request for the CID it fetches and sends it with the chain as a *presentation*, in the `Authorization` header. The grant stays with the bearer.
 * **Use deliveries by default.** A bare grant suits encryption-only sharing, such as a [share link's](/developer-guides/encryption/share-encrypted-data/#share-link-a-single-piece) access key. Anything that may fetch from a restricted data set needs a delivery.
 
 The recipient's key-agreement public key comes from [`publicKeyOf()`](/reference/filoz/keysmith/functions/publickeyof/), derived from its private key. It is not the public key behind its address, so the recipient publishes it alongside its address.

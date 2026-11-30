@@ -83,7 +83,7 @@ file or folder
 
 1. **Inner CAR.** Import the content with the [unixfs-v1-2025 profile](https://github.com/ipfs/specs/pull/499) under a wrapping directory that holds one entry, the file or folder under its own name.
 2. **Envelope.** Encrypt the inner CAR with FEE, setting `contentType` to `application/vnd.ipld.car` and `appMetadata` to Keysmith's [`pieceMetadata()`](/reference/filoz/keysmith/functions/piecemetadata/).
-3. **Outer CAR.** Import the envelope as a single UnixFS file next to the inner CAR, and upload the two as a CAR file as the piece. Its root CID is the upload's *encrypted root CID*, which IPFS gateways serve when the data set has IPFS indexing.
+3. **Outer CAR.** Import the envelope as a single UnixFS file, and upload it as a CAR file as the piece. Its root CID is the upload's *encrypted root CID*, which IPFS gateways serve when the data set has IPFS indexing and is not [restricted](/developer-guides/encryption/access-control/).
 
 The example below builds this for one file, with `toCar()` and `fromCar()` helpers at the end of the script. For a folder, the inner CAR holds the whole tree: use `filecoin-pin add --encrypt`, or follow [the full format description](https://github.com/filecoin-project/filecoin-pin/blob/master/documentation/encryption.md#format-for-integrators). A shared package for reading and writing it is planned ([#1040](https://github.com/FilOzone/synapse-sdk/issues/1040)).
 

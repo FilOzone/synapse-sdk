@@ -189,7 +189,7 @@ const decrypted = await through(await fromCar(downloaded), fee.decrypt(Keysmith.
 const restored = await fromCar(decrypted)
 ```
 
-A piece grant is a bare grant, with no claim chain: it decrypts the piece, but cannot fetch it from a restricted data set. Sharing single pieces from restricted data sets is still being designed.
+A piece grant is a bare grant, with no claim chain: it decrypts the piece, but cannot fetch it from a restricted data set. To share a single piece from a restricted data set, send a delivery instead: a claim for the piece's node ([`pieceNode()`](/reference/filoz/keysmith/functions/piecenode/)), with the piece's labels as `piece` in [`rootClaim()`](/reference/filoz/keysmith/functions/rootclaim/) or [`delegateClaim()`](/reference/filoz/keysmith/functions/delegateclaim/).
 
 ### Share link a single piece
 
