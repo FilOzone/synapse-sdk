@@ -239,6 +239,9 @@ describe('PieceCID', () => {
       ['padding larger than its tree', [0x80, 0x01, 0x02]],
       // Height 49 with one byte more padding than 127n << 47n can hold.
       ['padding just above a large tree capacity', [0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0xe0, 0x1f, 49]],
+      ['a tree above height 58', [0x00, 59]],
+      // 127 bytes at height 3 fit in height 2.
+      ['a non-minimal tree', [0x7f, 0x03]],
     ] as const) {
       it(`rejects a PieceCID with ${label}`, () => {
         // CIDv1, raw codec, PieceCID multihash, digest length, padding and height.
@@ -248,6 +251,34 @@ describe('PieceCID', () => {
         assert.isNull(Piece.tryFrom(bytes))
       })
     }
+
+    for (const [label, digestPrefix, height, size] of [
+      ['the smallest tree holding nothing', [0x7f, 0x02], 2, 0],
+      ['a height 3 tree just over half full', [0x7e, 0x03], 3, 128],
+    ] as const) {
+      it(`accepts a PieceCID with ${label}`, () => {
+        const bytes = new Uint8Array(5 + digestPrefix.length + 32)
+        bytes.set([0x01, 0x55, 0x91, 0x20, digestPrefix.length + 32, ...digestPrefix])
+        const piece = Piece.from(bytes)
+        assert.strictEqual(piece.height, height)
+        assert.strictEqual(piece.size, size)
+      })
+    }
+
+    it('accepts a PieceCID at the maximum height', () => {
+      const bytes = new Uint8Array(5 + 2 + 32)
+      bytes.set([0x01, 0x55, 0x91, 0x20, 2 + 32, 0x00, 58])
+      const piece = Piece.from(bytes)
+      assert.strictEqual(piece.height, 58)
+      assert.strictEqual(piece.paddedSize, 32n << 58n)
+    })
+
+    // FRC-0069 invalid test vector: 508 bytes at height 5, minimal height is 4.
+    it('rejects the FRC-0069 non-minimal tree vector', () => {
+      const cid = 'bafkzcibd7qbqlxticxolgseegik2stpfgkkuwyf6kufex3doorkvmzpjuxwe4dz4'
+      assert.throws(() => Piece.from(cid), RangeError, /smaller tree/)
+      assert.isNull(Piece.tryFrom(cid))
+    })
 
     // Locks in the digest-shape validation. A CID with the correct codec and
     // multihash code but a truncated digest (only padding + height, no root)

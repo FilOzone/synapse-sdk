@@ -14,7 +14,7 @@
 
 import { CID, type MultihashDigest } from 'multiformats/cid'
 import { bytesToHex, type Hex } from 'viem'
-import { CODEC_CODE, MULTIHASH_CODE } from './internal/constants.ts'
+import { CODEC_CODE, MAX_TREE_HEIGHT, MIN_TREE_HEIGHT, MULTIHASH_CODE } from './internal/constants.ts'
 import * as Digest from './internal/digest.ts'
 import { expandedFromHeight, unpaddedFromPiece } from './internal/size.ts'
 
@@ -51,12 +51,19 @@ export class PieceCID extends CID<unknown, typeof CODEC_CODE, typeof MULTIHASH_C
       )
     }
     const digest = new Digest.PieceDigest(cid.multihash.bytes)
+    // FRC-0069 validity rules, as enforced by PDPVerifier and go-fil-commcid.
     const { height, padding } = digest
-    if (height < 2) {
-      throw new RangeError(`PieceCID height must be at least 2, got ${height}`)
+    if (height < MIN_TREE_HEIGHT || height > MAX_TREE_HEIGHT) {
+      throw new RangeError(`PieceCID height must be between ${MIN_TREE_HEIGHT} and ${MAX_TREE_HEIGHT}, got ${height}`)
     }
-    if (unpaddedFromPiece(height, padding) < 0n) {
+    const size = unpaddedFromPiece(height, padding)
+    if (size < 0n) {
       throw new RangeError(`PieceCID padding ${padding} exceeds the capacity of height ${height}`)
+    }
+    // Data must use the smallest tree that holds it: any tree above the
+    // minimum must hold more than the tree one level below it.
+    if (height > MIN_TREE_HEIGHT && size <= unpaddedFromPiece(height - 1, 0n)) {
+      throw new RangeError(`PieceCID size ${size} fits in a smaller tree than height ${height}`)
     }
     return new PieceCID(cid.bytes, digest)
   }

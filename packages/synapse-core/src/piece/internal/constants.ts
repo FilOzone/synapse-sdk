@@ -25,6 +25,11 @@ export const PADDED_BYTES_PER_QUAD = BigInt(IN_BYTES_PER_QUAD)
 const NODE_SIZE = OUT_BYTES_PER_QUAD / FRS_PER_QUAD
 export const EXPANDED_BYTES_PER_NODE = BigInt(NODE_SIZE)
 
+/** Smallest tree height: 4 leaves holding up to 127 bytes of payload. */
+export const MIN_TREE_HEIGHT = 2
+/** Largest tree height whose expanded size (`32 × 2^height`) fits in a uint64. */
+export const MAX_TREE_HEIGHT = 58
+
 /** PieceCID multihash code (fr32-sha2-256-trunc254-padded-binary-tree). */
 export const MULTIHASH_CODE = 0x1011
 /** PieceCID multihash name. */
