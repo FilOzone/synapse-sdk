@@ -213,7 +213,9 @@ export class StorageContext {
       throw createError(
         'StorageContext',
         context,
-        `Data size ${sizeBytes} bytes is below minimum allowed size of ${SIZE_CONSTANTS.MIN_UPLOAD_SIZE} bytes`
+        sizeBytes === 0
+          ? 'Empty data cannot be uploaded: PDP cannot prove possession of a piece with no data'
+          : `Data size ${sizeBytes} bytes is below minimum allowed size of ${SIZE_CONSTANTS.MIN_UPLOAD_SIZE} bytes`
       )
     }
 
