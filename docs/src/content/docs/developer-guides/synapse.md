@@ -145,7 +145,7 @@ These limits are enforced by the blockchain contracts. The SDK will validate met
 
 Upload size limits:
 
-- **Minimum**: 127 bytes (128 bytes padded, required for PieceCID calculation)
+- **Minimum**: 1 byte (payloads under 127 bytes are zero-padded to a 128 byte piece; empty data is rejected because PDP cannot prove a piece with no data)
 - **Maximum**: ~63.5 GiB (68,182,605,824 bytes, 64 GiB padded)
 
 :::note

@@ -94,9 +94,7 @@ const synapse = Synapse.create({
 // 2) Prepare account (single tx handles deposit + approval)
 const file = new TextEncoder().encode(
   `🚀 Welcome to decentralized storage on Filecoin Onchain Cloud!
-  Your data is safe here.
-  🌍 You need to make sure to meet the minimum size
-  requirement of 127 bytes per upload.`
+  Your data is safe here.`
 );
 const prep = await synapse.storage.prepare({
   pieceSizes: [BigInt(file.byteLength)],
@@ -206,9 +204,7 @@ Now let's break down each step...
    // Upload data (stores 2 copies by default for durability)
    const file = new TextEncoder().encode(
      `Welcome to decentralized storage on Filecoin Onchain Cloud!
-       Your data is safe here.
-       You need to make sure to meet the minimum size
-       requirement of 127 bytes per upload.`
+       Your data is safe here.`
    );
    const { pieceCid, complete, copies, failedAttempts } = await synapse.storage.upload(file);
    console.log(`Stored on ${copies.length} providers`);
