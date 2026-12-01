@@ -47,7 +47,11 @@ describe('claim chain vectors', () => {
         assert.equal(claim.node, c.expect.node)
         assert.equal(claim.bearer, c.expect.bearer)
       } else {
-        await assert.rejects(outcome, (err: unknown) => err instanceof KeysmithError && err.message === c.expect.reason)
+        await assert.rejects(
+          outcome,
+          (err: unknown) =>
+            err instanceof KeysmithError && err.code === c.expect.code && err.message === c.expect.reason
+        )
       }
     })
   }

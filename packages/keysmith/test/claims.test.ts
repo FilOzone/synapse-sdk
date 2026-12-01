@@ -6,6 +6,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import {
   authorizationHeader,
   type ClaimChain,
+  type ClaimSigner,
   decodeDelivery,
   decodePresentation,
   delegateClaim,
@@ -120,7 +121,7 @@ describe('claims', () => {
         err instanceof KeysmithError &&
         err.code === 'piece-mismatch' &&
         !err.message.includes(piece['foc/salt']) &&
-        err.value === otherPiece
+        err.value === otherPiece['foc/salt']
     )
   })
 
@@ -1289,22 +1290,72 @@ describe('claims', () => {
       assert.deepStrictEqual(expiredBuf.buffer, new Uint8Array(32))
       assert.deepStrictEqual(groupKey, originalGroupKey)
 
-      // Root for groupKey itself: verify the exact sliced copy is zeroed while caller groupKey stays intact
-      const trackedGroupKey = groupKey.slice()
-      let slicedCopy: Uint8Array | undefined
-      const origSlice = trackedGroupKey.slice.bind(trackedGroupKey)
-      trackedGroupKey.slice = (...args) => {
-        const copy = origSlice(...args)
-        slicedCopy = copy
-        return copy
+      // Root for groupKey itself: verify the owned copy is zeroed while caller groupKey stays intact
+      const groupKeyFail = await recordZeroed(() =>
+        rootClaim(rejectingSigner('wallet closed'), { ...base, groupKey, node: 'groupKey' })
+      )
+      assert.match(String(groupKeyFail.error), /wallet closed/)
+      const zeroedCopy = findZeroed(groupKeyFail.zeroed, originalGroupKey)
+      assert.ok(zeroedCopy, 'rootClaim should derive and zero an owned copy of groupKey')
+      assert.notEqual(zeroedCopy.buffer, groupKey, 'zeroed copy must not alias caller groupKey')
+      assert.deepStrictEqual(zeroedCopy.buffer, new Uint8Array(32), 'copied nodeKey must be zeroed on failure')
+      assert.equal(bytesToHex(groupKey), bytesToHex(originalGroupKey), 'caller groupKey must remain intact')
+
+      // Caller keys whose .slice() shares memory (like Node.js Buffer) must not be wiped on failure
+      const makeSharedSliceKey = (src: Uint8Array): Uint8Array => {
+        const BufferCtor = (globalThis as { Buffer?: { from: (b: Uint8Array) => Uint8Array } }).Buffer
+        if (typeof BufferCtor?.from === 'function') return BufferCtor.from(src)
+        class SharedSliceBytes extends Uint8Array {
+          override slice(start?: number, end?: number): Uint8Array<ArrayBuffer> {
+            return this.subarray(start, end)
+          }
+        }
+        return new SharedSliceBytes(src)
       }
+      const sharedRootKey = makeSharedSliceKey(originalGroupKey)
       await assert.rejects(
-        rootClaim(rejectingSigner('wallet closed'), { ...base, groupKey: trackedGroupKey, node: 'groupKey' }),
+        rootClaim(rejectingSigner('wallet closed'), { ...base, groupKey: sharedRootKey, node: 'groupKey' }),
         /wallet closed/
       )
-      assert.ok(slicedCopy, 'rootClaim should derive an owned copy of groupKey')
-      assert.deepStrictEqual(slicedCopy, new Uint8Array(32), 'copied nodeKey must be zeroed on failure')
-      assert.equal(bytesToHex(trackedGroupKey), bytesToHex(originalGroupKey), 'caller groupKey must remain intact')
+      assert.equal(bytesToHex(sharedRootKey), bytesToHex(originalGroupKey), 'shared-slice groupKey must stay intact')
+
+      const { chain: teamChain, key: teamKey } = await root('group:team', 1)
+      const sharedTeamKey = makeSharedSliceKey(teamKey)
+      await assert.rejects(
+        delegateClaim(rejectingSigner('rejected'), teamChain, {
+          parentKey: sharedTeamKey,
+          node: 'group:team',
+          bearer: b.address,
+          maxDepth: 0,
+        }),
+        /rejected/
+      )
+      assert.equal(bytesToHex(sharedTeamKey), bytesToHex(teamKey), 'shared-slice same-node parentKey must stay intact')
+
+      const sharedPiece = labels('team/notes', newSalt())
+      const sharedPieceNode = `piece:${sharedPiece['foc/salt']}` as const
+      const { chain: pieceRootChain, nodeKey: pieceRootKey } = await rootClaim(owner, {
+        ...base,
+        node: sharedPieceNode,
+        piece: sharedPiece,
+        maxDepth: 1,
+      })
+      const sharedPieceKey = makeSharedSliceKey(pieceRootKey)
+      await assert.rejects(
+        delegateClaim(rejectingSigner('rejected'), pieceRootChain, {
+          parentKey: sharedPieceKey,
+          node: sharedPieceNode,
+          bearer: b.address,
+          maxDepth: 0,
+          piece: sharedPiece,
+        }),
+        /rejected/
+      )
+      assert.equal(
+        bytesToHex(sharedPieceKey),
+        bytesToHex(pieceRootKey),
+        'shared-slice piece-to-same-piece parentKey must stay intact'
+      )
 
       // Piece root failure
       const piece = labels('team', newSalt())
@@ -1348,28 +1399,22 @@ describe('claims', () => {
       assert.deepStrictEqual(rejectedBuf.buffer, new Uint8Array(32))
       assert.deepStrictEqual(teamKey, originalTeamKey, 'caller parentKey must stay untouched')
 
-      // Same-node delegation: verify exact sliced copy is zeroed while caller parentKey stays intact
-      const trackedParentKey = teamKey.slice()
-      let slicedCopy: Uint8Array | undefined
-      const origSlice = trackedParentKey.slice.bind(trackedParentKey)
-      trackedParentKey.slice = (...args) => {
-        const copy = origSlice(...args)
-        slicedCopy = copy
-        return copy
-      }
-      await assert.rejects(
+      // Same-node delegation: verify owned copy is zeroed while caller parentKey stays intact
+      const sameNodeRejected = await recordZeroed(() =>
         delegateClaim(rejectingSigner('same-node rejected'), chain, {
-          parentKey: trackedParentKey,
+          parentKey: teamKey,
           node: 'group:team',
           bearer: b.address,
           maxDepth: 0,
           now,
-        }),
-        /same-node rejected/
+        })
       )
-      assert.ok(slicedCopy)
-      assert.deepStrictEqual(slicedCopy, new Uint8Array(32), 'copied nodeKey must be zeroed on failure')
-      assert.equal(bytesToHex(trackedParentKey), bytesToHex(originalTeamKey), 'caller parentKey must remain intact')
+      assert.match(String(sameNodeRejected.error), /same-node rejected/)
+      const zeroedCopy = findZeroed(sameNodeRejected.zeroed, originalTeamKey)
+      assert.ok(zeroedCopy, 'same-node delegateClaim should derive and zero an owned copy of parentKey')
+      assert.notEqual(zeroedCopy.buffer, teamKey, 'zeroed copy must not alias caller parentKey')
+      assert.deepStrictEqual(zeroedCopy.buffer, new Uint8Array(32), 'copied nodeKey must be zeroed on failure')
+      assert.equal(bytesToHex(teamKey), bytesToHex(originalTeamKey), 'caller parentKey must remain intact')
 
       // Piece delegation: signing rejected
       const piece = labels('team/notes', newSalt())
@@ -1640,11 +1685,41 @@ describe('claims', () => {
     const cGrant = await wrapTo(publicKeyOf(cKey), hop2.nodeKey, grantDescriptor(ref, pieceNode))
     const validThreeHop = encodeDelivery(hop2.chain, cGrant)
 
-    // Valid 3-hop chain (group:team -> piece -> piece): both piece links are unchecked, then openDelivery succeeds
+    // Valid 3-hop chain (group:team -> piece -> piece): only link 1 needs labels; link 2 (piece -> same piece) is decided
     const inspected = await inspectDelivery(c.address, validThreeHop, { now })
     assert.equal(inspected.owner, owner.address)
-    assert.deepStrictEqual(inspected.uncheckedLinks, [1, 2])
+    assert.deepStrictEqual(inspected.uncheckedLinks, [1])
     assert.deepEqual((await openDelivery(cKey, validThreeHop, { now, piece })).key, hop2.nodeKey)
+
+    // piece -> same piece chain needs no labels in delegateClaim, inspectDelivery, or openDelivery
+    const { groupKey } = await keys()
+    const pieceRoot = await rootClaim(owner, {
+      ...ref,
+      chainId,
+      groupKey,
+      node: pieceNode,
+      bearer: a.address,
+      maxDepth: 1,
+      expires,
+      piece,
+    })
+    const pieceReDelegated = await delegateClaim(a, pieceRoot.chain, {
+      node: pieceNode,
+      parentKey: pieceRoot.nodeKey,
+      bearer: b.address,
+      maxDepth: 0,
+    })
+    const pieceToPieceDelivery = encodeDelivery(
+      pieceReDelegated.chain,
+      await wrapTo(publicKeyOf(bKey), pieceReDelegated.nodeKey, grantDescriptor(ref, pieceNode))
+    )
+    assert.deepStrictEqual((await inspectDelivery(b.address, pieceToPieceDelivery, { now })).uncheckedLinks, [])
+    assert.deepEqual((await openDelivery(bKey, pieceToPieceDelivery, { now })).key, pieceReDelegated.nodeKey)
+    // Supplying mismatched piece labels to verifyChain on piece -> piece still fails with piece-mismatch
+    await assert.rejects(
+      verifyChain(pieceReDelegated.chain, { now, piece: labels('team/notes', newSalt()) }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'piece-mismatch' && err.linkIndex === 1
+    )
 
     // Malformed / format-1 delivery bytes
     await assert.rejects(
@@ -1814,5 +1889,527 @@ describe('claims', () => {
         err.linkIndex === 0 &&
         /not signed by the owner/.test(err.message)
     )
+  })
+
+  it('enforces piece owner, groupKeyId, and node coverage in openDelivery when piece labels are supplied', async () => {
+    const { chain, key: team } = await root('group:team', 1)
+    const salt = newSalt()
+    const piece = labels('team/notes', salt)
+    const pieceNode = `piece:${salt}` as const
+    const delegated = await delegateClaim(a, chain, {
+      node: pieceNode,
+      parentKey: team,
+      bearer: b.address,
+      maxDepth: 0,
+      piece,
+    })
+    const grant = await wrapTo(publicKeyOf(bKey), delegated.nodeKey, grantDescriptor(ref, pieceNode))
+    const delivery = encodeDelivery(delegated.chain, grant)
+
+    // Wrong owner with matching group and salt
+    await assert.rejects(
+      openDelivery(bKey, delivery, { now, piece: { ...piece, 'foc/own': stranger.address.toLowerCase() } }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'not-covered'
+    )
+    // Wrong groupKeyId with matching group and salt
+    await assert.rejects(
+      openDelivery(bKey, delivery, { now, piece: { ...piece, 'foc/gkid': '0xffffffffffffffffffffffffffffffff' } }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'not-covered'
+    )
+    // Group delivery opened with labels outside its group
+    const teamGrant = await wrapTo(publicKeyOf(aKey), team, grantDescriptor(ref, 'group:team'))
+    const teamDelivery = encodeDelivery(chain, teamGrant)
+    await assert.rejects(
+      openDelivery(aKey, teamDelivery, { now, piece: labels('other/notes') }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'not-covered'
+    )
+  })
+
+  it('rejects out-of-range signature scalars, unsafe chainId in delegateClaim/signRequest, fractional CBOR keys, and max-safe-int expiries cleanly', async () => {
+    const { chain, key: teamKey } = await root('group:team', 1)
+    const maxChainId = BigInt(Number.MAX_SAFE_INTEGER)
+
+    // Out-of-range signature scalars (r=0, r=N, s=0, s=2^256-1) fail with invalid-signature instead of corrupting hex
+    const N_HEX = 'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141'
+    const badSigs = [
+      `0x${'00'.repeat(32)}${'11'.repeat(32)}1b`,
+      `0x${N_HEX}${'11'.repeat(32)}1b`,
+      `0x${'11'.repeat(32)}${'00'.repeat(32)}1b`,
+      `0x${'11'.repeat(32)}${'ff'.repeat(32)}1b`,
+    ] as const
+    for (const sig of badSigs) {
+      const badSigner = { signTypedData: async () => sig }
+      await assert.rejects(
+        signRequest(badSigner, chain, { pieceCid: PIECE, expires: now + 120, now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'invalid-signature'
+      )
+      await assert.rejects(
+        delegateClaim(badSigner, chain, { parentKey: teamKey, node: 'group:team/a', bearer: b.address, maxDepth: 0 }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'invalid-signature'
+      )
+    }
+
+    // Unsafe chainId rejected before deriving or signing in delegateClaim and signRequest
+    let signed = 0
+    const spy = {
+      signTypedData: async (args: Parameters<typeof a.signTypedData>[0]) => {
+        signed++
+        return a.signTypedData(args)
+      },
+    }
+    const unsafeChain = { ...chain, chainId: maxChainId + 1n }
+    await assert.rejects(
+      delegateClaim(spy, unsafeChain, { parentKey: teamKey, node: 'group:team/a', bearer: b.address, maxDepth: 0 }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    await assert.rejects(
+      signRequest(spy, unsafeChain, { pieceCid: PIECE, expires: now + 120, now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    assert.equal(signed, 0)
+
+    // Fractional numeric map key (1.5) in a claim link is rejected by strict decoding
+    const grant = await wrapTo(publicKeyOf(aKey), teamKey, grantDescriptor(ref, 'group:team'))
+    const delivery = encodeDelivery(chain, grant)
+    const [, rawLinks, rawGrant] = decode(delivery, { useMaps: true }) as [number, Map<number, unknown>[], Uint8Array]
+    const withFloatKey = new Map(rawLinks[0])
+    withFloatKey.set(1.5, 'extra')
+    const badFieldDelivery = encode([2, [withFloatKey], rawGrant])
+    assert.throws(
+      () => decodeDelivery(badFieldDelivery),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.linkIndex === 0
+    )
+    await assert.rejects(
+      inspectDelivery(a.address, badFieldDelivery, { now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.linkIndex === 0
+    )
+
+    // expires beyond JS Date range (up to Number.MAX_SAFE_INTEGER) throws KeysmithError('expired'), never RangeError
+    const { groupKey } = await keys()
+    const { chain: farChain } = await rootClaim(owner, {
+      ...ref,
+      chainId,
+      groupKey,
+      node: 'groupKey',
+      bearer: a.address,
+      maxDepth: 0,
+      expires: Number.MAX_SAFE_INTEGER,
+      now,
+    })
+    await assert.rejects(
+      signRequest(a, farChain, { pieceCid: PIECE, expires: Number.MAX_SAFE_INTEGER, now: Number.MAX_SAFE_INTEGER }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'expired'
+    )
+    const { chain: farVerifyChain } = await rootClaim(owner, {
+      ...ref,
+      chainId,
+      groupKey,
+      node: 'groupKey',
+      bearer: a.address,
+      maxDepth: 0,
+      expires: Number.MAX_SAFE_INTEGER - 1000,
+      now,
+    })
+    await assert.rejects(
+      verifyChain(farVerifyChain, { now: Number.MAX_SAFE_INTEGER }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'expired'
+    )
+
+    // Non-Uint8Array keyCommitmentOf throws KeysmithError('malformed')
+    assert.throws(
+      () => keyCommitmentOf('not-bytes' as never),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+
+    // Piece labels with wrong owner or wrong groupKeyId throw not-covered in rootClaim while wrong salt throws piece-mismatch
+    const piece = labels('team/notes', newSalt())
+    await assert.rejects(
+      rootClaim(owner, {
+        ...ref,
+        chainId,
+        groupKey,
+        node: `piece:${piece['foc/salt']}`,
+        bearer: a.address,
+        maxDepth: 0,
+        expires,
+        now,
+        piece: { ...piece, 'foc/own': stranger.address.toLowerCase() },
+      }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'not-covered'
+    )
+    await assert.rejects(
+      rootClaim(owner, {
+        ...ref,
+        chainId,
+        groupKey,
+        node: `piece:${piece['foc/salt']}`,
+        bearer: a.address,
+        maxDepth: 0,
+        expires,
+        now,
+        piece: { ...piece, 'foc/gkid': '0xffffffffffffffffffffffffffffffff' },
+      }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'not-covered'
+    )
+
+    // encodeDelivery rejects malformed grant objects with KeysmithError('malformed'), not raw viem/TypeError
+    assert.throws(
+      () => encodeDelivery(chain, { ...grant, owner: 'nope' as Address }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.value === undefined
+    )
+    assert.throws(
+      () => encodeDelivery(chain, { ...grant, groupKeyId: undefined as never }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+
+    // openDelivery rejects an out-of-range 32-byte private key without attaching cause (never leaking scalar in logs)
+    const outOfRangeKey = `0x${'ff'.repeat(32)}` as Hex
+    await assert.rejects(
+      openDelivery(outOfRangeKey, delivery, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.cause === undefined &&
+        err.value === undefined &&
+        !err.message.includes(outOfRangeKey)
+    )
+
+    // Bigint chain.expires throws KeysmithError('malformed') rather than TypeError
+    const bigintExpiryChain = { ...chain, expires: 1n as unknown as number }
+    await assert.rejects(
+      delegateClaim(a, bigintExpiryChain, {
+        parentKey: teamKey,
+        node: 'group:team/a',
+        bearer: b.address,
+        maxDepth: 0,
+        now,
+      }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    await assert.rejects(
+      signRequest(a, bigintExpiryChain, { pieceCid: PIECE, expires: now + 120, now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    await assert.rejects(
+      verifyChain(bigintExpiryChain, { now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+
+    // Detached/empty group key is refused for piece rootClaim and keyCommitmentOf
+    const detached = new Uint8Array(groupKey)
+    structuredClone(detached, { transfer: [detached.buffer] })
+    assert.throws(
+      () => keyCommitmentOf(detached),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    await assert.rejects(
+      rootClaim(owner, {
+        ...ref,
+        chainId,
+        groupKey: detached,
+        node: `piece:${piece['foc/salt']}`,
+        bearer: a.address,
+        maxDepth: 0,
+        expires,
+        now,
+        piece,
+      }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+
+    // Invalid now (NaN, negative) throws KeysmithError('malformed') in inspectDelivery and openDelivery
+    for (const badNow of [Number.NaN, -1, 1.5]) {
+      await assert.rejects(
+        inspectDelivery(a.address, delivery, { now: badNow }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+      )
+      await assert.rejects(
+        openDelivery(aKey, delivery, { now: badNow }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+      )
+    }
+
+    // Duplicate text map keys in CBOR delivery do not leak via err.cause
+    const labelBytes = new TextEncoder().encode('private-test-label')
+    const dupKeyDelivery = new Uint8Array([
+      0x83,
+      0x02,
+      0xa2,
+      0x60 + labelBytes.length,
+      ...labelBytes,
+      0x01,
+      0x60 + labelBytes.length,
+      ...labelBytes,
+      0x02,
+      0x40,
+    ])
+    assert.throws(
+      () => decodeDelivery(dupKeyDelivery),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.cause instanceof Error &&
+        !err.message.includes('private-test-label') &&
+        !err.cause.message.includes('private-test-label')
+    )
+
+    // Conflicting pickGrant options.owner does not attach value
+    assert.throws(
+      () => pickGrant([], { piece }, { chainId, now, owner: stranger.address }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.value === undefined
+    )
+
+    // Duplicate text map keys in CBOR presentation also do not leak via err.cause
+    assert.throws(
+      () => decodePresentation(dupKeyDelivery),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.cause instanceof Error &&
+        !err.message.includes('private-test-label') &&
+        !err.cause.message.includes('private-test-label')
+    )
+
+    // Malformed chain.owner or link.bearer in verifyChain fails with malformed and never leaks via cause
+    const badAddrKey = generatePrivateKey()
+    const rootLink = chain.links[0]
+    assert.ok(rootLink)
+    await assert.rejects(
+      verifyChain({ ...chain, owner: badAddrKey as Address }, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.linkIndex === 0 &&
+        err.cause === undefined &&
+        err.value === undefined &&
+        !err.message.includes(badAddrKey)
+    )
+    await assert.rejects(
+      verifyChain({ ...chain, links: [{ ...rootLink, bearer: badAddrKey as Address }] }, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.linkIndex === 0 &&
+        err.cause === undefined &&
+        err.value === undefined &&
+        !err.message.includes(badAddrKey)
+    )
+
+    // Negative now or expires in signRequest and authorizationHeader fails with malformed before signing
+    let reqSigned = 0
+    const reqSpy = {
+      signTypedData: async (args: Parameters<typeof a.signTypedData>[0]) => {
+        reqSigned++
+        return a.signTypedData(args)
+      },
+    }
+    await assert.rejects(
+      signRequest(reqSpy, chain, { pieceCid: PIECE, expires: 10, now: -1 }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    await assert.rejects(
+      signRequest(reqSpy, chain, { pieceCid: PIECE, expires: -1, now: 0 }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    await assert.rejects(
+      authorizationHeader(reqSpy, chain, { pieceCid: PIECE, now: -1, expiresIn: 10 }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    assert.equal(reqSigned, 0)
+
+    // Non-bigint chainId in pickGrant and verifyPresentation fails with malformed
+    const validPres = encodePresentation(
+      chain,
+      await signRequest(a, chain, { pieceCid: PIECE, expires: now + 60, now })
+    )
+    assert.throws(
+      () => pickGrant([], { piece }, { chainId: 314159 as unknown as bigint, now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    await assert.rejects(
+      verifyPresentation(validPres, { pieceCid: PIECE, piece, chainId: 314159 as unknown as bigint, now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    await assert.rejects(
+      verifyPresentation(validPres, { pieceCid: undefined as never, piece, chainId, now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+
+    // 1-link piece root opened with labels naming another salt throws piece-mismatch (matching multi-link chains)
+    const pieceRootOnly = await rootClaim(owner, {
+      ...ref,
+      chainId,
+      groupKey,
+      node: `piece:${piece['foc/salt']}`,
+      bearer: a.address,
+      maxDepth: 0,
+      expires,
+      now,
+      piece,
+    })
+    const pieceRootDel = encodeDelivery(
+      pieceRootOnly.chain,
+      await wrapTo(publicKeyOf(aKey), pieceRootOnly.nodeKey, grantDescriptor(ref, `piece:${piece['foc/salt']}`))
+    )
+    await assert.rejects(
+      openDelivery(aKey, pieceRootDel, { now, piece: labels('team/notes', newSalt()) }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'piece-mismatch'
+    )
+
+    // KeysmithError keeps value non-enumerable, omits unset value/linkIndex keys, and never attaches mis-passed private keys
+    const bareErr = new KeysmithError('malformed', 'bare')
+    assert.deepStrictEqual(Object.keys(bareErr).sort(), ['code', 'name'])
+    assert.equal('value' in bareErr, false)
+    assert.equal('linkIndex' in bareErr, false)
+    const secretKey = generatePrivateKey()
+    await assert.rejects(
+      rootClaim(owner, {
+        ...ref,
+        chainId,
+        groupKey,
+        node: 'groupKey',
+        bearer: secretKey as Address,
+        maxDepth: 0,
+        expires,
+        now,
+      }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === undefined &&
+        !('value' in err) &&
+        !JSON.stringify(err).includes(secretKey) &&
+        !err.message.includes(secretKey)
+    )
+    await assert.rejects(
+      delegateClaim(a, chain, {
+        parentKey: teamKey,
+        node: 'group:team/x',
+        bearer: secretKey as Address,
+        maxDepth: 0,
+      }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === undefined &&
+        !('value' in err) &&
+        !JSON.stringify(err).includes(secretKey)
+    )
+    assert.throws(
+      () => pickGrant([], { owner: secretKey as Address, groupKeyId: keyId, group: 'team' }, { chainId, now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === undefined &&
+        !('value' in err) &&
+        !JSON.stringify(err).includes(secretKey)
+    )
+
+    // R5-01: verifyChain validates chainId with safeChainId (no viem SyntaxError leak) and normalizes lowercase addresses
+    const badChainMarker = 'SECRET-CHAIN-MARKER'
+    for (const badId of [9007199254740992n, -1n, 314 as unknown as bigint, badChainMarker as unknown as bigint]) {
+      await assert.rejects(
+        verifyChain({ ...chain, chainId: badId }, { now }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'malformed' &&
+          err.linkIndex === 0 &&
+          err.cause === undefined &&
+          !err.message.includes(badChainMarker)
+      )
+    }
+    const lowerChain = {
+      ...chain,
+      owner: chain.owner.toLowerCase() as Address,
+      links: chain.links.map((l) => ({ ...l, bearer: l.bearer.toLowerCase() as Address })),
+    }
+    const verifiedLower = await verifyChain(lowerChain, { now })
+    assert.equal(verifiedLower.owner, owner.address)
+    assert.equal(verifiedLower.bearer, a.address)
+
+    // R5-02: encodeDelivery and encodePresentation reject malformed hex fields with KeysmithError and no marker echo
+    const hexMarker = 'SECRET-HEX-MARKER'
+    const validGrant = await wrapTo(publicKeyOf(aKey), teamKey, grantDescriptor(ref, 'group:team'))
+    const validReq = await signRequest(a, chain, { pieceCid: PIECE, expires: now + 60, now })
+    const badSigChain = {
+      ...chain,
+      links: [{ ...chain.links[0], signature: hexMarker as Hex }],
+    }
+    assert.throws(
+      () => encodeDelivery(badSigChain, validGrant),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'invalid-signature' &&
+        err.linkIndex === 0 &&
+        err.cause === undefined &&
+        !('value' in err) &&
+        !err.message.includes(hexMarker)
+    )
+    assert.throws(
+      () => encodePresentation(badSigChain, validReq),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'invalid-signature' &&
+        err.linkIndex === 0 &&
+        err.cause === undefined &&
+        !('value' in err) &&
+        !err.message.includes(hexMarker)
+    )
+    assert.throws(
+      () => encodePresentation(chain, { ...validReq, signature: hexMarker as Hex }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'invalid-signature' &&
+        err.cause === undefined &&
+        !('value' in err) &&
+        !err.message.includes(hexMarker)
+    )
+
+    // R5-05: rootClaim, delegateClaim, and encodePresentation reject non-Uint8Array pieceCid
+    await assert.rejects(
+      rootClaim(owner, {
+        ...ref,
+        chainId,
+        groupKey,
+        node: 'group:team',
+        bearer: a.address,
+        maxDepth: 1,
+        expires,
+        now,
+        pieceCid: 'bafk-not-bytes' as never,
+      }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.linkIndex === 0
+    )
+    await assert.rejects(
+      delegateClaim(a, chain, {
+        parentKey: teamKey,
+        node: 'group:team/sub',
+        bearer: b.address,
+        maxDepth: 0,
+        pieceCid: 'bafk-not-bytes' as never,
+      }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.linkIndex === 1
+    )
+    assert.throws(
+      () =>
+        encodePresentation({ ...chain, links: [{ ...chain.links[0], pieceCid: 'bafk-not-bytes' as never }] }, validReq),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.linkIndex === 0
+    )
+
+    // R5-06: authorizationHeader rejects expiresIn <= 0 before signing
+    let authSigned = false
+    const authSpy: ClaimSigner = {
+      signTypedData: async () => {
+        authSigned = true
+        return '0x' as Hex
+      },
+    }
+    for (const badExpiresIn of [0, -1, -50]) {
+      await assert.rejects(
+        authorizationHeader(authSpy, chain, { pieceCid: PIECE, now, expiresIn: badExpiresIn }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+      )
+    }
+    assert.equal(authSigned, false)
   })
 })

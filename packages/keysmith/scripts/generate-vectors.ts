@@ -37,6 +37,7 @@ import {
   pieceMetadata,
   readPieceMetadata,
 } from '../src/derive.ts'
+import { KeysmithError, type KeysmithErrorCode } from '../src/errors.ts'
 import type { GroupKeyRef } from '../src/types.ts'
 import { decodeGrant, encodeGrant, publicKeyOf, wrapTo } from '../src/wrap.ts'
 
@@ -812,12 +813,15 @@ async function claimVectors() {
       chainId,
       now,
     })
-    let expect: { result: 'served'; node: string; bearer: Address } | { result: 'refused'; step: Step; reason: string }
+    let expect:
+      | { result: 'served'; node: string; bearer: Address }
+      | { result: 'refused'; step: Step; code: KeysmithErrorCode; reason: string }
     try {
       const claim = await run
       expect = { result: 'served', node: claim.node, bearer: claim.bearer }
     } catch (err) {
-      expect = { result: 'refused', step: c.expect as Step, reason: (err as Error).message }
+      if (!(err instanceof KeysmithError)) throw err
+      expect = { result: 'refused', step: c.expect as Step, code: err.code, reason: err.message }
     }
     if ((expect.result === 'served') !== (c.expect === 'served')) {
       throw new Error(`${c.name}: expected ${c.expect}, got ${JSON.stringify(expect)}`)

@@ -96,6 +96,41 @@ export const COMMITMENT_KEY = 'foc/kc'
 const derive = (ikm: Uint8Array, info: string, length = 32, salt?: Uint8Array): Uint8Array =>
   hkdf(sha256, ikm, salt, utf8ToBytes(info), length)
 
+/** Realm-safe Uint8Array check (works across iframes and Node vm contexts, and for Buffer). */
+export function isUint8Array(value: unknown): value is Uint8Array {
+  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Uint8Array]'
+}
+
+/** Rewrap a cross-realm Uint8Array as a local Uint8Array view without copying, for libraries using instanceof. */
+export function localBytes(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) return value
+  if (isUint8Array(value)) {
+    const view = value as ArrayBufferView
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+  }
+  return value as Uint8Array
+}
+
+/** Byte-for-byte equality check for two Uint8Arrays. */
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+/** Require a live 32-byte Uint8Array key (rejects detached/empty views and non-byte inputs). */
+export function assertKeyBytes(key: unknown, what = 'node key'): Uint8Array {
+  if (!isUint8Array(key) || key.length !== 32) {
+    throw new KeysmithError(
+      'malformed',
+      `Expected a 32-byte ${what}, got ${isUint8Array(key) ? `${key.length} bytes` : key === null ? 'null' : typeof key}`
+    )
+  }
+  return key
+}
+
 /**
  * Argon2id cost for a group key password: RFC 9106's second recommended
  * option (64 MiB, 3 passes), with one lane since JS runs single-threaded.
@@ -163,6 +198,9 @@ export function groupKeyId(id: string): Hex {
 }
 
 export function groupKeyMessage(ref: GroupKeyRef): GroupKeyMessage {
+  if (typeof ref.owner !== 'string' || !isAddress(ref.owner)) {
+    throw new KeysmithError('malformed', 'owner must be an address')
+  }
   return { owner: ref.owner, groupKeyId: groupKeyId(ref.groupKeyId) }
 }
 
@@ -293,7 +331,7 @@ async function assertSignedBy(owner: Address, hash: Hex, rs: Uint8Array): Promis
  * `v2.<32 hex digits>`, where `v2` is the format of the value.
  */
 export const commitment = (groupKey: Uint8Array): string =>
-  `v2.${bytesToHex(derive(groupKey, INFO.commitment, 16)).slice(2)}`
+  `v2.${bytesToHex(derive(assertKeyBytes(groupKey, 'group key'), INFO.commitment, 16)).slice(2)}`
 
 function commitmentFormat(recorded: string): string {
   // Not a version field but a `v<n>.` prefix, so it keeps its own check
@@ -366,7 +404,7 @@ export function lowSrs(signature: Hex): Uint8Array {
  * from its parent's, so holding a group also opens every group beneath it.
  */
 export const keyForGroup = (groupKey: Uint8Array, group: string): Uint8Array =>
-  walk(groupKey, groupPath(group).split('/'))
+  walk(assertKeyBytes(groupKey, 'group key'), groupPath(group).split('/'))
 
 function walk(key: Uint8Array, names: string[]): Uint8Array {
   let current = key
@@ -595,7 +633,8 @@ export function pieceSalt(salt: unknown): Hex {
 }
 
 /** The key for one piece. Never reused: FEE requires a fresh key per object. */
-export const pieceKey = (node: Uint8Array, salt: Hex): Uint8Array => derive(node, `${INFO.piece}${saltOf(salt)}`)
+export const pieceKey = (node: Uint8Array, salt: Hex): Uint8Array =>
+  derive(assertKeyBytes(node, 'node key'), `${INFO.piece}${saltOf(salt)}`)
 
 /**
  * Untrusted input arrives as parsed JSON, so check a field is a string before
@@ -620,7 +659,18 @@ export function text(value: unknown, what: string): string {
  * replication or repair puts it.
  */
 export function pieceMetadata(ref: GroupKeyRef, options: { salt: Hex; group?: string }): PieceMetadata {
+  if (
+    ref == null ||
+    typeof ref !== 'object' ||
+    typeof ref.owner !== 'string' ||
+    !isAddress(ref.owner, { strict: false })
+  ) {
+    throw new KeysmithError('malformed', 'owner must be an address')
+  }
   // A stale `scope` would be dropped silently, leaving a piece nobody can open.
+  if (options == null || typeof options !== 'object') {
+    throw new KeysmithError('malformed', 'pieceMetadata options must be an object')
+  }
   if ('scope' in options) throw new KeysmithError('malformed', 'pieceMetadata takes `group`, not `scope`')
   const salt = pieceSalt(options.salt)
   return {
@@ -641,6 +691,14 @@ export function pieceMetadata(ref: GroupKeyRef, options: { salt: Hex; group?: st
  * spelled exactly as the envelope spells it.
  */
 export function grantDescriptor(ref: GroupKeyRef, node: GrantNode): GrantDescriptor {
+  if (
+    ref == null ||
+    typeof ref !== 'object' ||
+    typeof ref.owner !== 'string' ||
+    !isAddress(ref.owner, { strict: false })
+  ) {
+    throw new KeysmithError('malformed', 'owner must be an address')
+  }
   return {
     v: 2,
     node: canonicalNode(node),
@@ -674,22 +732,34 @@ export function keyForEnvelope(
   envelopeMetadata: PieceMetadataV2 | Readonly<Record<string, unknown>> | undefined,
   holder: Holding | GrantDescriptor = 'groupKey'
 ): Uint8Array {
+  const key = assertKeyBytes(node, 'node key')
   // Checks every field before it is used
   const piece = readPieceMetadata(envelopeMetadata)
 
   // Given the grant itself, check the piece is in the grant's group key before deriving anything
   let holding: Holding
-  if (typeof holder === 'object' && 'node' in holder) {
+  if (holder === 'groupKey') {
+    holding = 'groupKey'
+  } else if (typeof holder !== 'object' || holder === null) {
+    throw new KeysmithError('malformed', 'holder must be "groupKey", a holding object, or a grant descriptor')
+  } else if ('node' in holder) {
     holding = holdingOf(holder)
     if (groupKeyId(holder.groupKeyId) !== piece.groupKeyId) {
       throw new KeysmithError('not-covered', 'This key is for another group key than the piece.', {
         value: piece.groupKeyId,
       })
     }
+    if (typeof holder.owner !== 'string' || !isAddress(holder.owner, { strict: false })) {
+      throw new KeysmithError('malformed', 'owner must be an address')
+    }
     if (piece.owner != null && piece.owner.toLowerCase() !== holder.owner.toLowerCase()) {
       throw new KeysmithError('not-covered', 'This key is from another owner than the piece.', { value: piece.owner })
     }
-  } else holding = holder
+  } else if ('piece' in holder || 'group' in holder) {
+    holding = holder
+  } else {
+    throw new KeysmithError('malformed', 'holder must be "groupKey", a holding object, or a grant descriptor')
+  }
 
   // If a direct piece grant, verify this is for the correct piece before deriving
   if (holding !== 'groupKey' && 'piece' in holding) {
@@ -700,7 +770,7 @@ export function keyForEnvelope(
         { value: piece.salt }
       )
     }
-    return node.slice()
+    return new Uint8Array(key)
   }
 
   // Verify the held group contains the piece's group before deriving
@@ -716,11 +786,11 @@ export function keyForEnvelope(
   }
 
   // Go!
-  const groupKey = walk(node, target.slice(held.length))
+  const groupKey = walk(key, target.slice(held.length))
   try {
     return pieceKey(groupKey, piece.salt)
   } finally {
-    if (groupKey !== node) groupKey.fill(0)
+    if (groupKey !== key) groupKey.fill(0)
   }
 }
 
@@ -754,6 +824,9 @@ export const keyResolver =
  * @throws If `v` is present and not 2 (`v` 1 is keysmith 0.1.0's), or the node is not one this version understands.
  */
 export function holdingOf(grant: Pick<GrantDescriptor, 'node'> & { v?: unknown }): Holding {
+  if (typeof grant !== 'object' || grant === null) {
+    throw new KeysmithError('malformed', 'A grant descriptor must be an object')
+  }
   assertFormatVersion(grant.v, 'grant', { absent: true })
   const k = nodeKind(grant.node)
   if (k.kind === 'groupKey') return 'groupKey'
@@ -775,9 +848,7 @@ export function holdingOf(grant: Pick<GrantDescriptor, 'node'> & { v?: unknown }
  * @throws If the grant's `v` is present and not 2 (as {@link holdingOf}), the grant is a piece grant, the group lies outside the grant's subtree, or the key is not 32 bytes.
  */
 export function writeTarget(grant: GrantDescriptor, nodeKey: Uint8Array, group?: string): WriteTarget {
-  if (nodeKey.length !== 32) {
-    throw new KeysmithError('malformed', `Expected a 32-byte node key, got ${nodeKey.length} bytes`)
-  }
+  const key = assertKeyBytes(nodeKey, 'node key')
   const holding = holdingOf(grant)
   if (holding !== 'groupKey' && 'piece' in holding) {
     throw new KeysmithError(
@@ -797,6 +868,6 @@ export function writeTarget(grant: GrantDescriptor, nodeKey: Uint8Array, group?:
   return {
     ref: { owner: grant.owner, groupKeyId: groupKeyId(grant.groupKeyId) },
     ...(path.length === 0 ? {} : { group: path.join('/') }),
-    key: walk(nodeKey, path.slice(held.length)),
+    key: path.length === held.length ? new Uint8Array(key) : walk(key, path.slice(held.length)),
   }
 }

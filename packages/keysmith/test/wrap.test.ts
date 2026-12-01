@@ -159,8 +159,8 @@ describe('wrapTo / unwrapWith', () => {
         err.value === 'a grant'
     )
     const malformed = [
-      [{ owner: 7 }, /owner must be a string/, 7],
-      [{ owner: 'alice' }, /owner must be an address/, 'alice'],
+      [{ owner: 7 }, /owner must be an address/, undefined],
+      [{ owner: 'alice' }, /owner must be an address/, undefined],
       [{ node: null }, /grant node must be a string/, null],
       [{ groupKeyId: 5 }, /group key id must be a string/, 5],
       [{ epk: undefined }, /epk must be a string/, undefined],
@@ -377,6 +377,25 @@ describe('wrapTo / unwrapWith', () => {
         /32-byte node key/.test(err.message) &&
         err.value === undefined
     )
+    // Non-Uint8Array key fails with KeysmithError('malformed')
+    await assert.rejects(
+      wrapTo(publicKeyOf(generatePrivateKey()), 'x'.repeat(32) as never, descriptor),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    // Mis-passed private key fails with expected point length and never leaks on message, value, or JSON
+    const secretKey = generatePrivateKey()
+    await assert.rejects(
+      wrapTo(secretKey, await groupKeyOf(), descriptor),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /expected a 33- or 65-byte secp256k1 point/.test(err.message) &&
+        err.value === undefined &&
+        !('value' in err) &&
+        !err.message.includes(secretKey) &&
+        !JSON.stringify(err).includes(secretKey)
+    )
+    // Valid-length 65-byte hex that is not on curve fails without attaching value
     const badPubKey = `0x04${'11'.repeat(64)}` as const
     await assert.rejects(
       wrapTo(badPubKey, await groupKeyOf(), descriptor),
@@ -384,7 +403,8 @@ describe('wrapTo / unwrapWith', () => {
         err instanceof KeysmithError &&
         err.code === 'malformed' &&
         /not on curve/.test(err.message) &&
-        err.value === badPubKey &&
+        err.value === undefined &&
+        !('value' in err) &&
         !err.message.includes(badPubKey) &&
         err.cause !== undefined
     )
@@ -395,7 +415,36 @@ describe('wrapTo / unwrapWith', () => {
         err instanceof KeysmithError &&
         err.code === 'malformed' &&
         err.value === 'RSA-OAEP' &&
+        !Object.keys(err).includes('value') &&
         !err.message.includes('RSA-OAEP')
+    )
+    // Undefined informational fields are skipped so encoded grants always round-trip strictly
+    const encodedWithUndefined = encodeGrant({ ...grant, pieceCid: undefined })
+    assert.deepStrictEqual(decodeGrant(encodedWithUndefined), grant)
+    // Non-CBOR-encodable informational fields throw KeysmithError('malformed') with cause
+    assert.throws(
+      () => encodeGrant({ ...grant, bad: () => 1 } as never),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.cause instanceof Error
+    )
+    // Duplicate text map keys in CBOR do not leak the repeated key text via err.cause
+    const labelBytes = new TextEncoder().encode('private-test-label')
+    const dupKeyMap = new Uint8Array([
+      0xa2,
+      0x60 + labelBytes.length,
+      ...labelBytes,
+      0x01,
+      0x60 + labelBytes.length,
+      ...labelBytes,
+      0x02,
+    ])
+    assert.throws(
+      () => decodeGrant(dupKeyMap),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.cause instanceof Error &&
+        !err.message.includes('private-test-label') &&
+        !err.cause.message.includes('private-test-label')
     )
   })
 
@@ -438,5 +487,107 @@ describe('wrapTo / unwrapWith', () => {
     } finally {
       Uint8Array.prototype.fill = originalFill
     }
+  })
+
+  it('zeroes the ephemeral RNG seed on both success and encryption failure, snapshots resizable/shared keys before await, and preserves __proto__ info fields', async () => {
+    const groupKey = await groupKeyOf()
+    const recipient = generatePrivateKey()
+    const pk = publicKeyOf(recipient)
+
+    // 1. Capture the 48-byte RNG seed passed to crypto.getRandomValues and verify it is zeroed on success and failure
+    const capturedSeeds: Uint8Array[] = []
+    const origGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto)
+    Object.defineProperty(globalThis.crypto, 'getRandomValues', {
+      configurable: true,
+      value: <T extends ArrayBufferView<ArrayBuffer>>(arr: T): T => {
+        const res = origGetRandomValues(arr)
+        if (arr instanceof Uint8Array && arr.length === 48) capturedSeeds.push(arr)
+        return res
+      },
+    })
+    const subtleProto = Object.getPrototypeOf(globalThis.crypto.subtle) as typeof globalThis.crypto.subtle
+    const origEncrypt = subtleProto.encrypt
+    try {
+      const okGrant = await wrapTo(pk, groupKey, descriptor)
+      assert.equal(capturedSeeds.length, 1)
+      assert.deepStrictEqual(
+        capturedSeeds[0],
+        new Uint8Array(48),
+        'ephemeral seed must be zeroed after wrapTo succeeds'
+      )
+      assert.deepStrictEqual(await unwrapWith(recipient, okGrant), groupKey)
+
+      subtleProto.encrypt = async () => {
+        throw new Error('encrypt failed')
+      }
+      await assert.rejects(wrapTo(pk, groupKey, descriptor), /encrypt failed/)
+      assert.equal(capturedSeeds.length, 2)
+      assert.deepStrictEqual(capturedSeeds[1], new Uint8Array(48), 'ephemeral seed must be zeroed when encrypt fails')
+    } finally {
+      subtleProto.encrypt = origEncrypt
+      Object.defineProperty(globalThis.crypto, 'getRandomValues', {
+        configurable: true,
+        value: origGetRandomValues,
+      })
+    }
+
+    // 2. Resizable ArrayBuffer resized during importKey still produces a valid 48-byte grant ciphertext
+    const rab = new ArrayBuffer(32, { maxByteLength: 64 })
+    const resizableView = new Uint8Array(rab)
+    resizableView.set(groupKey)
+    const origImportKey = subtleProto.importKey
+    subtleProto.importKey = async function (this: SubtleCrypto, ...args: unknown[]) {
+      rab.resize(16)
+      return origImportKey.apply(this, args as Parameters<SubtleCrypto['importKey']>)
+    } as SubtleCrypto['importKey']
+    try {
+      const wrapped = await wrapTo(pk, resizableView, descriptor)
+      const encoded = encodeGrant(wrapped)
+      assert.deepStrictEqual(await unwrapWith(recipient, encoded), groupKey)
+    } finally {
+      subtleProto.importKey = origImportKey
+    }
+
+    // 3. SharedArrayBuffer-backed key wraps cleanly without throwing TypeError (when available)
+    if (typeof globalThis.SharedArrayBuffer === 'function') {
+      const sab = new SharedArrayBuffer(32)
+      const sharedView = new Uint8Array(sab)
+      sharedView.set(groupKey)
+      const wrappedShared = await wrapTo(pk, sharedView, descriptor)
+      assert.deepStrictEqual(await unwrapWith(recipient, wrappedShared), groupKey)
+    }
+
+    // 4. Informational "__proto__" key survives decodeGrant as a normal own property
+    const okGrant = await wrapTo(pk, groupKey, descriptor)
+    const baseFields = decode(encodeGrant(okGrant), { useMaps: true }) as Map<number | string, unknown>
+    baseFields.set('__proto__', 'note')
+    const decoded = decodeGrant(encode(baseFields))
+    assert.equal(Object.hasOwn(decoded, '__proto__'), true)
+    assert.equal(Object.getOwnPropertyDescriptor(decoded, '__proto__')?.value, 'note')
+
+    // 5. Length-tracking buffer that grows between initial validation and copy is rejected (R5-03)
+    const growable = new ArrayBuffer(32, { maxByteLength: 64 })
+    const growingView = new Uint8Array(growable)
+    growingView.set(groupKey)
+    let lengthReads = 0
+    Object.defineProperty(growingView, 'length', {
+      configurable: true,
+      get() {
+        lengthReads += 1
+        const current = this.byteLength
+        if (lengthReads === 1) growable.resize(64)
+        return current
+      },
+    })
+    await assert.rejects(
+      wrapTo(pk, growingView, descriptor),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && /got 64 bytes/.test(err.message)
+    )
+
+    // 6. Null descriptor in wrapTo throws KeysmithError('malformed') (R5-07)
+    await assert.rejects(
+      wrapTo(pk, groupKey, null as never),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
   })
 })

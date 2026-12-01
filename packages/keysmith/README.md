@@ -516,8 +516,11 @@ const inspected = await Keysmith.inspectDelivery(myAccount.address, delivery)
 // inspected.expired: whether the claim has expired
 // inspected.uncheckedLinks: link indexes that still need the piece's labels
 
-// After fetching the piece and reading its envelope labels, finish verification and unwrap:
-const { key, claim } = await Keysmith.openDelivery(myPrivateKey, delivery, { piece: labels })
+// After fetching the piece and reading its envelope labels, verify piece coverage and unwrap:
+const { key, grant, claim } = await Keysmith.openDelivery(myPrivateKey, delivery, { piece: labels })
+
+// Decrypt the piece with the unwrapped key and grant so FEE authenticates the envelope labels:
+await encrypted.pipeThrough(fee.decrypt(Keysmith.keyResolver(key, grant))).pipeTo(sink)
 ```
 
 `inspectDelivery` decodes the delivery strictly and verifies every signature,
@@ -527,7 +530,9 @@ and does not return a `VerifiedClaim`.
 
 ℹ️ NOTE: `inspected.owner` is a verified claim chain lookup hint (for discovering
 storage providers before downloading), **not proof that the delivery applies to a
-specific piece** until `openDelivery` completes with the piece's envelope labels.
+specific piece** until `openDelivery` completes with the piece's envelope labels
+(checking deferred narrowing, owner, group key id, and coverage) and authenticated
+decryption succeeds on the envelope.
 
 #### Sub-delegating a narrower node
 
@@ -546,8 +551,9 @@ child's key from it, so an honest delegate cannot hand on a key that is not real
 its own. (A dishonest one can still wrap whatever it likes: the recipient's checks are
 only as good as the delegate who signed its link.)
 
-A link to a single piece (`node: 'piece:<salt>'`) also needs the piece's labels as
-`piece`, to check the parent reaches it, and can carry its CID as `pieceCid`.
+A link narrowing to a single piece (`node: 'piece:<salt>'`) also needs the piece's labels as
+`piece`, to check the parent reaches it, and can carry its CID as `pieceCid` (re-delegating
+an existing `piece:<salt>` link for the same salt needs no labels).
 
 #### Asserting, as the final bearer
 
@@ -809,7 +815,7 @@ a new dataset's metadata too.
 
 Every Keysmith-originated failure throws a `KeysmithError` (subclass of `Error`, `name: 'KeysmithError'`) with a stable `code: KeysmithErrorCode` so callers can branch on `err.code` instead of matching message text. Errors thrown by caller-provided signers (for example, a user rejecting a wallet prompt) propagate unchanged.
 
-Refused user-supplied values are not interpolated into `err.message`, so private group names or accidentally pasted secrets are not leaked into logs. When non-secret, the refused value is exposed on `err.value`. When a claim chain link fails validation, `err.linkIndex` holds its zero-based index. Underlying errors (such as CBOR decode or WebCrypto failures) are preserved on `err.cause`.
+Refused user-supplied values are not interpolated into `err.message`. When non-secret (never set for private keys, passwords, or caller-supplied recipient/owner/bearer arguments), the refused value is exposed on non-enumerable `err.value` so `console.error`, `util.inspect`, and `JSON.stringify` do not leak private group names or accidentally pasted secrets into logs. When a claim chain link fails validation, `err.linkIndex` holds its zero-based index. Underlying errors (such as CBOR decode or WebCrypto failures, excluding private-key validation) are preserved on `err.cause`.
 
 | Code | Meaning |
 | --- | --- |
@@ -818,14 +824,14 @@ Refused user-supplied values are not interpolated into `err.message`, so private
 | `expired` | Claim chain or read request has expired (`openDelivery` still opens expired deliveries and reports `expired: true`) |
 | `format-1` | Legacy keysmith 0.1.0 (format 1) grant, envelope label, commitment, delivery, presentation, or claim link |
 | `invalid-signature` | Signature is malformed, wrong length, outside secp256k1 bounds, non-canonical (`s`/`v`), or unrecoverable |
-| `malformed` | Invalid input, non-canonical CBOR, unsupported version (other than 1) or algorithm, unknown fields, bad lengths/types, or stale option names |
+| `malformed` | Invalid input, non-canonical CBOR or grant node, unsupported version (other than 1) or algorithm, unknown fields, mismatched delivery grant/claim descriptor, bad lengths/types, or stale option names |
 | `needs-piece-labels` | Deriving a piece key or checking a group-to-piece claim link requires the piece's envelope labels |
 | `non-deterministic-signer` | `deriveGroupKey` signed the same message twice and received different signatures (RFC 6979 required) |
 | `not-covered` | Valid key, grant, or claim does not cover the requested piece, group, owner, group key, network, or write operation |
-| `piece-mismatch` | Supplied piece labels do not match the signed piece node/group key, a piece key is used on another piece, or a request names another piece CID |
+| `piece-mismatch` | Supplied piece labels do not match the requested or signed piece salt, a piece key is used on another piece, or a request names another piece CID |
 | `unwrap-failed` | Grant AES-GCM unwrap failed (addressed to another key or altered) |
 | `widens` | Claim link widens its parent's node or exceeds its parent's `maxDepth` (sets `linkIndex`) |
-| `wrong-bearer` | Delivery is addressed to a different bearer than the private key opening it |
+| `wrong-bearer` | Delivery is addressed to a different bearer than the bearer inspecting or opening it |
 | `wrong-signer` | Valid signature was produced by the wrong account (not the owner, previous bearer, or final bearer) |
 
 ## Be aware
