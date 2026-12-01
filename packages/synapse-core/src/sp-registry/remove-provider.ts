@@ -22,6 +22,8 @@ import { waitForTransactionReceipt } from '../utils/wait-for-transaction-receipt
 
 export namespace removeProvider {
   export type OptionsType = {
+    /** Provider ID for a direct payee call on an upgraded registry. Omit to use the no-argument call. */
+    providerId?: bigint
     /** Service provider registry contract address. If not provided, the default is the registry contract address for the chain. */
     contractAddress?: Address
   }
@@ -34,8 +36,10 @@ export namespace removeProvider {
 /**
  * Remove a service provider from the Service Provider Registry
  *
- * Removes the calling provider from the registry. Only the provider themselves
- * can remove their own registration.
+ * When `providerId` is supplied, the provider's payee must send the transaction
+ * and the registry must support removal by ID. Omit it to use the no-argument
+ * call. On upgraded registries, that call requires the signer to be both the
+ * registered provider and its payee.
  *
  * @param client - The viem client with account to use for the transaction.
  * @param options - {@link removeProvider.OptionsType}
@@ -65,13 +69,7 @@ export async function removeProvider(
   client: Client<Transport, Chain, Account>,
   options: removeProvider.OptionsType = {}
 ): Promise<removeProvider.OutputType> {
-  const { request } = await simulateContract(
-    client,
-    removeProviderCall({
-      chain: client.chain,
-      contractAddress: options.contractAddress,
-    })
-  )
+  const { request } = await simulateContract(client, removeProviderCall({ ...options, chain: client.chain }))
 
   return writeContract(client, request)
 }
@@ -90,8 +88,8 @@ export namespace removeProviderSync {
 /**
  * Remove a service provider and wait for confirmation
  *
- * Removes the calling provider from the registry and waits for the transaction
- * to be confirmed. Returns the receipt with the event.
+ * Like {@link removeProvider}, but waits for confirmation and returns the
+ * receipt with the event.
  *
  * @param client - The viem client with account to use for the transaction.
  * @param options - {@link removeProviderSync.OptionsType}
@@ -179,7 +177,7 @@ export function removeProviderCall(options: removeProviderCall.OptionsType) {
     abi: chain.contracts.serviceProviderRegistry.abi,
     address: options.contractAddress ?? chain.contracts.serviceProviderRegistry.address,
     functionName: 'removeProvider',
-    args: [],
+    args: options.providerId === undefined ? [] : [options.providerId, '0x'],
   } satisfies removeProviderCall.OutputType
 }
 

@@ -1,10 +1,10 @@
 import assert from 'assert'
 import { setup } from 'iso-web/msw'
-import { createWalletClient, encodeEventTopics, http, numberToHex } from 'viem'
+import { createWalletClient, decodeFunctionData, encodeEventTopics, http, numberToHex, parseTransaction } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import * as Abis from '../src/abis/index.ts'
 import { calibration, mainnet } from '../src/chains.ts'
-import { ADDRESSES, JSONRPC, PRIVATE_KEYS, presets } from '../src/mocks/jsonrpc/index.ts'
+import { JSONRPC, PRIVATE_KEYS, presets } from '../src/mocks/jsonrpc/index.ts'
 import { removeProvider, removeProviderCall, removeProviderSync } from '../src/sp-registry/remove-provider.ts'
 
 describe('removeProvider', () => {
@@ -63,7 +63,8 @@ describe('removeProvider', () => {
           ...presets.basic,
           serviceRegistry: {
             ...presets.basic.serviceRegistry,
-            removeProvider: () => {
+            removeProvider: (args) => {
+              assert.equal(args, undefined)
               return []
             },
           },
@@ -85,10 +86,12 @@ describe('removeProvider', () => {
   })
 
   describe('removeProviderSync', () => {
-    it('should remove provider and wait for confirmation', async () => {
+    it('should remove a provider by ID with its separate payee wallet and wait for confirmation', async () => {
       let onHashCalled = false
       let onHashValue: string | undefined
       const providerId = 1n
+      const payee = privateKeyToAccount(PRIVATE_KEYS.key2)
+      const txHash = `0x${'12'.repeat(32)}` as const
 
       // Create the event log data for the receipt
       const topics = encodeEventTopics({
@@ -104,15 +107,25 @@ describe('removeProvider', () => {
           ...presets.basic,
           serviceRegistry: {
             ...presets.basic.serviceRegistry,
-            removeProvider: () => {
+            removeProvider: (args, _value, from) => {
+              assert.deepEqual(args, [providerId, '0x'])
+              assert.equal(from.toLowerCase(), payee.address.toLowerCase())
               return []
             },
+          },
+          eth_sendRawTransaction: ([serialized]) => {
+            const { data } = parseTransaction(serialized)
+            assert.ok(data)
+            const call = decodeFunctionData({ abi: Abis.serviceProviderRegistry, data })
+            assert.equal(call.functionName, 'removeProvider')
+            assert.deepEqual(call.args, [providerId, '0x'])
+            return txHash
           },
           eth_getTransactionReceipt: (params) => {
             const [hash] = params
             return {
               hash,
-              from: ADDRESSES.serviceProvider1,
+              from: payee.address,
               to: calibration.contracts.serviceProviderRegistry.address,
               contractAddress: null,
               index: 0,
@@ -143,14 +156,14 @@ describe('removeProvider', () => {
         })
       )
 
-      const account = privateKeyToAccount(PRIVATE_KEYS.key1)
       const client = createWalletClient({
-        account,
+        account: payee,
         chain: calibration,
         transport: http(),
       })
 
       const { receipt, event } = await removeProviderSync(client, {
+        providerId,
         onHash: (hash) => {
           onHashCalled = true
           onHashValue = hash
@@ -158,7 +171,7 @@ describe('removeProvider', () => {
       })
 
       assert.ok(onHashCalled, 'onHash callback should be called')
-      assert.ok(onHashValue?.startsWith('0x'), 'onHash should receive a valid hash')
+      assert.equal(onHashValue, txHash, 'onHash should receive the submitted hash')
       assert.ok(receipt, 'Receipt should exist')
       assert.equal(receipt.status, 'success')
       assert.ok(event, 'Event should exist')
