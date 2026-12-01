@@ -174,6 +174,15 @@ function assertLive(chain: Pick<ClaimChain, 'expires'>, now: number, purpose: st
   }
 }
 
+const MAX_SAFE_CHAIN_ID = BigInt(Number.MAX_SAFE_INTEGER)
+
+function safeChainId(value: bigint): bigint {
+  if (typeof value !== 'bigint' || value < 0n || value > MAX_SAFE_CHAIN_ID) {
+    throw new KeysmithError('malformed', `chainId must be 0 to ${MAX_SAFE_CHAIN_ID}`, { value })
+  }
+  return value
+}
+
 function unixSeconds(value: number, what: string): number {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new KeysmithError('malformed', `${what} must be unix seconds`, { value })
@@ -313,6 +322,7 @@ export async function rootClaim(
     now?: number // Unix seconds; defaults to now
   }
 ): Promise<{ chain: ClaimChain; nodeKey: Uint8Array }> {
+  const chainId = safeChainId(input.chainId)
   if (!isAddress(input.owner) || !isAddress(input.bearer)) {
     throw new KeysmithError('malformed', 'owner and bearer must be addresses', {
       value: isAddress(input.owner) ? input.bearer : input.owner,
@@ -330,7 +340,7 @@ export async function rootClaim(
   }
   const chain: ClaimChain = {
     ...ref,
-    chainId: input.chainId,
+    chainId,
     groupKeyCommitment: keyCommitmentOf(input.groupKey),
     expires: unixSeconds(input.expires, 'expires'),
     links: [],
@@ -801,6 +811,7 @@ function assertGrantNamesClaim(grant: Grant, claim: { owner: Address; groupKeyId
 const ROOT_ONLY = [2, 3, 6, 10, 11]
 
 function encodeChainLinks(chain: ClaimChain): Map<number, unknown>[] {
+  const chainId = Number(safeChainId(chain.chainId))
   return chain.links.map((link, i) => {
     const fields = new Map<number, unknown>([
       [0, 2],
@@ -813,7 +824,7 @@ function encodeChainLinks(chain: ClaimChain): Map<number, unknown>[] {
     if (i === 0) {
       fields.set(2, hexToBytes(chain.owner))
       fields.set(3, hexToBytes(chain.groupKeyId))
-      fields.set(6, Number(chain.chainId))
+      fields.set(6, chainId)
       fields.set(10, hexToBytes(chain.groupKeyCommitment))
       fields.set(11, chain.expires)
     }

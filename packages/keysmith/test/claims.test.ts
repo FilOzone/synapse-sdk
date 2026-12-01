@@ -1127,4 +1127,77 @@ describe('claims', () => {
       )
     })
   })
+
+  it('round-trips a delivery and a presentation at Number.MAX_SAFE_INTEGER chainId', async () => {
+    const maxChainId = BigInt(Number.MAX_SAFE_INTEGER)
+    const { groupKey } = await keys()
+    const { chain, nodeKey } = await rootClaim(owner, {
+      ...ref,
+      chainId: maxChainId,
+      groupKey,
+      node: 'group:team',
+      bearer: a.address,
+      maxDepth: 0,
+      expires,
+      now,
+    })
+    const grant = await wrapTo(publicKeyOf(aKey), nodeKey, grantDescriptor(ref, 'group:team'))
+    const delivery = encodeDelivery(chain, grant)
+    assert.equal(decodeDelivery(delivery).chain.chainId, maxChainId)
+    const opened = await openDelivery(aKey, delivery, { now })
+    assert.equal(opened.claim.chainId, maxChainId)
+
+    const request = await signRequest(a, chain, { pieceCid: PIECE, expires: now + 120, now })
+    const presentation = encodePresentation(chain, request)
+    assert.equal(decodePresentation(presentation).chain.chainId, maxChainId)
+    const verified = await verifyPresentation(presentation, {
+      pieceCid: PIECE,
+      piece: labels('team/x'),
+      chainId: maxChainId,
+      now,
+    })
+    assert.equal(verified.chainId, maxChainId)
+  })
+
+  it('rejects out-of-range chainId values before deriving or signing, and in encoders', async () => {
+    const maxChainId = BigInt(Number.MAX_SAFE_INTEGER)
+    const { groupKey } = await keys()
+    let signed = 0
+    const spy = {
+      signTypedData: async (args: Parameters<typeof owner.signTypedData>[0]) => {
+        signed++
+        return owner.signTypedData(args)
+      },
+    }
+    const base = {
+      ...ref,
+      groupKey,
+      node: 'groupKey',
+      bearer: a.address,
+      maxDepth: 0,
+      expires,
+      now,
+    }
+    const isBadChainId = (bad: bigint) => (err: unknown) =>
+      err instanceof KeysmithError &&
+      err.code === 'malformed' &&
+      err.value === bad &&
+      /chainId must be 0 to 9007199254740991/.test(err.message) &&
+      !err.message.includes(String(bad))
+    for (const bad of [-1n, maxChainId + 1n, maxChainId + 2n]) {
+      await assert.rejects(rootClaim(spy, { ...base, chainId: bad }), isBadChainId(bad))
+      // Checked before deriving the node key (missing piece labels would otherwise fail first)
+      await assert.rejects(rootClaim(spy, { ...base, node: `piece:${newSalt()}`, chainId: bad }), isBadChainId(bad))
+    }
+    assert.equal(signed, 0)
+
+    const { chain, key } = await root('group:team', 0)
+    const grant = await wrapTo(publicKeyOf(aKey), key, grantDescriptor(ref, 'group:team'))
+    const request = await signRequest(a, chain, { pieceCid: PIECE, expires: now + 120, now })
+    for (const bad of [-1n, maxChainId + 1n, maxChainId + 2n]) {
+      const modified = { ...chain, chainId: bad }
+      assert.throws(() => encodeDelivery(modified, grant), isBadChainId(bad))
+      assert.throws(() => encodePresentation(modified, request), isBadChainId(bad))
+    }
+  })
 })
