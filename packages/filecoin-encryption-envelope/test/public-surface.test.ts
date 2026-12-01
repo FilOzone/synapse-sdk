@@ -165,6 +165,7 @@ describe('public surface (src/index.ts)', () => {
       'CriticalHeaderError',
       'CryptoOperationError',
       'EnvelopeError',
+      'ExcessCiphertextError',
       'InvalidChunkSizeError',
       'InvalidCiphertextLengthError',
       'InvalidKeyError',
@@ -178,6 +179,7 @@ describe('public surface (src/index.ts)', () => {
       'NoUsableRecipientError',
       'RecipientAttemptLimitError',
       'RecipientUnwrapError',
+      'TruncatedCiphertextError',
       'UnsupportedSchemeError',
     ])
     assert.strictEqual('hasErrorName' in errors, false)
@@ -187,6 +189,18 @@ describe('public surface (src/index.ts)', () => {
       const ctor = value as new (...args: never[]) => unknown
       assert.ok(ctor === EnvelopeError || ctor.prototype instanceof EnvelopeError, `${name} must extend EnvelopeError`)
     }
+
+    const truncated = new fee.errors.TruncatedCiphertextError('short')
+    assert.ok(truncated instanceof fee.errors.TruncatedCiphertextError)
+    assert.ok(truncated instanceof fee.errors.InvalidCiphertextLengthError)
+    assert.strictEqual(truncated instanceof fee.errors.ExcessCiphertextError, false)
+    assert.strictEqual(truncated.name, 'TruncatedCiphertextError')
+
+    const excess = new fee.errors.ExcessCiphertextError('long')
+    assert.ok(excess instanceof fee.errors.ExcessCiphertextError)
+    assert.ok(excess instanceof fee.errors.InvalidCiphertextLengthError)
+    assert.strictEqual(excess instanceof fee.errors.TruncatedCiphertextError, false)
+    assert.strictEqual(excess.name, 'ExcessCiphertextError')
   })
 
   describe('size preflight helpers (root public API)', () => {

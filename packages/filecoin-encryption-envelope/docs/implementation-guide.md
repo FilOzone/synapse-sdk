@@ -330,7 +330,10 @@ transfer; omit it when unsure and the object is valid, just without the commitme
 When the field is present, recompute `N` and `C` from `P` and compare `C` against the observed
 detached ciphertext length for the same object version. Reject a negative, non-integer or unsafe
 `P`, a derived count outside the format range of 1 … 2³² − 1, an unsafe derived length
-or offset, and any mismatch. The mapping is unambiguous:
+or offset, and any mismatch. A shorter ciphertext than `C` raises `TruncatedCiphertextError` and a
+longer one raises `ExcessCiphertextError` (both subclasses of `InvalidCiphertextLengthError`); as
+`P` is unauthenticated until a chunk tag verifies, these report a mismatch with the declared length
+rather than proof of a transport failure. The mapping is unambiguous:
 `P + 16 × max(1, ceil(P / S))` is strictly increasing in `P`, so one ciphertext length admits
 exactly one valid `P`.
 

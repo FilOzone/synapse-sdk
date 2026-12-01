@@ -26,9 +26,11 @@ import { createEnvelopeScanner } from './cose/envelope-scanner.ts'
 import type { AppMetadata } from './cose/headers.ts'
 import { describeCborType, encodeProtectedHeader } from './cose/headers.ts'
 import {
+  ExcessCiphertextError,
   InvalidCiphertextLengthError,
   KeyResolutionError,
   MalformedEnvelopeError,
+  TruncatedCiphertextError,
   UnsupportedSchemeError,
 } from './errors.ts'
 import { type ChunkFramer, createChunkFramer } from './internal/chunk-framer.ts'
@@ -208,6 +210,7 @@ interface OpenedEnvelope {
   decoded: DecodedEnvelope
   framer: ChunkFramer
   chunkSize: number
+  expectedCiphertextLength: number | undefined
 }
 
 function assertValidEncodedBlock(value: unknown): asserts value is Uint8Array<ArrayBuffer> {
@@ -277,7 +280,7 @@ function createDecryptStream(
 
   function assertWithinDeclaredLength(): void {
     if (expectedTotal !== undefined && receivedTotal > expectedTotal) {
-      throw new InvalidCiphertextLengthError(
+      throw new ExcessCiphertextError(
         `Invalid encoded object: received ${receivedTotal} bytes, but the declared plaintext_length implies a total of at most ${expectedTotal} bytes.`
       )
     }
@@ -304,12 +307,12 @@ function createDecryptStream(
       try {
         assertValidEncodedBlock(block)
         receivedTotal += block.length
+        assertWithinDeclaredLength()
         if (receivedTotal > MAX_ENCODED_OBJECT_SIZE) {
           throw new InvalidCiphertextLengthError(
             `Invalid encoded object: received ${receivedTotal} bytes, exceeding the ${MAX_ENCODED_OBJECT_SIZE}-byte limit.`
           )
         }
-        assertWithinDeclaredLength()
 
         if (input === undefined) {
           // Still scanning for the envelope. `scanner.push` copies whatever
@@ -331,19 +334,22 @@ function createDecryptStream(
             throw new Error('unreachable: the chunked alg always carries chunk_size')
           }
           const { plaintextLength } = decoded.protectedHeader
+          let expectedCiphertextLength: number | undefined
           if (plaintextLength !== undefined) {
-            expectedTotal = decoded.envelopeLength + ciphertextLengthForPlaintext(plaintextLength, chunkSize)
-            if (expectedTotal > MAX_ENCODED_OBJECT_SIZE) {
+            expectedCiphertextLength = ciphertextLengthForPlaintext(plaintextLength, chunkSize)
+            const total = decoded.envelopeLength + expectedCiphertextLength
+            if (total > MAX_ENCODED_OBJECT_SIZE) {
               throw new InvalidCiphertextLengthError(
-                `Invalid encoded object: the declared plaintext_length implies ${expectedTotal} bytes, exceeding the ${MAX_ENCODED_OBJECT_SIZE}-byte limit.`
+                `Invalid encoded object: the declared plaintext_length implies ${total} bytes, exceeding the ${MAX_ENCODED_OBJECT_SIZE}-byte limit.`
               )
             }
+            expectedTotal = total
             assertWithinDeclaredLength()
           }
 
           const framer = createChunkFramer(chunkSize + TAG_SIZE)
           input = { framer, writer: framer.writable.getWriter() }
-          resolveHandoff?.({ decoded, framer, chunkSize })
+          resolveHandoff?.({ decoded, framer, chunkSize, expectedCiphertextLength })
 
           if (rest.length > 0) {
             await input.writer.write(rest)
@@ -384,6 +390,7 @@ function createDecryptStream(
         baseNonce: Uint8Array
         chunkSize: number
         plaintextLength: number | undefined
+        expectedCiphertextLength: number | undefined
       }
     | undefined
   let chunkIndex = 0
@@ -394,7 +401,7 @@ function createDecryptStream(
       async pull(controller) {
         try {
           if (keyed === undefined) {
-            const { decoded, framer, chunkSize } = await handoff
+            const { decoded, framer, chunkSize, expectedCiphertextLength } = await handoff
             // Do not start key work for input that has already failed.
             framer.throwIfFailed()
             // Caller code can take forever; a stream failure still ends this read.
@@ -407,22 +414,36 @@ function createDecryptStream(
               baseNonce: new Uint8Array(decoded.protectedHeader.iv),
               chunkSize,
               plaintextLength: decoded.protectedHeader.plaintextLength,
+              expectedCiphertextLength,
             }
             // Fall through into the chunk step below, in the same pull.
           }
 
-          const { framer, cekKey, additionalData, baseNonce, chunkSize, plaintextLength } = keyed
+          const { framer, cekKey, additionalData, baseNonce, chunkSize, plaintextLength, expectedCiphertextLength } =
+            keyed
           const { bytes, isLast } = await framer.next()
           receivedCiphertext += bytes.length
           if (isLast) {
+            // Compare against the declared ciphertext length before `chunkLayout`
+            // so a short read ending mid-tag, at zero bytes, or with a bare tag
+            // still reports `TruncatedCiphertextError` instead of a generic shape
+            // error. The header is only compared against the observed EOF count;
+            // it never decides which chunk is final.
+            if (expectedCiphertextLength !== undefined) {
+              if (receivedCiphertext < expectedCiphertextLength) {
+                throw new TruncatedCiphertextError(
+                  `Invalid encoded object: received ${receivedCiphertext} ciphertext bytes, but the declared plaintext_length (${plaintextLength}) implies ${expectedCiphertextLength} bytes.`
+                )
+              }
+              if (receivedCiphertext > expectedCiphertextLength) {
+                throw new ExcessCiphertextError(
+                  `Invalid encoded object: received ${receivedCiphertext} ciphertext bytes, but the declared plaintext_length (${plaintextLength}) implies ${expectedCiphertextLength} bytes.`
+                )
+              }
+            }
             // Validates the total shape (a bare tag, a short remainder, and
             // so on) before anything about this last chunk is trusted.
-            const layout = chunkLayout(receivedCiphertext, chunkSize)
-            if (plaintextLength !== undefined && layout.plaintextLength !== plaintextLength) {
-              throw new InvalidCiphertextLengthError(
-                `Invalid encoded object: the ciphertext implies a plaintext of ${layout.plaintextLength} bytes, but the declared plaintext_length is ${plaintextLength}.`
-              )
-            }
+            chunkLayout(receivedCiphertext, chunkSize)
           }
 
           // The header never picks the final chunk; only running out of

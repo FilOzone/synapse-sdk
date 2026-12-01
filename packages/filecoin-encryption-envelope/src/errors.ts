@@ -63,6 +63,28 @@ export class InvalidCiphertextLengthError extends EnvelopeError {
   override name = 'InvalidCiphertextLengthError'
 }
 
+/**
+ * The ciphertext has fewer bytes than the envelope's declared `plaintext_length`
+ * requires.
+ *
+ * Describes a mismatch between the observed byte count and the unauthenticated
+ * header value, not proof of a transport failure or which side was altered.
+ */
+export class TruncatedCiphertextError extends InvalidCiphertextLengthError {
+  override name = 'TruncatedCiphertextError'
+}
+
+/**
+ * The ciphertext has more bytes than the envelope's declared `plaintext_length`
+ * allows.
+ *
+ * Describes a mismatch between the observed byte count and the unauthenticated
+ * header value, not proof of tampering or which side was altered.
+ */
+export class ExcessCiphertextError extends InvalidCiphertextLengthError {
+  override name = 'ExcessCiphertextError'
+}
+
 /** A chunk count derived from a plaintext or ciphertext length exceeds `MAX_CHUNK_COUNT`. */
 export class ChunkCountExceededError extends EnvelopeError {
   override name = 'ChunkCountExceededError'

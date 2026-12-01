@@ -68,6 +68,13 @@ commits to that length in the protected header and fails the stream if the
 source supplies a different number of bytes. Omit it when the length cannot
 be guaranteed.
 
+When decrypting an object that declares `plaintext_length`, receiving fewer
+ciphertext bytes than declared fails with `errors.TruncatedCiphertextError`
+and receiving more fails with `errors.ExcessCiphertextError` (both extend
+`errors.InvalidCiphertextLengthError`). Because the header is unauthenticated
+until a chunk tag verifies, these errors report a mismatch with the declared
+length rather than proof of a transport failure or which side was altered.
+
 For a browser `File` and a file handle supplied by the application:
 
 ```ts
