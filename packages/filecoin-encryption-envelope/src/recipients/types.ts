@@ -45,8 +45,17 @@ export interface RecipientInfo {
  * Recover a CEK from an ordered, structurally validated recipient list.
  *
  * Return `undefined` when none of the recipients can be handled. Throwing
- * aborts key recovery; `decryptWith` and `decryptRangeWith` report it as
- * `RecipientUnwrapError` with the original error as its cause, unless the
- * caller's `signal` aborted.
+ * aborts key recovery; `decryptWith`, `decryptRangeWith`, and
+ * `aesGcm.decryptWith` report it as `RecipientUnwrapError` with the original
+ * error as its cause, unless `signal` aborted.
+ *
+ * Ownership: for a custom unwrapper, FEE borrows the returned key bytes only
+ * long enough to import them into a non-extractable `CryptoKey` and never
+ * zeroes or mutates the caller's buffer. If `signal?.aborted` becomes `true`
+ * before recovery settles, FEE skips validation and import for any late return
+ * and never zeroes it — an unwrapper producing key bytes after abort should
+ * zero them itself instead of returning them. When the built-in unwrapper from
+ * `createA256KWUnwrapper` is passed directly, FEE zeroes its own temporary
+ * unwrapped buffer after import or on abort/failure.
  */
 export type Unwrapper = (recipients: readonly RecipientInfo[], signal?: AbortSignal) => Promise<Uint8Array | undefined>

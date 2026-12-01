@@ -154,7 +154,10 @@ function httpSource(versionedUrl: string, size: number): fee.RandomAccessSource 
 }
 
 const source = httpSource(versionedUrl, exactEncodedLength)
-const info = await fee.parse(source)
+// Optional cancellation signal, e.g. from an incoming request or AbortSignal.timeout(...)
+const controller = new AbortController()
+const { signal } = controller
+const info = await fee.parse(source, { signal })
 if (info.scheme !== 'chunked') throw new Error('Range reads require a chunked object')
 
 const result = await fee.decryptRange(
@@ -217,14 +220,15 @@ then pass that key and `info.params` to `decryptRange()`.
 - CEKs and A256KW KEKs must be 32-byte `Uint8Array` values and cannot be all
   zero. The library validates their shape but cannot tell whether they are
   secret, unpredictable, or fresh.
-- Streaming options, including keys and metadata, are borrowed until the stream
-  closes or errors. The library borrows raw key bytes only long enough to
-  import them into a non-extractable `CryptoKey` and never zeroes caller-owned
-  buffers; do not modify or clear them while the stream is running, and zero
-  them once the stream settles if desired. A plaintext block may be reused once
-  its `write()` resolves. For a range read, the CEK is borrowed until the
-  `decryptRange()` promise settles, and the source until the result stream
-  closes or errors.
+- Streaming options, including keys and metadata, may be read lazily (as late as
+  the stream's first read), so they stay borrowed until the stream closes or
+  errors. When imported, raw key bytes are imported into a `CryptoKey`
+  (non-extractable unless recipient wrapping requires extractability) and the
+  library never zeroes caller-owned buffers; do not modify or clear them while
+  the stream is running, and zero them once the stream settles if desired. A
+  plaintext block may be reused once its `write()` resolves. For a range read,
+  the CEK is borrowed until the `decryptRange()` promise settles, and the source
+  until the result stream closes or errors.
 - Application metadata is visible without a key. Its values are authenticated
   only after a content tag verifies. Content tags do not authenticate the
   recipient list or establish sender identity.
@@ -241,16 +245,30 @@ call `ciphertextLengthForPlaintext(plaintextLength, chunkSize)`. It returns the
 detached ciphertext length in bytes — including one 16-byte
 (`fee.constants.TAG_SIZE`) authentication tag per chunk, and one tag even for
 empty input (`0`) — and throws `InvalidPlaintextLengthError` if the detached
-ciphertext alone exceeds `MAX_ENCODED_OBJECT_SIZE`. For a full-object check, add
-the actual encoded envelope length, or `fee.constants.MAX_ENVELOPE_SIZE` (1 MiB)
-as a conservative upper bound when the envelope length is not known yet:
+ciphertext alone exceeds `MAX_ENCODED_OBJECT_SIZE` or `ChunkCountExceededError`
+if the chunk count exceeds the 32-bit chunk-index limit. For a full-object
+check, add the actual encoded envelope length, or
+`fee.constants.MAX_ENVELOPE_SIZE` (1 MiB) as a conservative upper bound when
+the envelope length is not known yet:
 
 ```ts
-const ciphertextLength = fee.ciphertextLengthForPlaintext(
-  plaintextLength,
-  fee.constants.DEFAULT_CHUNK_SIZE
-)
-const fits = ciphertextLength + fee.constants.MAX_ENVELOPE_SIZE <= fee.constants.MAX_ENCODED_OBJECT_SIZE
+function fitsChunkedLimit(
+  plaintextLength: number,
+  chunkSize = fee.constants.DEFAULT_CHUNK_SIZE
+): boolean {
+  try {
+    const ciphertextLength = fee.ciphertextLengthForPlaintext(plaintextLength, chunkSize)
+    return ciphertextLength + fee.constants.MAX_ENVELOPE_SIZE <= fee.constants.MAX_ENCODED_OBJECT_SIZE
+  } catch (error) {
+    if (
+      error instanceof fee.errors.InvalidPlaintextLengthError ||
+      error instanceof fee.errors.ChunkCountExceededError
+    ) {
+      return false
+    }
+    throw error
+  }
+}
 ```
 
 For the wire profile, range rules, and other limits, see the [implementation guide](https://github.com/FilOzone/synapse-sdk/blob/master/packages/filecoin-encryption-envelope/docs/implementation-guide.md).

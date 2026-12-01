@@ -37,6 +37,7 @@ export {
   decryptRange,
   decryptRangeWith,
   type EnvelopeInfo,
+  type ParseOptions,
   parse,
   type RandomAccessSource,
   type RangeDecryptOptions,

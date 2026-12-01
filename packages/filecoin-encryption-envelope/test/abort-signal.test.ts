@@ -11,14 +11,17 @@ import { KEY_SIZE, MIN_CHUNK_SIZE, TAG_SIZE } from '../src/constants.ts'
 import { decodeEnvelope } from '../src/cose/decode.ts'
 import {
   AuthenticationError,
+  ExcessCiphertextError,
   InvalidRangeError,
+  InvalidSourceLengthError,
   KeyResolutionError,
   MalformedEnvelopeError,
   NoUsableRecipientError,
   RecipientUnwrapError,
+  TruncatedCiphertextError,
 } from '../src/errors.ts'
 import { decryptRange, decryptRangeWith, type RangeDecryptOptions } from '../src/range/decrypt.ts'
-import { parse } from '../src/range/inspect.ts'
+import { type ParseOptions, parse } from '../src/range/inspect.ts'
 import { openExactRange, type RandomAccessSource, readEnvelope } from '../src/range/source.ts'
 import { createA256KWUnwrapper } from '../src/recipients/index.ts'
 import type { Unwrapper } from '../src/recipients/types.ts'
@@ -61,20 +64,11 @@ async function encryptChunked(plaintext: Uint8Array, extra: Partial<ChunkedEncry
   return pipeBytes(encrypt({ cek: new Uint8Array(FIXED_CEK), chunkSize: CHUNK_SIZE, ...extra }), plaintext)
 }
 
-/**
- * Wrap an AbortController's signal so tests can count active `'abort'`
- * listeners and prove none leak after operations settle.
- */
-function trackedAbortController(): {
-  controller: AbortController
-  signal: AbortSignal
-  activeAbortListeners: () => number
-} {
-  const controller = new AbortController()
-  const { signal } = controller
+const trackedSignals = new WeakMap<AbortSignal, Set<EventListenerOrEventListenerObject>>()
+
+function instrumentSignal(signal: AbortSignal, active: Set<EventListenerOrEventListenerObject>): void {
   const originalAdd = signal.addEventListener.bind(signal)
   const originalRemove = signal.removeEventListener.bind(signal)
-  const active = new Set<EventListenerOrEventListenerObject>()
 
   signal.addEventListener = ((
     type: string,
@@ -97,6 +91,23 @@ function trackedAbortController(): {
     }
     return originalRemove(type, listener, options)
   }) as AbortSignal['removeEventListener']
+}
+
+/**
+ * Wrap an AbortController's signal (and any `AbortSignal.any(...)` dependents
+ * created from it) so tests can count active `'abort'` listeners and prove
+ * none leak after operations settle.
+ */
+function trackedAbortController(): {
+  controller: AbortController
+  signal: AbortSignal
+  activeAbortListeners: () => number
+} {
+  const controller = new AbortController()
+  const { signal } = controller
+  const active = new Set<EventListenerOrEventListenerObject>()
+  trackedSignals.set(signal, active)
+  instrumentSignal(signal, active)
 
   return { controller, signal, activeAbortListeners: () => active.size }
 }
@@ -117,6 +128,26 @@ async function countImportKeyCalls<T>(fn: (getCount: () => number) => Promise<T>
 }
 
 describe('AbortSignal support', () => {
+  const originalAbortSignalAny = AbortSignal.any
+  before(() => {
+    if (typeof originalAbortSignalAny === 'function') {
+      AbortSignal.any = ((signals: Iterable<AbortSignal>) => {
+        const list = Array.from(signals)
+        const dependent = originalAbortSignalAny.call(AbortSignal, list)
+        for (const sourceSignal of list) {
+          const active = trackedSignals.get(sourceSignal)
+          if (active !== undefined) {
+            trackedSignals.set(dependent, active)
+            instrumentSignal(dependent, active)
+          }
+        }
+        return dependent
+      }) as typeof AbortSignal.any
+    }
+  })
+  after(() => {
+    AbortSignal.any = originalAbortSignalAny
+  })
   describe('options validation', () => {
     it('rejects non-object options on all four entry points', async () => {
       const encoded = await encryptChunked(deterministicPlaintext(100), { recipients: [recipient(KEK_A, KID_A)] })
@@ -140,7 +171,14 @@ describe('AbortSignal support', () => {
       const encoded = await encryptChunked(deterministicPlaintext(100), { recipients: [recipient(KEK_A, KID_A)] })
       const unwrapper = await createA256KWUnwrapper([{ kek: KEK_A, kid: KID_A }])
 
-      for (const badSignal of [null, 'abort', 123, {}, { aborted: false }] as unknown[]) {
+      for (const badSignal of [
+        null,
+        'abort',
+        123,
+        {},
+        { aborted: false },
+        Object.create(AbortSignal.prototype),
+      ] as unknown[]) {
         assert.throws(
           () => decrypt(new Uint8Array(FIXED_CEK), { signal: badSignal as AbortSignal }),
           MalformedEnvelopeError
@@ -613,11 +651,14 @@ describe('AbortSignal support', () => {
       )
       const pendingRead = result.stream.getReader().read()
       await openStarted.promise
-      assert.strictEqual(seenSignal, signal)
+      assert.ok(seenSignal instanceof AbortSignal)
+      assert.strictEqual(seenSignal.aborted, false)
 
       const reason = new Error('abort during lazy ciphertext open')
       controller.abort(reason)
       await assert.rejects(pendingRead, (err) => err === reason)
+      assert.strictEqual(seenSignal.aborted, true)
+      assert.strictEqual(seenSignal.reason, reason)
       assert.strictEqual(activeAbortListeners(), 0)
 
       openGate.resolve(
@@ -683,7 +724,8 @@ describe('AbortSignal support', () => {
         const first = await reader.read()
         assert.strictEqual(first.done, false)
         assert.deepStrictEqual(first.value, plaintext.subarray(0, CHUNK_SIZE))
-        assert.strictEqual(seenSignal, signal)
+        assert.ok(seenSignal instanceof AbortSignal)
+        assert.strictEqual(seenSignal.aborted, false)
 
         const secondRead = reader.read()
         await chunk1Started.promise
@@ -691,6 +733,8 @@ describe('AbortSignal support', () => {
         const reason = new Error(`abort active range stream (${mode})`)
         controller.abort(reason)
         await assert.rejects(secondRead, (err) => err === reason)
+        assert.strictEqual(seenSignal.aborted, true)
+        assert.strictEqual(seenSignal.reason, reason)
         assert.strictEqual(cancelReason, reason)
         assert.strictEqual(activeAbortListeners(), 0)
 
@@ -915,7 +959,7 @@ describe('AbortSignal support', () => {
       await assert.rejects(pipeBytes(decrypt(resolver, { signal }), encoded), (err) => err === reason)
     })
 
-    it('aborts decryptWith while Unwrapper is pending, forwards signal, unblocks write, and discards late key without import', async () => {
+    it('aborts decryptWith while Unwrapper is pending, aborts unwrapper signal with reason, unblocks write, and discards late key without import', async () => {
       const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 3), {
         recipients: [recipient(KEK_A, KID_A)],
       })
@@ -939,19 +983,25 @@ describe('AbortSignal support', () => {
         pendingWrite.catch(() => undefined)
         const pendingRead = reader.read()
         await unwrapperEntered.promise
-        assert.strictEqual(seenSignal, signal)
+        assert.ok(seenSignal instanceof AbortSignal)
+        assert.strictEqual(seenSignal.aborted, false)
 
         const reason = new Error('abort while Unwrapper pending')
         controller.abort(reason)
 
         await assert.rejects(pendingRead, (err) => err === reason)
         await assert.rejects(pendingWrite, (err) => err === reason)
+        assert.strictEqual(seenSignal.aborted, true)
+        assert.strictEqual(seenSignal.reason, reason)
         assert.strictEqual(activeAbortListeners(), 0)
 
-        // Unwrapper ignores signal and resolves late: key must not be imported.
-        unwrapperGate.resolve(new Uint8Array(FIXED_CEK))
+        // Unwrapper ignores signal and resolves late: key must not be imported or zeroed.
+        const lateKey = new Uint8Array(FIXED_CEK)
+        const lateKeySnapshot = new Uint8Array(lateKey)
+        unwrapperGate.resolve(lateKey)
         await flushTasks()
         assert.strictEqual(getImportCalls(), 0)
+        assert.deepStrictEqual(lateKey, lateKeySnapshot)
       })
     })
 
@@ -1043,22 +1093,38 @@ describe('AbortSignal support', () => {
   })
 
   describe('non-abort behavior, backward compatibility, and listener cleanup', () => {
-    it('omits trailing undefined signal for openRange/unwrapper and always passes an AbortSignal to KeyResolver', async () => {
+    it('omits trailing undefined signal for setup openRange/decryptRangeWith and passes an AbortSignal to streaming callbacks', async () => {
       const plaintext = deterministicPlaintext(200)
       const encoded = await encryptChunked(plaintext, { recipients: [recipient(KEK_A, KID_A)] })
       const realUnwrapper = await createA256KWUnwrapper([{ kek: KEK_A, kid: KID_A }])
 
-      let openRangeArgCount = -1
+      const openRangeArgCounts: number[] = []
+      let ciphertextSignal: AbortSignal | undefined
       const source: RandomAccessSource = {
         size: encoded.length,
         async openRange(...args) {
-          openRangeArgCount = args.length
+          openRangeArgCounts.push(args.length)
+          if (args.length === 3) {
+            ciphertextSignal = args[2]
+          }
           return sourceOf([encoded.subarray(args[0], args[0] + args[1])])
         },
       }
       const rangeRes = await decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 })
       assert.deepStrictEqual(concatBytes(...(await readAllChunks(rangeRes.stream))), plaintext)
-      assert.strictEqual(openRangeArgCount, 2)
+      // Envelope read (setup) omits signal when none is supplied; ciphertext stream supplies its cancel-aware signal.
+      assert.deepStrictEqual(openRangeArgCounts, [2, 3])
+      assert.ok(ciphertextSignal instanceof AbortSignal)
+      assert.strictEqual(ciphertextSignal.aborted, false)
+
+      let rangeUnwrapperArgCount = -1
+      const rangeUnwrapper: Unwrapper = async (...args) => {
+        rangeUnwrapperArgCount = args.length
+        return realUnwrapper(args[0])
+      }
+      const rangeWithRes = await decryptRangeWith(encoded, rangeUnwrapper, { offset: 0 })
+      assert.deepStrictEqual(concatBytes(...(await readAllChunks(rangeWithRes.stream))), plaintext)
+      assert.strictEqual(rangeUnwrapperArgCount, 1)
 
       let resolverArgCount = -1
       let resolverSignal: AbortSignal | undefined
@@ -1073,12 +1139,16 @@ describe('AbortSignal support', () => {
       assert.strictEqual(resolverSignal.aborted, false)
 
       let unwrapperArgCount = -1
+      let unwrapperSignal: AbortSignal | undefined
       const unwrapper: Unwrapper = async (...args) => {
         unwrapperArgCount = args.length
+        unwrapperSignal = args[1]
         return realUnwrapper(args[0])
       }
       assert.deepStrictEqual(await pipeBytes(decryptWith(unwrapper), encoded), plaintext)
-      assert.strictEqual(unwrapperArgCount, 1)
+      assert.strictEqual(unwrapperArgCount, 2)
+      assert.ok(unwrapperSignal instanceof AbortSignal)
+      assert.strictEqual(unwrapperSignal.aborted, false)
     })
 
     it('preserves existing error wrappers when failures occur while an unaborted signal is active', async () => {
@@ -1226,5 +1296,835 @@ describe('AbortSignal support', () => {
       assert.strictEqual(openCalls, 0)
       assert.strictEqual(activeAbortListeners(), 0)
     })
+  })
+
+  describe('edge cases: hung cancel, short EOF, event spoofing, re-entrancy, A256KW zeroing, parse, and cross-realm signals', () => {
+    it('parse and decryptRange without cached params settle promptly without waiting on a hung source cancel() after envelope decode', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 2))
+
+      for (const mode of ['parse', 'decryptRange-no-signal', 'decryptRange-live-signal'] as const) {
+        const cancelEntered = deferred<void>()
+        const cancelGate = deferred<void>()
+        const source: RandomAccessSource = {
+          size: encoded.length,
+          async openRange(offset, length) {
+            const slice = encoded.subarray(offset, offset + length)
+            return new ReadableStream<Uint8Array>({
+              start(streamController) {
+                streamController.enqueue(slice)
+              },
+              async cancel() {
+                cancelEntered.resolve()
+                await cancelGate.promise
+              },
+            })
+          },
+        }
+
+        if (mode === 'parse') {
+          const info = await parse(source)
+          assert.strictEqual(info.scheme, 'chunked')
+        } else if (mode === 'decryptRange-no-signal') {
+          const result = await decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 })
+          assert.strictEqual(result.totalPlaintextLength, CHUNK_SIZE * 2)
+        } else {
+          const { signal, activeAbortListeners } = trackedAbortController()
+          const result = await decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 }, { signal })
+          assert.strictEqual(result.totalPlaintextLength, CHUNK_SIZE * 2)
+          assert.strictEqual(activeAbortListeners(), 1)
+          await result.stream.cancel()
+          assert.strictEqual(activeAbortListeners(), 0)
+        }
+
+        await cancelEntered.promise
+        cancelGate.resolve()
+        await flushTasks()
+      }
+    })
+
+    it('decryptRange rejects immediately with InvalidSourceLengthError on oversized block without waiting on a hung source cancel()', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(200))
+      const cancelEntered = deferred<void>()
+      const cancelGate = deferred<void>()
+
+      const source: RandomAccessSource = {
+        size: encoded.length,
+        async openRange(_offset, length) {
+          return new ReadableStream<Uint8Array>({
+            start(streamController) {
+              // Oversized block (> requested length) triggers InvalidSourceLengthError + cancel().
+              streamController.enqueue(new Uint8Array(length + 10))
+            },
+            async cancel() {
+              cancelEntered.resolve()
+              await cancelGate.promise
+            },
+          })
+        },
+      }
+
+      const controller = new AbortController()
+      await assert.rejects(
+        decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 }, { signal: controller.signal }),
+        InvalidSourceLengthError
+      )
+      await cancelEntered.promise
+
+      cancelGate.resolve()
+      await flushTasks()
+    })
+
+    it('cancels the opened source when abort fires in the microtask between getReader() and read()', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(200))
+      const controller = new AbortController()
+      const reason = new Error('abort between open and read')
+      const cancelled = deferred<unknown>()
+
+      const source: RandomAccessSource = {
+        size: encoded.length,
+        async openRange() {
+          const stream = new ReadableStream<Uint8Array>({
+            pull() {
+              return new Promise(() => {
+                // Stays pending until cancelled.
+              })
+            },
+            cancel(cancelReason) {
+              cancelled.resolve(cancelReason)
+            },
+          })
+          // Intercept getReader() so abort runs immediately after reader acquisition,
+          // before openExactRange.read() resumes to call readValidated(reader).
+          const originalGetReader = stream.getReader.bind(stream)
+          stream.getReader = (() => {
+            const reader = originalGetReader()
+            queueMicrotask(() => controller.abort(reason))
+            return reader
+          }) as typeof stream.getReader
+          return stream
+        },
+      }
+
+      await assert.rejects(
+        decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 }, { signal: controller.signal }),
+        (err) => err === reason
+      )
+      assert.strictEqual(await cancelled.promise, reason)
+    })
+
+    it('aborts a pending KeyResolver immediately when writable closes with fewer ciphertext bytes than declared', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(1), { contentLength: 1 })
+      const truncated = encoded.subarray(0, encoded.length - 1)
+      const resolverEntered = deferred<void>()
+      let seenSignal: AbortSignal | undefined
+
+      const resolver: KeyResolver = (_info, sig) => {
+        seenSignal = sig
+        resolverEntered.resolve()
+        return new Promise<Uint8Array>(() => {
+          // Never resolves on its own.
+        })
+      }
+
+      const { writable, readable } = decrypt(resolver)
+      const writer = writable.getWriter()
+      const reader = readable.getReader()
+      await writer.write(truncated)
+      const pendingRead = reader.read()
+      await resolverEntered.promise
+
+      await assert.rejects(writer.close(), TruncatedCiphertextError)
+      await assert.rejects(pendingRead, TruncatedCiphertextError)
+      assert.ok(seenSignal instanceof AbortSignal)
+      assert.strictEqual(seenSignal.aborted, true)
+      assert.ok(seenSignal.reason instanceof TruncatedCiphertextError)
+    })
+
+    it('ignores synthetic abort events on live signals and still observes real aborts after stopImmediatePropagation()', async () => {
+      const plaintext = deterministicPlaintext(200)
+      const encoded = await encryptChunked(plaintext, { recipients: [recipient(KEK_A, KID_A)] })
+      const unwrapper = await createA256KWUnwrapper([{ kek: KEK_A, kid: KID_A }])
+
+      // 1. Synthetic Event('abort') must NOT abort decrypt / decryptWith / decryptRange / parse.
+      const liveController = new AbortController()
+      const { writable, readable } = decrypt(new Uint8Array(FIXED_CEK), { signal: liveController.signal })
+      liveController.signal.dispatchEvent(new Event('abort'))
+      assert.strictEqual(liveController.signal.aborted, false)
+      assert.deepStrictEqual(await pipeBytes({ writable, readable }, encoded), plaintext)
+
+      const rangeRes = await decryptRange(
+        encoded,
+        new Uint8Array(FIXED_CEK),
+        { offset: 0 },
+        {
+          signal: liveController.signal,
+        }
+      )
+      liveController.signal.dispatchEvent(new Event('abort'))
+      assert.deepStrictEqual(concatBytes(...(await readAllChunks(rangeRes.stream))), plaintext)
+
+      const info = await parse(encoded, { signal: liveController.signal })
+      assert.strictEqual(info.scheme, 'chunked')
+
+      // 2. An earlier listener calling stopImmediatePropagation() must NOT block real abort(null).
+      const blockedController = new AbortController()
+      blockedController.signal.addEventListener('abort', (event) => {
+        event.stopImmediatePropagation()
+      })
+      const resolverEntered = deferred<void>()
+      const blockedPair = decrypt(
+        (_info, _sig) => {
+          resolverEntered.resolve()
+          return new Promise<Uint8Array>(() => {
+            // Stays pending until aborted.
+          })
+        },
+        { signal: blockedController.signal }
+      )
+      const writer = blockedPair.writable.getWriter()
+      await writer.write(encoded.subarray(0, decodeEnvelope(encoded).envelopeLength))
+      const pendingRead = blockedPair.readable.getReader().read()
+      await resolverEntered.promise
+
+      blockedController.abort(null)
+      await assert.rejects(pendingRead, (err) => err === null)
+      await assert.rejects(writer.closed, (err) => err === null)
+
+      // Also verify decryptWith with stopImmediatePropagation().
+      const blockedWithController = new AbortController()
+      blockedWithController.signal.addEventListener('abort', (event) => {
+        event.stopImmediatePropagation()
+      })
+      const blockedRange = await decryptRangeWith(
+        encoded,
+        unwrapper,
+        { offset: 0 },
+        {
+          signal: blockedWithController.signal,
+        }
+      )
+      blockedWithController.abort(null)
+      await assert.rejects(blockedRange.stream.getReader().read(), (err) => err === null)
+    })
+
+    it('preserves exact signal.reason on both sides even if a resolver abort listener calls writer.abort() or reader.cancel()', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 2))
+
+      for (const action of ['writerAbort', 'readerCancel'] as const) {
+        const resolverEntered = deferred<void>()
+        const controller = new AbortController()
+        let writerRef: WritableStreamDefaultWriter<Uint8Array> | undefined
+        let readerRef: ReadableStreamDefaultReader<Uint8Array> | undefined
+
+        const resolver: KeyResolver = (_info, sig) => {
+          sig.addEventListener('abort', () => {
+            if (action === 'writerAbort') {
+              void writerRef?.abort(new Error('resolver cleanup abort')).catch(() => undefined)
+            } else {
+              void readerRef?.cancel(new Error('resolver cleanup cancel')).catch(() => undefined)
+            }
+          })
+          resolverEntered.resolve()
+          return new Promise<Uint8Array>(() => {
+            // Stays pending until aborted.
+          })
+        }
+
+        const { writable, readable } = decrypt(resolver, { signal: controller.signal })
+        writerRef = writable.getWriter()
+        readerRef = readable.getReader()
+        const pendingWrite = writerRef.write(encoded)
+        pendingWrite.catch(() => undefined)
+        const pendingRead = readerRef.read()
+        await resolverEntered.promise
+
+        const callerReason = new Error(`caller abort (${action})`)
+        controller.abort(callerReason)
+
+        await assert.rejects(pendingRead, (err) => err === callerReason)
+        await assert.rejects(pendingWrite, (err) => err === callerReason)
+        await assert.rejects(writerRef.closed, (err) => err === callerReason)
+      }
+    })
+
+    it('decryptWith aborts the Unwrapper signal on reader.cancel() with or without options.signal', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(200), {
+        recipients: [recipient(KEK_A, KID_A)],
+      })
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+
+      for (const withOptionsSignal of [false, true]) {
+        const unwrapperEntered = deferred<void>()
+        let seenSignal: AbortSignal | undefined
+        const unwrapper: Unwrapper = (_recipients, sig) => {
+          seenSignal = sig
+          unwrapperEntered.resolve()
+          return new Promise<Uint8Array | undefined>(() => {
+            // Stays pending until cancelled.
+          })
+        }
+
+        const externalController = new AbortController()
+        const { writable, readable } = withOptionsSignal
+          ? decryptWith(unwrapper, { signal: externalController.signal })
+          : decryptWith(unwrapper)
+        const writer = writable.getWriter()
+        await writer.write(encoded.subarray(0, envelopeLength))
+
+        const reader = readable.getReader()
+        const pendingRead = reader.read()
+        await unwrapperEntered.promise
+
+        const cancelReason = new Error(`cancel decryptWith (${withOptionsSignal})`)
+        await reader.cancel(cancelReason)
+        await pendingRead
+
+        assert.ok(seenSignal instanceof AbortSignal)
+        assert.strictEqual(seenSignal.aborted, true)
+        assert.strictEqual(seenSignal.reason, cancelReason)
+        assert.strictEqual(externalController.signal.aborted, false)
+      }
+    })
+
+    it('built-in createA256KWUnwrapper skips exportKey when aborted during unwrapKey and zeroes exported bytes on abort or after import', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(200), {
+        recipients: [recipient(KEK_A, KID_A)],
+      })
+      const unwrapper = await createA256KWUnwrapper([{ kek: KEK_A, kid: KID_A }])
+
+      // 1. Abort while unwrapKey is in flight: exportKey must never be called.
+      {
+        const unwrapEntered = deferred<void>()
+        const unwrapGate = deferred<void>()
+        let exportCalls = 0
+        const originalUnwrap = globalThis.crypto.subtle.unwrapKey
+        const originalExport = globalThis.crypto.subtle.exportKey
+        globalThis.crypto.subtle.unwrapKey = (async (...args: Parameters<SubtleCrypto['unwrapKey']>) => {
+          const result = await originalUnwrap.apply(globalThis.crypto.subtle, args)
+          unwrapEntered.resolve()
+          await unwrapGate.promise
+          return result
+        }) as SubtleCrypto['unwrapKey']
+        globalThis.crypto.subtle.exportKey = ((...args: Parameters<SubtleCrypto['exportKey']>) => {
+          exportCalls++
+          return originalExport.apply(globalThis.crypto.subtle, args)
+        }) as SubtleCrypto['exportKey']
+
+        try {
+          const controller = new AbortController()
+          const pending = decryptRangeWith(encoded, unwrapper, { offset: 0 }, { signal: controller.signal })
+          await unwrapEntered.promise
+          controller.abort(null)
+          await assert.rejects(pending, (err) => err === null)
+          unwrapGate.resolve()
+          await flushTasks()
+          assert.strictEqual(exportCalls, 0)
+        } finally {
+          globalThis.crypto.subtle.unwrapKey = originalUnwrap
+          globalThis.crypto.subtle.exportKey = originalExport
+        }
+      }
+
+      // 2. Abort while exportKey is in flight: exported buffer must be zeroed.
+      {
+        const exportEntered = deferred<void>()
+        const exportGate = deferred<void>()
+        let exportedBuffer: ArrayBuffer | undefined
+        const originalExport = globalThis.crypto.subtle.exportKey
+        globalThis.crypto.subtle.exportKey = (async (...args: Parameters<SubtleCrypto['exportKey']>) => {
+          const result = (await originalExport.apply(globalThis.crypto.subtle, args)) as ArrayBuffer
+          exportedBuffer = result
+          exportEntered.resolve()
+          await exportGate.promise
+          return result
+        }) as SubtleCrypto['exportKey']
+
+        try {
+          const controller = new AbortController()
+          const pending = decryptRangeWith(encoded, unwrapper, { offset: 0 }, { signal: controller.signal })
+          await exportEntered.promise
+          controller.abort(null)
+          await assert.rejects(pending, (err) => err === null)
+          exportGate.resolve()
+          await flushTasks()
+          assert.ok(exportedBuffer !== undefined)
+          assert.deepStrictEqual(new Uint8Array(exportedBuffer), new Uint8Array(KEY_SIZE))
+        } finally {
+          globalThis.crypto.subtle.exportKey = originalExport
+        }
+      }
+
+      // 3. Normal decryptWith(createA256KWUnwrapper): temporary exported buffer is zeroed after import.
+      {
+        let exportedBuffer: ArrayBuffer | undefined
+        const originalExport = globalThis.crypto.subtle.exportKey
+        globalThis.crypto.subtle.exportKey = (async (...args: Parameters<SubtleCrypto['exportKey']>) => {
+          const result = (await originalExport.apply(globalThis.crypto.subtle, args)) as ArrayBuffer
+          exportedBuffer = result
+          return result
+        }) as SubtleCrypto['exportKey']
+
+        try {
+          await pipeBytes(decryptWith(unwrapper), encoded)
+          assert.ok(exportedBuffer !== undefined)
+          assert.deepStrictEqual(new Uint8Array(exportedBuffer), new Uint8Array(KEY_SIZE))
+        } finally {
+          globalThis.crypto.subtle.exportKey = originalExport
+        }
+      }
+    })
+
+    it('parse() validates options, handles pre-aborted signals, and aborts pending envelope reads', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(200))
+
+      for (const bad of [null, 'nope', 42, []] as unknown[]) {
+        await assert.rejects(parse(encoded, bad as ParseOptions), MalformedEnvelopeError)
+      }
+      for (const badSignal of [
+        null,
+        'abort',
+        123,
+        {},
+        { aborted: false },
+        Object.create(AbortSignal.prototype),
+      ] as unknown[]) {
+        await assert.rejects(parse(encoded, { signal: badSignal as AbortSignal }), MalformedEnvelopeError)
+      }
+
+      // Pre-aborted signal never opens source.
+      let openCalls = 0
+      const neverSource: RandomAccessSource = {
+        size: encoded.length,
+        async openRange() {
+          openCalls++
+          return sourceOf([])
+        },
+      }
+      const preAborted = new AbortController()
+      const preReason = new Error('parse pre-aborted')
+      preAborted.abort(preReason)
+      await assert.rejects(parse(neverSource, { signal: preAborted.signal }), (err) => err === preReason)
+      assert.strictEqual(openCalls, 0)
+
+      // Active abort forwards signal and cancels late stream.
+      const openStarted = deferred<void>()
+      const openGate = deferred<ReadableStream<Uint8Array>>()
+      const lateCancelled = deferred<unknown>()
+      let seenSignal: AbortSignal | undefined
+      const slowSource: RandomAccessSource = {
+        size: encoded.length,
+        openRange(_offset, _length, signal) {
+          seenSignal = signal
+          openStarted.resolve()
+          return openGate.promise
+        },
+      }
+      const controller = new AbortController()
+      const pending = parse(slowSource, { signal: controller.signal })
+      await openStarted.promise
+      assert.strictEqual(seenSignal, controller.signal)
+
+      const abortReason = new Error('parse aborted mid-flight')
+      controller.abort(abortReason)
+      await assert.rejects(pending, (err) => err === abortReason)
+
+      openGate.resolve(
+        new ReadableStream<Uint8Array>({
+          cancel(cancelReason) {
+            lateCancelled.resolve(cancelReason)
+          },
+        })
+      )
+      assert.strictEqual(await lateCancelled.promise, abortReason)
+    })
+
+    it('re-entrant reader.cancel() in resolver abort listener during writable failure never turns an error into clean EOF', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(100), { contentLength: 100 })
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+
+      // 1. Truncated EOF (writer.close() throws TruncatedCiphertextError).
+      {
+        let readerRef: ReadableStreamDefaultReader<Uint8Array> | undefined
+        const entered = deferred<void>()
+        const { writable, readable } = decrypt((_info, sig) => {
+          sig.addEventListener('abort', () => {
+            void readerRef?.cancel().catch(() => undefined)
+          })
+          entered.resolve()
+          return new Promise<Uint8Array>(() => {
+            // Stays pending until close fails.
+          })
+        })
+        const writer = writable.getWriter()
+        readerRef = readable.getReader()
+        await writer.write(encoded.subarray(0, encoded.length - 1))
+        const pendingRead = readerRef.read()
+        await entered.promise
+
+        await assert.rejects(writer.close(), TruncatedCiphertextError)
+        await assert.rejects(pendingRead, TruncatedCiphertextError)
+      }
+
+      // 2. Excess bytes (writer.write() throws ExcessCiphertextError).
+      {
+        let readerRef: ReadableStreamDefaultReader<Uint8Array> | undefined
+        const entered = deferred<void>()
+        const { writable, readable } = decrypt((_info, sig) => {
+          sig.addEventListener('abort', () => {
+            void readerRef?.cancel().catch(() => undefined)
+          })
+          entered.resolve()
+          return new Promise<Uint8Array>(() => {
+            // Stays pending until write fails.
+          })
+        })
+        const writer = writable.getWriter()
+        readerRef = readable.getReader()
+        await writer.write(encoded.subarray(0, envelopeLength))
+        const pendingRead = readerRef.read()
+        await entered.promise
+
+        await assert.rejects(writer.write(new Uint8Array(500)), ExcessCiphertextError)
+        await assert.rejects(pendingRead, ExcessCiphertextError)
+      }
+
+      // 3. Explicit writer.abort(reason).
+      {
+        let readerRef: ReadableStreamDefaultReader<Uint8Array> | undefined
+        const entered = deferred<void>()
+        const { writable, readable } = decrypt((_info, sig) => {
+          sig.addEventListener('abort', () => {
+            void readerRef?.cancel().catch(() => undefined)
+          })
+          entered.resolve()
+          return new Promise<Uint8Array>(() => {
+            // Stays pending until writer aborts.
+          })
+        })
+        const writer = writable.getWriter()
+        readerRef = readable.getReader()
+        await writer.write(encoded.subarray(0, envelopeLength))
+        const pendingRead = readerRef.read()
+        await entered.promise
+
+        const reason = new Error('writer abort with re-entrant cancel')
+        await writer.abort(reason)
+        await assert.rejects(pendingRead, (err) => err === reason)
+      }
+    })
+
+    it('re-entrant rangeReader.cancel() in source cancel() or adapter abort listener never turns range abort into clean EOF', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(100), { contentLength: 100 })
+      const info = await parse(encoded)
+      assert.strictEqual(info.scheme, 'chunked')
+      if (info.scheme !== 'chunked') return
+
+      for (const trigger of ['sourceCancel', 'signalAbort'] as const) {
+        let rangeReaderRef: ReadableStreamDefaultReader<Uint8Array> | undefined
+        const pullStarted = deferred<void>()
+        const source: RandomAccessSource = {
+          size: encoded.length,
+          async openRange(_offset, _length, sig) {
+            if (trigger === 'signalAbort') {
+              sig?.addEventListener('abort', () => {
+                void rangeReaderRef?.cancel().catch(() => undefined)
+              })
+            }
+            return new ReadableStream<Uint8Array>({
+              pull() {
+                pullStarted.resolve()
+                return new Promise(() => {
+                  // Stays pending until abort.
+                })
+              },
+              cancel() {
+                if (trigger === 'sourceCancel') {
+                  void rangeReaderRef?.cancel().catch(() => undefined)
+                }
+              },
+            })
+          },
+        }
+
+        const controller = new AbortController()
+        const result = await decryptRange(
+          source,
+          new Uint8Array(FIXED_CEK),
+          { offset: 0 },
+          { params: info.params, signal: controller.signal }
+        )
+        rangeReaderRef = result.stream.getReader()
+        const pendingRead = rangeReaderRef.read()
+        await pullStarted.promise
+
+        const reason = new Error(`range abort with re-entrant cancel (${trigger})`)
+        controller.abort(reason)
+        await assert.rejects(pendingRead, (err) => err === reason)
+      }
+    })
+
+    it('cancelling RangeResult.stream aborts the AbortSignal passed to openRange without aborting options.signal', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 2))
+      const info = await parse(encoded)
+      assert.strictEqual(info.scheme, 'chunked')
+      if (info.scheme !== 'chunked') return
+
+      for (const withOptionsSignal of [false, true]) {
+        const openStarted = deferred<void>()
+        let seenSignal: AbortSignal | undefined
+        const source: RandomAccessSource = {
+          size: encoded.length,
+          openRange(_offset, _length, sig) {
+            seenSignal = sig
+            openStarted.resolve()
+            return new Promise<ReadableStream<Uint8Array>>(() => {
+              // Simulates a fetch still waiting for HTTP response headers.
+            })
+          },
+        }
+
+        const external = new AbortController()
+        const result = await decryptRange(
+          source,
+          new Uint8Array(FIXED_CEK),
+          { offset: 0 },
+          withOptionsSignal ? { params: info.params, signal: external.signal } : { params: info.params }
+        )
+        const reader = result.stream.getReader()
+        const pendingRead = reader.read()
+        await openStarted.promise
+        assert.ok(seenSignal instanceof AbortSignal)
+        assert.strictEqual(seenSignal.aborted, false)
+
+        const cancelReason = new Error(`cancel range stream (${withOptionsSignal})`)
+        await reader.cancel(cancelReason)
+        await pendingRead
+
+        assert.strictEqual(seenSignal.aborted, true)
+        assert.strictEqual(seenSignal.reason, cancelReason)
+        assert.strictEqual(external.signal.aborted, false)
+      }
+    })
+
+    it('non-abort range failures (tampered final chunk, extra bytes) never turn into clean EOF on re-entrant source cancel() and never hang on hung cancel()', async () => {
+      const plaintext = deterministicPlaintext(CHUNK_SIZE * 3)
+      const encoded = await encryptChunked(plaintext)
+      const info = await parse(encoded)
+      assert.strictEqual(info.scheme, 'chunked')
+      if (info.scheme !== 'chunked') return
+
+      // 1. Tampered final chunk + source.cancel() calls rangeReader.cancel(): must reject with AuthenticationError.
+      {
+        const tampered = new Uint8Array(encoded)
+        tampered[tampered.length - 1] ^= 0x01
+        let rangeReaderRef: ReadableStreamDefaultReader<Uint8Array> | undefined
+        let sourceCancelCalled = false
+        const source: RandomAccessSource = {
+          size: tampered.length,
+          async openRange(offset, length) {
+            const slice = tampered.subarray(offset, offset + length)
+            return new ReadableStream<Uint8Array>({
+              start(streamController) {
+                // Leave the stream open after enqueuing the span, like an HTTP body.
+                streamController.enqueue(slice)
+              },
+              cancel() {
+                sourceCancelCalled = true
+                void rangeReaderRef?.cancel().catch(() => undefined)
+              },
+            })
+          },
+        }
+        const result = await decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 }, { params: info.params })
+        assert.strictEqual(result.includesFinalChunk, true)
+        rangeReaderRef = result.stream.getReader()
+        const chunk0 = await rangeReaderRef.read()
+        assert.strictEqual(chunk0.done, false)
+        const chunk1 = await rangeReaderRef.read()
+        assert.strictEqual(chunk1.done, false)
+        await assert.rejects(rangeReaderRef.read(), AuthenticationError)
+        assert.strictEqual(sourceCancelCalled, true)
+      }
+
+      // 2. Extra trailing byte after span + source.cancel() calls rangeReader.cancel(): must reject with InvalidSourceLengthError.
+      {
+        let rangeReaderRef: ReadableStreamDefaultReader<Uint8Array> | undefined
+        let sourceCancelCalled = false
+        const source: RandomAccessSource = {
+          size: encoded.length,
+          async openRange(offset, length) {
+            const slice = encoded.subarray(offset, offset + length)
+            return new ReadableStream<Uint8Array>({
+              start(streamController) {
+                streamController.enqueue(slice)
+                streamController.enqueue(new Uint8Array([0xff]))
+              },
+              cancel() {
+                sourceCancelCalled = true
+                void rangeReaderRef?.cancel().catch(() => undefined)
+              },
+            })
+          },
+        }
+        const result = await decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 }, { params: info.params })
+        assert.strictEqual(result.includesFinalChunk, true)
+        rangeReaderRef = result.stream.getReader()
+        assert.strictEqual((await rangeReaderRef.read()).done, false)
+        assert.strictEqual((await rangeReaderRef.read()).done, false)
+        await assert.rejects(rangeReaderRef.read(), InvalidSourceLengthError)
+        assert.strictEqual(sourceCancelCalled, true)
+      }
+
+      // 3. Tampered final chunk + hung source.cancel() (with and without options.signal): must reject promptly without hanging.
+      for (const withSignal of [false, true]) {
+        const tampered = new Uint8Array(encoded)
+        tampered[tampered.length - 1] ^= 0x01
+        const cancelStarted = deferred<void>()
+        const cancelGate = deferred<void>()
+        const source: RandomAccessSource = {
+          size: tampered.length,
+          async openRange(offset, length) {
+            const slice = tampered.subarray(offset, offset + length)
+            return new ReadableStream<Uint8Array>({
+              start(streamController) {
+                streamController.enqueue(slice)
+              },
+              async cancel() {
+                cancelStarted.resolve()
+                await cancelGate.promise
+              },
+            })
+          },
+        }
+        const result = await decryptRange(
+          source,
+          new Uint8Array(FIXED_CEK),
+          { offset: 0 },
+          withSignal ? { params: info.params, signal: new AbortController().signal } : { params: info.params }
+        )
+        const reader = result.stream.getReader()
+        assert.strictEqual((await reader.read()).done, false)
+        assert.strictEqual((await reader.read()).done, false)
+        await assert.rejects(reader.read(), AuthenticationError)
+        await cancelStarted.promise
+        cancelGate.resolve()
+        await flushTasks()
+      }
+    })
+
+    ;(typeof (globalThis as { gc?: () => void }).gc === 'function' ? it : it.skip)(
+      'allows GC of abandoned unread and stalled streams sharing a long-lived AbortSignal',
+      async () => {
+        const gc = (globalThis as { gc?: () => void }).gc
+        if (gc === undefined) return
+        const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 2))
+        const info = await parse(encoded)
+        assert.strictEqual(info.scheme, 'chunked')
+        if (info.scheme !== 'chunked') return
+        const { params } = info
+
+        const { signal } = trackedAbortController()
+        async function spawnAbandoned(): Promise<Array<WeakRef<ReadableStream<Uint8Array>>>> {
+          const refs: Array<WeakRef<ReadableStream<Uint8Array>>> = []
+          for (let i = 0; i < 20; i++) {
+            const unreadRange = await decryptRange(
+              encoded,
+              new Uint8Array(FIXED_CEK),
+              { offset: 0 },
+              { params, signal }
+            )
+            refs.push(new WeakRef(unreadRange.stream))
+
+            const stalledSource: RandomAccessSource = {
+              size: encoded.length,
+              async openRange() {
+                return new ReadableStream<Uint8Array>({
+                  pull() {
+                    return new Promise(() => {
+                      // Simulates a stalled transport stream.
+                    })
+                  },
+                })
+              },
+            }
+            const stalledRange = await decryptRange(
+              stalledSource,
+              new Uint8Array(FIXED_CEK),
+              { offset: 0 },
+              { params, signal }
+            )
+            void stalledRange.stream.getReader().read()
+            refs.push(new WeakRef(stalledRange.stream))
+
+            const pair = decrypt(new Uint8Array(FIXED_CEK), { signal })
+            refs.push(new WeakRef(pair.readable))
+          }
+          return refs
+        }
+
+        const refs = await spawnAbandoned()
+        await flushTasks()
+        for (let i = 0; i < 10; i++) {
+          gc()
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        const alive = refs.filter((ref) => ref.deref() !== undefined).length
+        assert.strictEqual(alive, 0)
+      }
+    )
+
+    ;(typeof document === 'undefined' ? it.skip : it)(
+      'accepts cross-realm AbortSignal from a same-origin iframe across all entry points',
+      async () => {
+        const plaintext = deterministicPlaintext(200)
+        const encoded = await encryptChunked(plaintext, { recipients: [recipient(KEK_A, KID_A)] })
+        const unwrapper = await createA256KWUnwrapper([{ kek: KEK_A, kid: KID_A }])
+
+        const iframe = document.createElement('iframe')
+        document.body.appendChild(iframe)
+        try {
+          const iframeWindow = iframe.contentWindow as (Window & { AbortController: typeof AbortController }) | null
+          assert.ok(iframeWindow !== null)
+          const IframeAbortController = iframeWindow.AbortController
+          const live = new IframeAbortController()
+          assert.strictEqual(live.signal instanceof AbortSignal, false)
+
+          const parsed = await parse(encoded, { signal: live.signal })
+          assert.strictEqual(parsed.scheme, 'chunked')
+          assert.deepStrictEqual(
+            await pipeBytes(decrypt(new Uint8Array(FIXED_CEK), { signal: live.signal }), encoded),
+            plaintext
+          )
+          assert.deepStrictEqual(await pipeBytes(decryptWith(unwrapper, { signal: live.signal }), encoded), plaintext)
+          const r1 = await decryptRange(encoded, new Uint8Array(FIXED_CEK), { offset: 0 }, { signal: live.signal })
+          assert.deepStrictEqual(concatBytes(...(await readAllChunks(r1.stream))), plaintext)
+          const r2 = await decryptRangeWith(encoded, unwrapper, { offset: 0 }, { signal: live.signal })
+          assert.deepStrictEqual(concatBytes(...(await readAllChunks(r2.stream))), plaintext)
+
+          // Verify cross-realm abort(null) propagates exact null reason.
+          const aborted = new IframeAbortController()
+          aborted.abort(null)
+          await assert.rejects(parse(encoded, { signal: aborted.signal }), (err) => err === null)
+          await assert.rejects(
+            decryptRange(encoded, new Uint8Array(FIXED_CEK), { offset: 0 }, { signal: aborted.signal }),
+            (err) => err === null
+          )
+          await assert.rejects(
+            decryptRangeWith(encoded, unwrapper, { offset: 0 }, { signal: aborted.signal }),
+            (err) => err === null
+          )
+          await assert.rejects(
+            decrypt(new Uint8Array(FIXED_CEK), { signal: aborted.signal }).readable.getReader().read(),
+            (err) => err === null
+          )
+          await assert.rejects(
+            decryptWith(unwrapper, { signal: aborted.signal }).readable.getReader().read(),
+            (err) => err === null
+          )
+        } finally {
+          iframe.remove()
+        }
+      }
+    )
   })
 })

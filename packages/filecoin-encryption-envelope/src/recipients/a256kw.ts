@@ -14,6 +14,7 @@ import { throwIfAborted } from '../internal/abort.ts'
 import { bytesEqual } from '../internal/bytes.ts'
 import { assertAes256Key } from '../internal/keys.ts'
 import { aesKwUnwrap, aesKwWrap, importAesKwKey } from '../internal/web-crypto.ts'
+import { markBuiltInUnwrapper } from './recover.ts'
 import type { A256KWKey, A256KWUnwrapperOptions, RecipientInfo, Unwrapper } from './types.ts'
 
 /** Default cap on AES-KW unwrap attempts per {@link createA256KWUnwrapper} call. */
@@ -169,28 +170,29 @@ export async function createA256KWUnwrapper(
     preparedKeys.push(key.kid === undefined ? { kekKey } : { kekKey, kid: key.kid })
   }
 
-  return async (recipients: readonly RecipientInfo[], signal?: AbortSignal): Promise<Uint8Array | undefined> => {
-    let attempts = 0
-    for (const recipient of recipients) {
-      throwIfAborted(signal)
-      if (recipient.alg !== ALG_A256KW) {
-        continue
-      }
-      for (const candidate of selectCandidates(preparedKeys, recipient.kid)) {
+  return markBuiltInUnwrapper(
+    async (recipients: readonly RecipientInfo[], signal?: AbortSignal): Promise<Uint8Array | undefined> => {
+      let attempts = 0
+      for (const recipient of recipients) {
         throwIfAborted(signal)
-        if (attempts === maxAttempts) {
-          throw new RecipientAttemptLimitError(`Recipient unwrap attempt limit reached: ${maxAttempts} attempts.`)
+        if (recipient.alg !== ALG_A256KW) {
+          continue
         }
-        attempts++
-        // Trusts its input: `recipients` comes from the decoder via
-        // `decryptWith`, already structurally validated.
-        const cek = await aesKwUnwrap(recipient.wrappedKey as Uint8Array<ArrayBuffer>, candidate.kekKey)
-        throwIfAborted(signal)
-        if (cek !== undefined) {
-          return cek
+        for (const candidate of selectCandidates(preparedKeys, recipient.kid)) {
+          throwIfAborted(signal)
+          if (attempts === maxAttempts) {
+            throw new RecipientAttemptLimitError(`Recipient unwrap attempt limit reached: ${maxAttempts} attempts.`)
+          }
+          attempts++
+          // Trusts its input: `recipients` comes from the decoder via
+          // `decryptWith`, already structurally validated.
+          const cek = await aesKwUnwrap(recipient.wrappedKey as Uint8Array<ArrayBuffer>, candidate.kekKey, signal)
+          if (cek !== undefined) {
+            return cek
+          }
         }
       }
+      return undefined
     }
-    return undefined
-  }
+  )
 }

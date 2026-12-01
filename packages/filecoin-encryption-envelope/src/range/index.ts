@@ -10,6 +10,6 @@
  * `readEnvelope`, and `openExactRange`) are kept in separate modules.
  */
 export { decryptRange, decryptRangeWith, type RangeDecryptOptions, type RangeResult } from './decrypt.ts'
-export { type ChunkedEnvelopeParams, type EnvelopeInfo, parse } from './inspect.ts'
+export { type ChunkedEnvelopeParams, type EnvelopeInfo, type ParseOptions, parse } from './inspect.ts'
 export type { ByteRange } from './plan.ts'
 export type { RandomAccessSource } from './source.ts'

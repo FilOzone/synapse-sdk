@@ -64,7 +64,8 @@ describe('public surface (src/index.ts)', () => {
     }
     const object = concatBytes(...encoded)
 
-    const info = await fee.parse(object)
+    const parseOptions: fee.ParseOptions = { signal: new AbortController().signal }
+    const info = await fee.parse(object, parseOptions)
     assert.strictEqual(info.scheme, 'chunked')
     if (info.scheme !== 'chunked') return
     const range = { offset: MIN_CHUNK_SIZE - 10, length: 20 } // crosses the first chunk boundary
