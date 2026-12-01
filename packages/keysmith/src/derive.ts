@@ -209,34 +209,52 @@ export async function deriveGroupKey(
   const message = groupKeyMessage(ref)
   // Refuse bad options before the wallet prompts, not after
   const password = options.password == null ? undefined : passwordBytes(options.password)
-  if (options.commitment != null) commitmentFormat(options.commitment)
-  const args = { domain: DOMAIN, types: GROUP_KEY_TYPES, primaryType: 'GroupKey' as const, message }
-  const first = await signer.signTypedData(args)
-  if (options.verifySigner ?? options.commitment == null) {
-    const second = await signer.signTypedData(args)
-    if (first !== second) {
+  let groupKey: Uint8Array
+  try {
+    if (options.commitment != null) commitmentFormat(options.commitment)
+    const args = { domain: DOMAIN, types: GROUP_KEY_TYPES, primaryType: 'GroupKey' as const, message }
+    const first = await signer.signTypedData(args)
+    if (options.verifySigner ?? options.commitment == null) {
+      const second = await signer.signTypedData(args)
+      if (first !== second) {
+        throw new KeysmithError(
+          'non-deterministic-signer',
+          'Signer is not deterministic (RFC 6979 expected), so it cannot root a group key. ' +
+            'Signing the same message twice produced different signatures.'
+        )
+      }
+    }
+    const rs = lowSrs(first)
+    let salt: Uint8Array | undefined
+    try {
+      const hash = hashTypedData(args)
+      await assertSignedBy(message.owner, hash, rs)
+      salt = password == null ? undefined : await passwordSalt(password, hash)
+      groupKey = derive(rs, INFO.groupKey, 32, salt)
+    } finally {
+      rs.fill(0)
+      salt?.fill(0)
+    }
+  } finally {
+    password?.fill(0)
+  }
+  try {
+    if (options.commitment != null && !matchesCommitment(groupKey, options.commitment)) {
+      const cause =
+        options.password == null
+          ? 'the group key may need a password'
+          : 'the password is wrong, or this group key has none'
       throw new KeysmithError(
-        'non-deterministic-signer',
-        'Signer is not deterministic (RFC 6979 expected), so it cannot root a group key. ' +
-          'Signing the same message twice produced different signatures.'
+        'commitment-mismatch',
+        `This key does not match the recorded commitment: ${cause}; ` +
+          'or the signer is not deterministic, or the commitment belongs to another group key.'
       )
     }
+    return { groupKey, commitment: commitment(groupKey), descriptor: grantDescriptor(ref, 'groupKey') }
+  } catch (error) {
+    groupKey.fill(0)
+    throw error
   }
-  const rs = lowSrs(first)
-  const hash = hashTypedData(args)
-  await assertSignedBy(message.owner, hash, rs)
-  const salt = password == null ? undefined : await passwordSalt(password, hash)
-  const groupKey = derive(rs, INFO.groupKey, 32, salt)
-  if (options.commitment != null && !matchesCommitment(groupKey, options.commitment)) {
-    const cause =
-      password == null ? 'the group key may need a password' : 'the password is wrong, or this group key has none'
-    throw new KeysmithError(
-      'commitment-mismatch',
-      `This key does not match the recorded commitment: ${cause}; ` +
-        'or the signer is not deterministic, or the commitment belongs to another group key.'
-    )
-  }
-  return { groupKey, commitment: commitment(groupKey), descriptor: grantDescriptor(ref, 'groupKey') }
 }
 
 /**
@@ -314,26 +332,33 @@ export function lowSrs(signature: Hex): Uint8Array {
     )
   }
   const raw = hexToBytes(signature)
-  if (raw.length !== 64 && raw.length !== 65) {
-    throw new KeysmithError(
-      'invalid-signature',
-      `Expected a 64- or 65-byte ECDSA signature, got ${raw.length} bytes. ` +
-        'Contract accounts and smart wallets return other encodings and cannot root a group key.'
-    )
+  let lowSBytes: Uint8Array | undefined
+  try {
+    if (raw.length !== 64 && raw.length !== 65) {
+      throw new KeysmithError(
+        'invalid-signature',
+        `Expected a 64- or 65-byte ECDSA signature, got ${raw.length} bytes. ` +
+          'Contract accounts and smart wallets return other encodings and cannot root a group key.'
+      )
+    }
+    const r = BigInt(bytesToHex(raw.subarray(0, 32)))
+    const s = BigInt(bytesToHex(raw.subarray(32, 64)))
+    if (r < 1n || r >= N || s < 1n || s >= N) {
+      throw new KeysmithError(
+        'invalid-signature',
+        'Signature r and s must lie in [1, n−1]; this is not a secp256k1 ECDSA signature.'
+      )
+    }
+    const lowS = s > HALF_N ? N - s : s
+    lowSBytes = hexToBytes(`0x${lowS.toString(16).padStart(64, '0')}`)
+    const out = new Uint8Array(64)
+    out.set(raw.subarray(0, 32), 0)
+    out.set(lowSBytes, 32)
+    return out
+  } finally {
+    raw.fill(0)
+    lowSBytes?.fill(0)
   }
-  const r = BigInt(bytesToHex(raw.subarray(0, 32)))
-  const s = BigInt(bytesToHex(raw.subarray(32, 64)))
-  if (r < 1n || r >= N || s < 1n || s >= N) {
-    throw new KeysmithError(
-      'invalid-signature',
-      'Signature r and s must lie in [1, n−1]; this is not a secp256k1 ECDSA signature.'
-    )
-  }
-  const lowS = s > HALF_N ? N - s : s
-  const out = new Uint8Array(64)
-  out.set(raw.subarray(0, 32), 0)
-  out.set(hexToBytes(`0x${lowS.toString(16).padStart(64, '0')}`), 32)
-  return out
 }
 
 /**
@@ -343,8 +368,19 @@ export function lowSrs(signature: Hex): Uint8Array {
 export const keyForGroup = (groupKey: Uint8Array, group: string): Uint8Array =>
   walk(groupKey, groupPath(group).split('/'))
 
-const walk = (key: Uint8Array, names: string[]): Uint8Array =>
-  names.reduce((parent, name) => derive(parent, `${INFO.group}${name}`), key)
+function walk(key: Uint8Array, names: string[]): Uint8Array {
+  let current = key
+  for (const name of names) {
+    let next: Uint8Array
+    try {
+      next = derive(current, `${INFO.group}${name}`)
+    } finally {
+      if (current !== key) current.fill(0)
+    }
+    current = next
+  }
+  return current
+}
 
 /**
  * Canonicalize group name in the form it is derived from: Unicode NFC,
@@ -680,7 +716,12 @@ export function keyForEnvelope(
   }
 
   // Go!
-  return pieceKey(walk(node, target.slice(held.length)), piece.salt)
+  const groupKey = walk(node, target.slice(held.length))
+  try {
+    return pieceKey(groupKey, piece.salt)
+  } finally {
+    if (groupKey !== node) groupKey.fill(0)
+  }
 }
 
 /**

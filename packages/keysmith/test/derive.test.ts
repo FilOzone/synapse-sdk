@@ -997,3 +997,123 @@ describe('KeysmithError codes and non-echoing messages in derive', () => {
     )
   })
 })
+
+describe('key buffer cleanup', () => {
+  type ZeroedRecord = { buffer: Uint8Array; before: Uint8Array }
+
+  async function recordZeroed<T>(
+    fn: () => Promise<T> | T
+  ): Promise<{ value?: T; error?: unknown; zeroed: ZeroedRecord[] }> {
+    const originalFill = Uint8Array.prototype.fill
+    const zeroed: ZeroedRecord[] = []
+    Uint8Array.prototype.fill = function (this: Uint8Array, value: number, start?: number, end?: number) {
+      if (value === 0 && start === undefined && end === undefined) {
+        zeroed.push({ buffer: this, before: this.slice() })
+      }
+      return originalFill.call(this, value, start, end)
+    }
+    try {
+      return { value: await fn(), zeroed }
+    } catch (error) {
+      return { error, zeroed }
+    } finally {
+      Uint8Array.prototype.fill = originalFill
+    }
+  }
+
+  const findZeroed = (zeroed: ZeroedRecord[], expected: Uint8Array) =>
+    zeroed.find((entry) => entry.before.length === expected.length && bytesToHex(entry.before) === bytesToHex(expected))
+
+  it('zeroes rs on both success and error paths, and zeroes groupKey on commitment mismatch', async () => {
+    const sig = await account.signTypedData({
+      domain: DOMAIN,
+      types: {
+        GroupKey: [
+          { name: 'owner', type: 'address' },
+          { name: 'groupKeyId', type: 'bytes16' },
+        ],
+      },
+      primaryType: 'GroupKey',
+      message: groupKeyMessage(ref),
+    })
+    const expectedRs = lowSrs(sig)
+    const { groupKey: expectedGroupKey } = await deriveGroupKey(account, ref)
+
+    // Success path: rs is zeroed, returned groupKey stays intact
+    const ok = await recordZeroed(() => deriveGroupKey(account, ref))
+    assert.equal(ok.error, undefined)
+    assert.ok(ok.value)
+    assert.deepStrictEqual(ok.value.groupKey, expectedGroupKey, 'returned groupKey must retain its bytes')
+    assert.equal(findZeroed(ok.zeroed, expectedGroupKey), undefined, 'returned groupKey must not be zeroed')
+    const okRs = findZeroed(ok.zeroed, expectedRs)
+    assert.ok(okRs, 'rs must be zeroed on success')
+    assert.deepStrictEqual(okRs.buffer, new Uint8Array(64))
+
+    // Commitment mismatch: both rs and discarded groupKey are zeroed
+    const other = await deriveGroupKey(account, { ...ref, groupKeyId: newGroupKeyId() })
+    const mismatch = await recordZeroed(() => deriveGroupKey(account, ref, { commitment: other.commitment }))
+    assert.match(String(mismatch.error), /does not match the recorded commitment/)
+    const mismatchRs = findZeroed(mismatch.zeroed, expectedRs)
+    assert.ok(mismatchRs, 'rs must be zeroed on commitment mismatch')
+    assert.deepStrictEqual(mismatchRs.buffer, new Uint8Array(64))
+    const mismatchKey = findZeroed(mismatch.zeroed, expectedGroupKey)
+    assert.ok(mismatchKey, 'discarded groupKey must be zeroed on commitment mismatch')
+    assert.deepStrictEqual(mismatchKey.buffer, new Uint8Array(32))
+
+    // Wrong signer: rs is zeroed before rethrowing
+    const stranger = privateKeyToAccount(generatePrivateKey())
+    const strangerSig = await stranger.signTypedData({
+      domain: DOMAIN,
+      types: {
+        GroupKey: [
+          { name: 'owner', type: 'address' },
+          { name: 'groupKeyId', type: 'bytes16' },
+        ],
+      },
+      primaryType: 'GroupKey',
+      message: groupKeyMessage(ref),
+    })
+    const strangerRs = lowSrs(strangerSig)
+    const wrongSigner = await recordZeroed(() => deriveGroupKey(stranger, ref))
+    assert.match(String(wrongSigner.error), /not from the group key owner/)
+    const wrongSignerRs = findZeroed(wrongSigner.zeroed, strangerRs)
+    assert.ok(wrongSignerRs, 'rs must be zeroed when signer verification fails')
+    assert.deepStrictEqual(wrongSignerRs.buffer, new Uint8Array(64))
+  })
+
+  it('zeroes intermediate group keys while walking paths in keyForGroup and keyForEnvelope', async () => {
+    const { groupKey } = await deriveGroupKey(account, ref)
+    const originalGroupKey = groupKey.slice()
+    const keyA = keyForGroup(groupKey, 'a')
+    const keyAB = keyForGroup(groupKey, 'a/b')
+    const keyABC = keyForGroup(groupKey, 'a/b/c')
+
+    const walked = await recordZeroed(() => keyForGroup(groupKey, 'a/b/c'))
+    assert.equal(walked.error, undefined)
+    assert.ok(walked.value)
+    assert.deepStrictEqual(walked.value, keyABC, 'returned leaf group key must stay intact')
+    assert.equal(findZeroed(walked.zeroed, keyABC), undefined)
+    assert.deepStrictEqual(groupKey, originalGroupKey, 'caller groupKey must stay intact')
+    const zA = findZeroed(walked.zeroed, keyA)
+    const zAB = findZeroed(walked.zeroed, keyAB)
+    assert.ok(zA, 'intermediate key "a" must be zeroed')
+    assert.deepStrictEqual(zA.buffer, new Uint8Array(32))
+    assert.ok(zAB, 'intermediate key "a/b" must be zeroed')
+    assert.deepStrictEqual(zAB.buffer, new Uint8Array(32))
+
+    const meta = pieceMetadata(ref, { salt: newSalt(), group: 'a/b' })
+    const expectedPieceKey = keyForEnvelope(groupKey, meta)
+    const env = await recordZeroed(() => keyForEnvelope(groupKey, meta))
+    assert.equal(env.error, undefined)
+    assert.ok(env.value)
+    assert.deepStrictEqual(env.value, expectedPieceKey, 'returned piece key must stay intact')
+    assert.equal(findZeroed(env.zeroed, expectedPieceKey), undefined)
+    assert.deepStrictEqual(groupKey, originalGroupKey, 'caller groupKey must stay intact')
+    const envA = findZeroed(env.zeroed, keyA)
+    const envAB = findZeroed(env.zeroed, keyAB)
+    assert.ok(envA, 'intermediate key "a" must be zeroed in keyForEnvelope')
+    assert.deepStrictEqual(envA.buffer, new Uint8Array(32))
+    assert.ok(envAB, 'walked group key "a/b" must be zeroed in keyForEnvelope')
+    assert.deepStrictEqual(envAB.buffer, new Uint8Array(32))
+  })
+})

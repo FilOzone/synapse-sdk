@@ -360,4 +360,45 @@ describe('wrapTo / unwrapWith', () => {
         !err.message.includes('RSA-OAEP')
     )
   })
+
+  it('zeroes temporary secret buffers in publicKeyOf, wrapTo, and unwrapWith without mutating caller keys', async () => {
+    const groupKey = await groupKeyOf()
+    const originalGroupKey = groupKey.slice()
+    const recipient = generatePrivateKey()
+    const recipientRaw = hexToBytes(recipient)
+    const originalFill = Uint8Array.prototype.fill
+    const zeroed: Array<{ buffer: Uint8Array; before: Uint8Array }> = []
+    Uint8Array.prototype.fill = function (this: Uint8Array, value: number, start?: number, end?: number) {
+      if (value === 0 && start === undefined && end === undefined) {
+        zeroed.push({ buffer: this, before: this.slice() })
+      }
+      return originalFill.call(this, value, start, end)
+    }
+    try {
+      const pk = publicKeyOf(recipient)
+      const grant = await wrapTo(pk, groupKey, descriptor)
+      const unwrapped = await unwrapWith(recipient, grant)
+      assert.deepStrictEqual(groupKey, originalGroupKey, 'caller node key passed to wrapTo must stay intact')
+      assert.deepStrictEqual(unwrapped, originalGroupKey, 'unwrapped node key returned by unwrapWith must stay intact')
+      const zeroedRawCount = zeroed.filter(
+        (entry) => entry.before.length === 32 && bytesToHex(entry.before) === bytesToHex(recipientRaw)
+      )
+      assert.equal(
+        zeroedRawCount.length,
+        2,
+        'raw recipient private key bytes must be zeroed in publicKeyOf and unwrapWith'
+      )
+      for (const entry of zeroedRawCount) assert.deepStrictEqual(entry.buffer, new Uint8Array(32))
+      // Failed unwrap also zeroes temporary recipient key bytes
+      const beforeFail = zeroed.length
+      await assert.rejects(unwrapWith(recipient, { ...grant, owner: '0x00000000000000000000000000000000000000ff' }))
+      const failZeroedRaw = zeroed
+        .slice(beforeFail)
+        .find((entry) => entry.before.length === 32 && bytesToHex(entry.before) === bytesToHex(recipientRaw))
+      assert.ok(failZeroedRaw, 'raw recipient private key bytes must be zeroed when unwrapWith fails')
+      assert.deepStrictEqual(failZeroedRaw.buffer, new Uint8Array(32))
+    } finally {
+      Uint8Array.prototype.fill = originalFill
+    }
+  })
 })

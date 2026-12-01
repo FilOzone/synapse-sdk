@@ -1200,4 +1200,245 @@ describe('claims', () => {
       assert.throws(() => encodePresentation(modified, request), isBadChainId(bad))
     }
   })
+
+  describe('key buffer cleanup on failure', () => {
+    type ZeroedRecord = { buffer: Uint8Array; before: Uint8Array }
+
+    async function recordZeroed<T>(
+      fn: () => Promise<T>
+    ): Promise<{ value?: T; error?: unknown; zeroed: ZeroedRecord[] }> {
+      const originalFill = Uint8Array.prototype.fill
+      const zeroed: ZeroedRecord[] = []
+      Uint8Array.prototype.fill = function (this: Uint8Array, value: number, start?: number, end?: number) {
+        if (value === 0 && start === undefined && end === undefined) {
+          zeroed.push({ buffer: this, before: this.slice() })
+        }
+        return originalFill.call(this, value, start, end)
+      }
+      try {
+        return { value: await fn(), zeroed }
+      } catch (error) {
+        return { error, zeroed }
+      } finally {
+        Uint8Array.prototype.fill = originalFill
+      }
+    }
+
+    const findZeroed = (zeroed: ZeroedRecord[], expected: Uint8Array) =>
+      zeroed.find(
+        (entry) => entry.before.length === expected.length && bytesToHex(entry.before) === bytesToHex(expected)
+      )
+
+    const rejectingSigner = (message: string) => ({
+      signTypedData: async (): Promise<Hex> => {
+        throw new Error(message)
+      },
+    })
+
+    it('zeroes derived nodeKey in rootClaim on signing rejection, wrong signer, and depth/expiry failure', async () => {
+      const { groupKey } = await keys()
+      const originalGroupKey = groupKey.slice()
+      const expectedTeamKey = keyForGroup(groupKey, 'team')
+      const base = { ...ref, chainId, groupKey, node: 'group:team', bearer: a.address, maxDepth: 1, expires, now }
+
+      // Rejected signing
+      const rejected = await recordZeroed(() => rootClaim(rejectingSigner('user rejected'), base))
+      assert.match(String(rejected.error), /user rejected/)
+      const rejectedBuf = findZeroed(rejected.zeroed, expectedTeamKey)
+      assert.ok(rejectedBuf, 'derived nodeKey must be zeroed on rejected signing')
+      assert.deepStrictEqual(rejectedBuf.buffer, new Uint8Array(32))
+      assert.deepStrictEqual(groupKey, originalGroupKey, 'caller groupKey must stay untouched')
+
+      // Wrong root signer
+      const wrongSigner = await recordZeroed(() => rootClaim(stranger, base))
+      assert.match(String(wrongSigner.error), /must be signed by/)
+      const wrongSignerBuf = findZeroed(wrongSigner.zeroed, expectedTeamKey)
+      assert.ok(wrongSignerBuf, 'derived nodeKey must be zeroed on wrong root signer')
+      assert.deepStrictEqual(wrongSignerBuf.buffer, new Uint8Array(32))
+      assert.deepStrictEqual(groupKey, originalGroupKey)
+
+      // Invalid maxDepth after derivation
+      const badDepth = await recordZeroed(() => rootClaim(owner, { ...base, maxDepth: -1 }))
+      assert.match(String(badDepth.error), /maxDepth must be 0 to 255/)
+      const badDepthBuf = findZeroed(badDepth.zeroed, expectedTeamKey)
+      assert.ok(badDepthBuf, 'derived nodeKey must be zeroed on depth failure')
+      assert.deepStrictEqual(badDepthBuf.buffer, new Uint8Array(32))
+      assert.deepStrictEqual(groupKey, originalGroupKey)
+
+      // Invalid / expired expiry after derivation
+      const badExpires = await recordZeroed(() => rootClaim(owner, { ...base, expires: -1 }))
+      assert.match(String(badExpires.error), /expires must be unix seconds/)
+      const badExpiresBuf = findZeroed(badExpires.zeroed, expectedTeamKey)
+      assert.ok(badExpiresBuf, 'derived nodeKey must be zeroed on invalid expiry')
+      assert.deepStrictEqual(badExpiresBuf.buffer, new Uint8Array(32))
+      assert.deepStrictEqual(groupKey, originalGroupKey)
+
+      const expired = await recordZeroed(() => rootClaim(owner, { ...base, now: expires + 1 }))
+      assert.match(String(expired.error), /expired/)
+      const expiredBuf = findZeroed(expired.zeroed, expectedTeamKey)
+      assert.ok(expiredBuf, 'derived nodeKey must be zeroed on expired root')
+      assert.deepStrictEqual(expiredBuf.buffer, new Uint8Array(32))
+      assert.deepStrictEqual(groupKey, originalGroupKey)
+
+      // Root for groupKey itself: verify the exact sliced copy is zeroed while caller groupKey stays intact
+      const trackedGroupKey = groupKey.slice()
+      let slicedCopy: Uint8Array | undefined
+      const origSlice = trackedGroupKey.slice.bind(trackedGroupKey)
+      trackedGroupKey.slice = (...args) => {
+        const copy = origSlice(...args)
+        slicedCopy = copy
+        return copy
+      }
+      await assert.rejects(
+        rootClaim(rejectingSigner('wallet closed'), { ...base, groupKey: trackedGroupKey, node: 'groupKey' }),
+        /wallet closed/
+      )
+      assert.ok(slicedCopy, 'rootClaim should derive an owned copy of groupKey')
+      assert.deepStrictEqual(slicedCopy, new Uint8Array(32), 'copied nodeKey must be zeroed on failure')
+      assert.equal(bytesToHex(trackedGroupKey), bytesToHex(originalGroupKey), 'caller groupKey must remain intact')
+
+      // Piece root failure
+      const piece = labels('team', newSalt())
+      const expectedPieceKey = keyForEnvelope(groupKey, { 'foc/v': 2, ...piece })
+      const pieceFailure = await recordZeroed(() =>
+        rootClaim(rejectingSigner('denied'), { ...base, node: `piece:${piece['foc/salt']}`, piece })
+      )
+      assert.match(String(pieceFailure.error), /denied/)
+      const pieceBuf = findZeroed(pieceFailure.zeroed, expectedPieceKey)
+      assert.ok(pieceBuf, 'derived piece nodeKey must be zeroed on failure')
+      assert.deepStrictEqual(pieceBuf.buffer, new Uint8Array(32))
+      assert.deepStrictEqual(groupKey, originalGroupKey)
+
+      // Success path leaves both returned nodeKey and caller groupKey intact
+      const ok = await recordZeroed(() => rootClaim(owner, base))
+      assert.equal(ok.error, undefined)
+      assert.ok(ok.value)
+      assert.deepStrictEqual(ok.value.nodeKey, expectedTeamKey)
+      assert.equal(findZeroed(ok.zeroed, expectedTeamKey), undefined, 'returned nodeKey must not be zeroed')
+      assert.deepStrictEqual(groupKey, originalGroupKey)
+    })
+
+    it('zeroes derived nodeKey in delegateClaim on signing rejection while preserving parentKey', async () => {
+      const { chain, groupKey, key: teamKey } = await root('group:team', 1)
+      const originalTeamKey = teamKey.slice()
+      const expectedAliceKey = keyForGroup(groupKey, 'team/alice')
+
+      // Narrowed group delegation: signing rejected
+      const rejected = await recordZeroed(() =>
+        delegateClaim(rejectingSigner('delegate rejected'), chain, {
+          parentKey: teamKey,
+          node: 'group:team/alice',
+          bearer: b.address,
+          maxDepth: 0,
+          now,
+        })
+      )
+      assert.match(String(rejected.error), /delegate rejected/)
+      const rejectedBuf = findZeroed(rejected.zeroed, expectedAliceKey)
+      assert.ok(rejectedBuf, 'derived child nodeKey must be zeroed on rejected signing')
+      assert.deepStrictEqual(rejectedBuf.buffer, new Uint8Array(32))
+      assert.deepStrictEqual(teamKey, originalTeamKey, 'caller parentKey must stay untouched')
+
+      // Same-node delegation: verify exact sliced copy is zeroed while caller parentKey stays intact
+      const trackedParentKey = teamKey.slice()
+      let slicedCopy: Uint8Array | undefined
+      const origSlice = trackedParentKey.slice.bind(trackedParentKey)
+      trackedParentKey.slice = (...args) => {
+        const copy = origSlice(...args)
+        slicedCopy = copy
+        return copy
+      }
+      await assert.rejects(
+        delegateClaim(rejectingSigner('same-node rejected'), chain, {
+          parentKey: trackedParentKey,
+          node: 'group:team',
+          bearer: b.address,
+          maxDepth: 0,
+          now,
+        }),
+        /same-node rejected/
+      )
+      assert.ok(slicedCopy)
+      assert.deepStrictEqual(slicedCopy, new Uint8Array(32), 'copied nodeKey must be zeroed on failure')
+      assert.equal(bytesToHex(trackedParentKey), bytesToHex(originalTeamKey), 'caller parentKey must remain intact')
+
+      // Piece delegation: signing rejected
+      const piece = labels('team/notes', newSalt())
+      const expectedPieceKey = keyForEnvelope(groupKey, { 'foc/v': 2, ...piece })
+      const pieceRejected = await recordZeroed(() =>
+        delegateClaim(rejectingSigner('piece rejected'), chain, {
+          parentKey: teamKey,
+          node: `piece:${piece['foc/salt']}`,
+          bearer: b.address,
+          maxDepth: 0,
+          piece,
+          now,
+        })
+      )
+      assert.match(String(pieceRejected.error), /piece rejected/)
+      const pieceBuf = findZeroed(pieceRejected.zeroed, expectedPieceKey)
+      assert.ok(pieceBuf, 'derived piece nodeKey must be zeroed on failure')
+      assert.deepStrictEqual(pieceBuf.buffer, new Uint8Array(32))
+      assert.deepStrictEqual(teamKey, originalTeamKey)
+
+      // Success path leaves both returned nodeKey and caller parentKey intact
+      const ok = await recordZeroed(() =>
+        delegateClaim(a, chain, {
+          parentKey: teamKey,
+          node: 'group:team/alice',
+          bearer: b.address,
+          maxDepth: 0,
+          now,
+        })
+      )
+      assert.equal(ok.error, undefined)
+      assert.ok(ok.value)
+      assert.deepStrictEqual(ok.value.nodeKey, expectedAliceKey)
+      assert.equal(findZeroed(ok.zeroed, expectedAliceKey), undefined, 'returned nodeKey must not be zeroed')
+      assert.deepStrictEqual(teamKey, originalTeamKey)
+    })
+
+    it('zeroes unwrapped key in openDelivery on commitment mismatch while keeping valid keys intact', async () => {
+      const { chain, groupKey, key: aliceKey } = await root('group:team/alice', 0)
+      const wrongKey = keyForGroup(groupKey, 'team/bob')
+      const swappedGrant = await wrapTo(publicKeyOf(aKey), wrongKey, grantDescriptor(ref, 'group:team/alice'))
+      const badDelivery = encodeDelivery(chain, swappedGrant)
+
+      // Capture the actual ArrayBuffer returned by WebCrypto decrypt
+      const subtleProto = Object.getPrototypeOf(crypto.subtle) as SubtleCrypto
+      const originalDecrypt = subtleProto.decrypt
+      let decryptedBuffer: ArrayBuffer | undefined
+      let decryptedBeforeFailure: Uint8Array | undefined
+      subtleProto.decrypt = async function (this: SubtleCrypto, ...args: Parameters<SubtleCrypto['decrypt']>) {
+        const result = await originalDecrypt.apply(this, args)
+        decryptedBuffer = result
+        decryptedBeforeFailure = new Uint8Array(result).slice()
+        return result
+      }
+      try {
+        const failed = await recordZeroed(() => openDelivery(aKey, badDelivery, { now }))
+        assert.match(String(failed.error), /does not match the commitment/)
+        assert.ok(decryptedBuffer, 'WebCrypto decrypt should have produced a buffer')
+        assert.deepStrictEqual(decryptedBeforeFailure, wrongKey, 'unwrapped buffer originally held the wrong key')
+        assert.deepStrictEqual(
+          new Uint8Array(decryptedBuffer),
+          new Uint8Array(32),
+          'the actual unwrapped key buffer must be zeroed on commitment mismatch'
+        )
+        const zeroedEntry = findZeroed(failed.zeroed, wrongKey)
+        assert.ok(zeroedEntry)
+        assert.equal(zeroedEntry.buffer.buffer, decryptedBuffer)
+      } finally {
+        subtleProto.decrypt = originalDecrypt
+      }
+
+      // Success path leaves returned key intact
+      const validGrant = await wrapTo(publicKeyOf(aKey), aliceKey, grantDescriptor(ref, 'group:team/alice'))
+      const ok = await recordZeroed(() => openDelivery(aKey, encodeDelivery(chain, validGrant), { now }))
+      assert.equal(ok.error, undefined)
+      assert.ok(ok.value)
+      assert.deepStrictEqual(ok.value.key, aliceKey)
+      assert.equal(findZeroed(ok.zeroed, aliceKey), undefined, 'successfully returned key must not be zeroed')
+    })
+  })
 })

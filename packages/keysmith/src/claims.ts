@@ -295,7 +295,8 @@ function keyBelow(
     return keyForEnvelope(heldKey, asMetadata(piece), holdingOf({ node: heldNode }))
   }
   const group = target.kind === 'group' ? target.path : undefined
-  return writeTarget(grantDescriptor(ref, heldNode as GrantNode), heldKey, group).key.slice()
+  const derived = writeTarget(grantDescriptor(ref, heldNode as GrantNode), heldKey, group).key
+  return derived === heldKey ? derived.slice() : derived
 }
 
 /**
@@ -331,27 +332,32 @@ export async function rootClaim(
   const ref = { owner: getAddress(input.owner), groupKeyId: groupKeyId(input.groupKeyId) }
   const node = canonicalNode(input.node)
   const nodeKey = keyBelow(input.groupKey, 'groupKey', node, ref, input.piece)
-  const link = {
-    node,
-    bearer: getAddress(input.bearer),
-    maxDepth: depth(input.maxDepth),
-    keyCommitment: keyCommitmentOf(nodeKey),
-    ...(input.pieceCid ? { pieceCid: input.pieceCid } : {}),
+  try {
+    const link = {
+      node,
+      bearer: getAddress(input.bearer),
+      maxDepth: depth(input.maxDepth),
+      keyCommitment: keyCommitmentOf(nodeKey),
+      ...(input.pieceCid ? { pieceCid: input.pieceCid } : {}),
+    }
+    const chain: ClaimChain = {
+      ...ref,
+      chainId,
+      groupKeyCommitment: keyCommitmentOf(input.groupKey),
+      expires: unixSeconds(input.expires, 'expires'),
+      links: [],
+    }
+    assertLive(chain, input.now ?? Math.floor(Date.now() / 1000), 'issue a root')
+    const signature = await signLink(owner, chain, link)
+    const root = { ...link, signature }
+    if ((await recoverIssuer(chain, root, 0)) !== chain.owner) {
+      throw new KeysmithError('wrong-signer', 'The root must be signed by the owner', { linkIndex: 0 })
+    }
+    return { chain: { ...chain, links: [root] }, nodeKey }
+  } catch (error) {
+    nodeKey.fill(0)
+    throw error
   }
-  const chain: ClaimChain = {
-    ...ref,
-    chainId,
-    groupKeyCommitment: keyCommitmentOf(input.groupKey),
-    expires: unixSeconds(input.expires, 'expires'),
-    links: [],
-  }
-  assertLive(chain, input.now ?? Math.floor(Date.now() / 1000), 'issue a root')
-  const signature = await signLink(owner, chain, link)
-  const root = { ...link, signature }
-  if ((await recoverIssuer(chain, root, 0)) !== chain.owner) {
-    throw new KeysmithError('wrong-signer', 'The root must be signed by the owner', { linkIndex: 0 })
-  }
-  return { chain: { ...chain, links: [root] }, nodeKey }
 }
 
 /**
@@ -394,13 +400,18 @@ export async function delegateClaim(
   const step = { node, bearer: getAddress(input.bearer), maxDepth: depth(input.maxDepth) }
   checkStep(parent, step, input.piece, chain.links.length)
   const nodeKey = keyBelow(input.parentKey, parent.node, node, chain, input.piece)
-  const link = {
-    ...step,
-    keyCommitment: keyCommitmentOf(nodeKey),
-    ...(input.pieceCid ? { pieceCid: input.pieceCid } : {}),
+  try {
+    const link = {
+      ...step,
+      keyCommitment: keyCommitmentOf(nodeKey),
+      ...(input.pieceCid ? { pieceCid: input.pieceCid } : {}),
+    }
+    const signature = await signLink(signer, chain, link)
+    return { chain: { ...chain, links: [...chain.links, { ...link, signature }] }, nodeKey }
+  } catch (error) {
+    nodeKey.fill(0)
+    throw error
   }
-  const signature = await signLink(signer, chain, link)
-  return { chain: { ...chain, links: [...chain.links, { ...link, signature }] }, nodeKey }
 }
 
 /**
@@ -787,10 +798,15 @@ export async function openDelivery(
   if (claim.bearer !== bearer) throw new KeysmithError('wrong-bearer', 'This delivery is for another bearer')
   assertGrantNamesClaim(grant, claim)
   const key = await unwrapWith(privateKey, grant)
-  if (keyCommitmentOf(key) !== claim.keyCommitment) {
-    throw new KeysmithError('commitment-mismatch', 'The delivered key does not match the commitment in its claim')
+  try {
+    if (keyCommitmentOf(key) !== claim.keyCommitment) {
+      throw new KeysmithError('commitment-mismatch', 'The delivered key does not match the commitment in its claim')
+    }
+    return { chain, grant, claim, key, expired: chain.expires <= (options.now ?? Math.floor(Date.now() / 1000)) }
+  } catch (error) {
+    key.fill(0)
+    throw error
   }
-  return { chain, grant, claim, key, expired: chain.expires <= (options.now ?? Math.floor(Date.now() / 1000)) }
 }
 
 /** A delivery's grant must name what its final link names: the wrap's descriptor and the claim are one node. */

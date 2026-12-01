@@ -65,11 +65,17 @@ function ecdhSecretKey(privateKey: Hex): Uint8Array {
     throw new KeysmithError('malformed', 'Expected a 32-byte secp256k1 private key')
   }
   const raw = hexToBytes(privateKey)
-  if (!secp256k1.utils.isValidSecretKey(raw)) {
-    throw new KeysmithError('malformed', 'Expected a 32-byte secp256k1 private key')
+  let seed: Uint8Array | undefined
+  try {
+    if (raw.length !== 32 || !secp256k1.utils.isValidSecretKey(raw)) {
+      throw new KeysmithError('malformed', 'Expected a 32-byte secp256k1 private key')
+    }
+    seed = hkdf(sha256, raw, undefined, ECDH_INFO, 48)
+    return mapHashToField(seed, secp256k1.Point.CURVE().n)
+  } finally {
+    raw.fill(0)
+    seed?.fill(0)
   }
-  const seed = hkdf(sha256, raw, undefined, ECDH_INFO, 48)
-  return mapHashToField(seed, secp256k1.Point.CURVE().n)
 }
 
 /**
@@ -78,8 +84,14 @@ function ecdhSecretKey(privateKey: Hex): Uint8Array {
  * This is the derived key-agreement key, not the signing key's own public
  * point: publish this, not the address key.
  */
-export const publicKeyOf = (privateKey: Hex): Hex =>
-  bytesToHex(secp256k1.getPublicKey(ecdhSecretKey(privateKey), false))
+export function publicKeyOf(privateKey: Hex): Hex {
+  const sk = ecdhSecretKey(privateKey)
+  try {
+    return bytesToHex(secp256k1.getPublicKey(sk, false))
+  } finally {
+    sk.fill(0)
+  }
+}
 
 /**
  * Wrap a node key — a group key, a group's key, or one piece's key — to a recipient.
@@ -107,22 +119,34 @@ export async function wrapTo(recipientPublicKey: Hex, key: Uint8Array, input: Gr
     })
   }
   const ephemeral = secp256k1.utils.randomSecretKey()
-  const epk = secp256k1.getPublicKey(ephemeral, false)
-  const kek = wrapKek(sharedSecret(ephemeral, pkR), epk, pkR)
-  const iv = new Uint8Array(12)
-  crypto.getRandomValues(iv)
-  const aesKey = await crypto.subtle.importKey('raw', buffer(kek), 'AES-GCM', false, ['encrypt'])
-  const ct = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: buffer(iv), additionalData: aad(descriptor) },
-    aesKey,
-    buffer(key)
-  )
-  return {
-    ...descriptor,
-    alg: ALG,
-    epk: bytesToHex(epk),
-    iv: bytesToHex(iv),
-    ct: bytesToHex(new Uint8Array(ct)),
+  let kek: Uint8Array | undefined
+  let kekBuf: ArrayBuffer | undefined
+  let keyBuf: ArrayBuffer | undefined
+  try {
+    const epk = secp256k1.getPublicKey(ephemeral, false)
+    kek = deriveWrapKek(ephemeral, pkR, epk, pkR)
+    const iv = new Uint8Array(12)
+    crypto.getRandomValues(iv)
+    kekBuf = buffer(kek)
+    const aesKey = await crypto.subtle.importKey('raw', kekBuf, 'AES-GCM', false, ['encrypt'])
+    keyBuf = buffer(key)
+    const ct = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: buffer(iv), additionalData: aad(descriptor) },
+      aesKey,
+      keyBuf
+    )
+    return {
+      ...descriptor,
+      alg: ALG,
+      epk: bytesToHex(epk),
+      iv: bytesToHex(iv),
+      ct: bytesToHex(new Uint8Array(ct)),
+    }
+  } finally {
+    ephemeral.fill(0)
+    kek?.fill(0)
+    if (kekBuf) new Uint8Array(kekBuf).fill(0)
+    if (keyBuf) new Uint8Array(keyBuf).fill(0)
   }
 }
 
@@ -150,29 +174,36 @@ export async function unwrapWith(privateKey: Hex, input: Grant | Uint8Array): Pr
   const ivBytes = grantBytes(iv, 'iv', 12)
   const ctBytes = grantBytes(ct, 'ct', KEY_LENGTH + 16)
   const sk = ecdhSecretKey(privateKey)
-  const pkR = secp256k1.getPublicKey(sk, false)
-  let shared: Uint8Array
+  let kek: Uint8Array | undefined
+  let kekBuf: ArrayBuffer | undefined
   try {
-    shared = sharedSecret(sk, epkBytes)
-  } catch (cause) {
-    throw new KeysmithError('malformed', "A grant's epk is not on curve", { cause, value: epk })
-  }
-  const kek = wrapKek(shared, epkBytes, pkR)
-  const aesKey = await crypto.subtle.importKey('raw', buffer(kek), 'AES-GCM', false, ['decrypt'])
-  try {
-    return new Uint8Array(
-      await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: buffer(ivBytes), additionalData: aad(descriptor) },
-        aesKey,
-        buffer(ctBytes)
+    const pkR = secp256k1.getPublicKey(sk, false)
+    try {
+      kek = deriveWrapKek(sk, epkBytes, epkBytes, pkR)
+    } catch (cause) {
+      throw new KeysmithError('malformed', "A grant's epk is not on curve", { cause, value: epk })
+    }
+    kekBuf = buffer(kek)
+    const aesKey = await crypto.subtle.importKey('raw', kekBuf, 'AES-GCM', false, ['decrypt'])
+    try {
+      return new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: buffer(ivBytes), additionalData: aad(descriptor) },
+          aesKey,
+          buffer(ctBytes)
+        )
       )
-    )
-  } catch (cause) {
-    throw new KeysmithError(
-      'unwrap-failed',
-      'This grant does not open with this key: it is addressed to another key, or was altered',
-      { cause }
-    )
+    } catch (cause) {
+      throw new KeysmithError(
+        'unwrap-failed',
+        'This grant does not open with this key: it is addressed to another key, or was altered',
+        { cause }
+      )
+    }
+  } finally {
+    sk.fill(0)
+    kek?.fill(0)
+    if (kekBuf) new Uint8Array(kekBuf).fill(0)
   }
 }
 
@@ -268,17 +299,20 @@ function grantBytes(value: unknown, field: string, length: number): Uint8Array {
   return hexToBytes(hex as Hex)
 }
 
-/** SSK for key wraps */
-const sharedSecret = (privateKey: Uint8Array, publicKey: Uint8Array): Uint8Array =>
-  secp256k1.getSharedSecret(privateKey, publicKey, true).subarray(1)
-
-/** Derive key encryption key from HKDF(shared ‖ epk ‖ pkR) */
-function wrapKek(shared: Uint8Array, epk: Uint8Array, pkR: Uint8Array): Uint8Array {
+/** Derive key encryption key from HKDF(shared ‖ epk ‖ pkR), zeroing the shared point and IKM. */
+function deriveWrapKek(privateKey: Uint8Array, publicKey: Uint8Array, epk: Uint8Array, pkR: Uint8Array): Uint8Array {
+  const point = secp256k1.getSharedSecret(privateKey, publicKey, true)
+  const shared = point.subarray(1)
   const ikm = new Uint8Array(shared.length + epk.length + pkR.length)
-  ikm.set(shared, 0)
-  ikm.set(epk, shared.length)
-  ikm.set(pkR, shared.length + epk.length)
-  return hkdf(sha256, ikm, undefined, WRAP_INFO, 32)
+  try {
+    ikm.set(shared, 0)
+    ikm.set(epk, shared.length)
+    ikm.set(pkR, shared.length + epk.length)
+    return hkdf(sha256, ikm, undefined, WRAP_INFO, 32)
+  } finally {
+    point.fill(0)
+    ikm.fill(0)
+  }
 }
 
 /**
