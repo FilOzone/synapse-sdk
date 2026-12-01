@@ -26,7 +26,7 @@
     "@tailwindcss/vite": "4.3.5",
     "@tanstack/query-sync-storage-persister": "5.107.2",
     "@tanstack/react-query": "5.107.2",
-    "@tanstack/react-query-persist-client": "5.107.2",
+    "@tanstack/react-query-persist-client": "5.108.4",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "iso-ledger": "0.1.7",
