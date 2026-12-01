@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.1](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.2.0...keysmith-v0.2.1) (2026-12-01)
+
+
+### Features
+
+* **keysmith:** add stable error codes, inspectDelivery, and harden key handling ([#1188](https://github.com/FilOzone/synapse-sdk/issues/1188)) ([366637e](https://github.com/FilOzone/synapse-sdk/commit/366637e758430ae2869ac69c01a9833e68b43ed9))
+
+
+### Chores
+
+* **deps:** bump minor and patch dependencies ([#1155](https://github.com/FilOzone/synapse-sdk/issues/1155)) ([63f145e](https://github.com/FilOzone/synapse-sdk/commit/63f145ea9bbb316093bc7fed6669de9f9bc64bc9))
+* **deps:** bump p-some to 8 and cborg to 7 ([#1164](https://github.com/FilOzone/synapse-sdk/issues/1164)) ([7da7c53](https://github.com/FilOzone/synapse-sdk/commit/7da7c53b75f579154cea728f14809393449d5909))
+
 ## [0.2.0](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.1.0...keysmith-v0.2.0) (2026-11-19)
 
 
