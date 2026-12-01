@@ -62,7 +62,7 @@ describe('Synapse', () => {
                     clientDataSetId: createdClientDataSetId,
                     commissionBps: 100n,
                     dataSetId,
-                    payee: Mocks.ADDRESSES.serviceProvider1,
+                    payee: Mocks.ADDRESSES.payee1,
                     payer: Mocks.ADDRESSES.client1,
                     pdpEndEpoch: 0n,
                     pdpRailId: 1n,
@@ -107,7 +107,7 @@ describe('Synapse', () => {
             primaryType: 'CreateDataSet',
             message: {
               clientDataSetId,
-              payee: Mocks.ADDRESSES.serviceProvider1,
+              payee: Mocks.ADDRESSES.payee1,
               metadata: [],
             },
             signature,
