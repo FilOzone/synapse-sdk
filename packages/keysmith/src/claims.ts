@@ -38,6 +38,7 @@ import {
   pieceSalt,
   writeTarget,
 } from './derive.ts'
+import { KeysmithError } from './errors.ts'
 import type { Grant, GrantNode, GroupKeyRef } from './types.ts'
 import { decodeGrant, encodeGrant, unwrapWith } from './wrap.ts'
 
@@ -149,8 +150,13 @@ export interface ClaimSigner {
 /** A key's commitment as the 16 bytes a claim carries. */
 export const keyCommitmentOf = (key: Uint8Array): Hex => `0x${commitment(key).slice('v2.'.length)}`
 
-function depth(value: number): number {
-  if (!Number.isInteger(value) || value < 0 || value > 255) throw new Error(`maxDepth must be 0 to 255, got ${value}`)
+function depth(value: number, linkIndex?: number): number {
+  if (!Number.isInteger(value) || value < 0 || value > 255) {
+    throw new KeysmithError('malformed', 'maxDepth must be 0 to 255', {
+      value,
+      ...(linkIndex === undefined ? {} : { linkIndex }),
+    })
+  }
   return value
 }
 
@@ -160,14 +166,18 @@ function depth(value: number): number {
  */
 function assertLive(chain: Pick<ClaimChain, 'expires'>, now: number, purpose: string): void {
   if (chain.expires <= now) {
-    throw new Error(
-      `The claim expired at ${new Date(chain.expires * 1000).toISOString()}: get a new grant to ${purpose}`
+    throw new KeysmithError(
+      'expired',
+      `The claim expired at ${new Date(chain.expires * 1000).toISOString()}: get a new grant to ${purpose}`,
+      { value: chain.expires }
     )
   }
 }
 
 function unixSeconds(value: number, what: string): number {
-  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${what} must be unix seconds, got ${value}`)
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new KeysmithError('malformed', `${what} must be unix seconds`, { value })
+  }
   return value
 }
 
@@ -189,12 +199,23 @@ const grantMessage = (chain: ClaimChain, link: Omit<Claim, 'signature'>) => ({
 const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n
 
 /** A signature in the one form Keysmith writes and accepts: r ‖ s ‖ v, s at most N/2, v 27 or 28. */
-function normalSignature(signature: Hex): Hex {
+function normalSignature(signature: Hex, linkIndex?: number): Hex {
+  const linkOpt = linkIndex === undefined ? {} : { linkIndex }
+  if (typeof signature !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(signature)) {
+    throw new KeysmithError('invalid-signature', 'A signature must be 65 bytes of hex', linkOpt)
+  }
   const bytes = hexToBytes(signature)
-  if (bytes.length !== 65) throw new Error(`A signature is 65 bytes, got ${bytes.length}`)
+  if (bytes.length !== 65) {
+    throw new KeysmithError('invalid-signature', `A signature is 65 bytes, got ${bytes.length}`, linkOpt)
+  }
   let v = (bytes[64] as number) < 27 ? (bytes[64] as number) + 27 : (bytes[64] as number)
   let s = BigInt(bytesToHex(bytes.subarray(32, 64)))
-  if (v !== 27 && v !== 28) throw new Error(`A signature's v must be 27 or 28 (or 0 or 1), got ${bytes[64]}`)
+  if (v !== 27 && v !== 28) {
+    throw new KeysmithError('invalid-signature', "A signature's v must be 27 or 28 (or 0 or 1)", {
+      value: bytes[64],
+      ...linkOpt,
+    })
+  }
   if (s > N >> 1n) {
     s = N - s
     v = v === 27 ? 28 : 27
@@ -212,14 +233,23 @@ const signLink = async (signer: ClaimSigner, chain: ClaimChain, link: Omit<Claim
     })
   )
 
-const recoverIssuer = (chain: ClaimChain, link: Claim) =>
-  recoverTypedDataAddress({
-    domain: DOMAIN,
-    types: READ_GRANT_TYPES,
-    primaryType: 'ReadGrant',
-    message: grantMessage(chain, link),
-    signature: link.signature,
-  })
+async function recoverIssuer(chain: ClaimChain, link: Claim, linkIndex: number): Promise<Address> {
+  try {
+    return await recoverTypedDataAddress({
+      domain: DOMAIN,
+      types: READ_GRANT_TYPES,
+      primaryType: 'ReadGrant',
+      message: grantMessage(chain, link),
+      signature: link.signature,
+    })
+  } catch (cause) {
+    throw new KeysmithError(
+      'invalid-signature',
+      linkIndex === 0 ? 'Could not recover signer for root link' : `Could not recover signer for link ${linkIndex}`,
+      { cause, linkIndex }
+    )
+  }
+}
 
 /**
  * The key for `node`, derived from a key the caller holds for `heldNode`, so a
@@ -235,9 +265,23 @@ function keyBelow(
 ): Uint8Array {
   const target = nodeKind(node)
   if (target.kind === 'piece') {
-    if (!piece) throw new Error(`${node} names a piece: deriving its key needs the piece's labels`)
+    if (!piece) {
+      throw new KeysmithError(
+        'needs-piece-labels',
+        "This node names a piece: deriving its key needs the piece's labels",
+        {
+          value: node,
+        }
+      )
+    }
     if (pieceNodeOf(piece) !== `piece:${target.salt}` || idOf(piece) !== ref.groupKeyId) {
-      throw new Error(`The piece labels given are not for ${node} in group key ${ref.groupKeyId}`)
+      throw new KeysmithError(
+        'piece-mismatch',
+        'The piece labels given do not match the requested piece or group key',
+        {
+          value: piece,
+        }
+      )
     }
     return keyForEnvelope(heldKey, asMetadata(piece), holdingOf({ node: heldNode }))
   }
@@ -269,7 +313,11 @@ export async function rootClaim(
     now?: number // Unix seconds; defaults to now
   }
 ): Promise<{ chain: ClaimChain; nodeKey: Uint8Array }> {
-  if (!isAddress(input.owner) || !isAddress(input.bearer)) throw new Error('owner and bearer must be addresses')
+  if (!isAddress(input.owner) || !isAddress(input.bearer)) {
+    throw new KeysmithError('malformed', 'owner and bearer must be addresses', {
+      value: isAddress(input.owner) ? input.bearer : input.owner,
+    })
+  }
   const ref = { owner: getAddress(input.owner), groupKeyId: groupKeyId(input.groupKeyId) }
   const node = canonicalNode(input.node)
   const nodeKey = keyBelow(input.groupKey, 'groupKey', node, ref, input.piece)
@@ -290,7 +338,9 @@ export async function rootClaim(
   assertLive(chain, input.now ?? Math.floor(Date.now() / 1000), 'issue a root')
   const signature = await signLink(owner, chain, link)
   const root = { ...link, signature }
-  if ((await recoverIssuer(chain, root)) !== chain.owner) throw new Error(`The root must be signed by ${chain.owner}`)
+  if ((await recoverIssuer(chain, root, 0)) !== chain.owner) {
+    throw new KeysmithError('wrong-signer', 'The root must be signed by the owner', { linkIndex: 0 })
+  }
   return { chain: { ...chain, links: [root] }, nodeKey }
 }
 
@@ -315,11 +365,20 @@ export async function delegateClaim(
   }
 ): Promise<{ chain: ClaimChain; nodeKey: Uint8Array }> {
   const parent = chain.links.at(-1)
-  if (!parent) throw new Error('A chain has at least one link')
+  if (!parent) throw new KeysmithError('malformed', 'A chain has at least one link')
   assertLive(chain, input.now ?? Math.floor(Date.now() / 1000), 'delegate')
-  if (chain.links.length >= MAX_CHAIN_LENGTH) throw new Error(`A chain has at most ${MAX_CHAIN_LENGTH} links`)
+  if (chain.links.length >= MAX_CHAIN_LENGTH) {
+    throw new KeysmithError('malformed', `A chain has at most ${MAX_CHAIN_LENGTH} links`)
+  }
   if (keyCommitmentOf(input.parentKey) !== parent.keyCommitment) {
-    throw new Error(`parentKey is not the key link ${chain.links.length - 1} commits to`)
+    throw new KeysmithError(
+      'commitment-mismatch',
+      `parentKey is not the key link ${chain.links.length - 1} commits to`,
+      { linkIndex: chain.links.length - 1 }
+    )
+  }
+  if (!isAddress(input.bearer)) {
+    throw new KeysmithError('malformed', 'bearer must be an address', { value: input.bearer })
   }
   const node = canonicalNode(input.node)
   const step = { node, bearer: getAddress(input.bearer), maxDepth: depth(input.maxDepth) }
@@ -346,11 +405,17 @@ export async function signRequest(
 ): Promise<ReadRequest> {
   const now = input.now ?? Math.floor(Date.now() / 1000)
   if (!Number.isSafeInteger(input.expires) || !Number.isSafeInteger(now)) {
-    throw new Error('A request expiry and now must be whole Unix seconds')
+    throw new KeysmithError('malformed', 'A request expiry and now must be whole Unix seconds', {
+      value: Number.isSafeInteger(input.expires) ? now : input.expires,
+    })
   }
   assertLive(chain, now, 'fetch from a gating provider')
   if (outsideRequestWindow(input.expires, now)) {
-    throw new Error(`A request must expire within ${MAX_REQUEST_LIFETIME} seconds, and not in the past`)
+    throw new KeysmithError(
+      input.expires < now - SKEW ? 'expired' : 'malformed',
+      `A request must expire within ${MAX_REQUEST_LIFETIME} seconds, and not in the past`,
+      { value: input.expires }
+    )
   }
   const signature = normalSignature(
     await signer.signTypedData({
@@ -415,7 +480,7 @@ export function pickGrant<T extends { claim: VerifiedClaim }>(
   options: { chainId: bigint; now?: number; owner?: Address }
 ): T | undefined {
   // A stale `scope` would read as "no group", and could pick a grant that is too broad.
-  if ('scope' in target) throw new Error('pickGrant takes `group`, not `scope`')
+  if ('scope' in target) throw new KeysmithError('malformed', 'pickGrant takes `group`, not `scope`')
   const now = options.now ?? Math.floor(Date.now() / 1000)
   // Validate the target once, so bad input fails the same way whatever grants are held
   const owner = expectedOwner(target, options.owner)
@@ -452,16 +517,18 @@ function expectedOwner(target: GrantTarget, pinned: unknown): Address {
       : asOwner(target.owner, 'pickGrant needs the group key owner')
   const fixed = pinned == null ? undefined : asOwner(pinned, 'pickGrant options.owner must be an address')
   const owner = named ?? fixed
-  if (owner === undefined) throw new Error('pickGrant needs the expected owner for a piece without foc/own')
+  if (owner === undefined) {
+    throw new KeysmithError('malformed', 'pickGrant needs the expected owner for a piece without foc/own')
+  }
   if (fixed !== undefined && getAddress(owner) !== fixed) {
-    throw new Error(`pickGrant options.owner ${fixed} does not match the owner ${getAddress(owner)}`)
+    throw new KeysmithError('malformed', 'pickGrant options.owner does not match the owner', { value: pinned })
   }
   return getAddress(owner)
 }
 
 const asOwner = (value: unknown, what: string): Address => {
   if (typeof value !== 'string' || !isAddress(value, { strict: false })) {
-    throw new Error(`${what}, got ${JSON.stringify(value)}`)
+    throw new KeysmithError('malformed', what, { value })
   }
   return getAddress(value)
 }
@@ -512,17 +579,39 @@ function checkStep(
   index: number
 ): void {
   if (parent.maxDepth < 1 || child.maxDepth > parent.maxDepth - 1) {
-    throw new Error(`Link ${index} exceeds link ${index - 1}'s maxDepth`)
+    throw new KeysmithError('widens', `Link ${index} exceeds link ${index - 1}'s maxDepth`, {
+      linkIndex: index,
+      value: child.maxDepth,
+    })
   }
   const from = nodeKind(parent.node)
   const to = nodeKind(child.node)
   let narrower: boolean
   if (from.kind === 'groupKey') narrower = true
   else if (to.kind === 'piece') {
-    if (!piece) throw new Error(`Link ${index} names a piece: checking it needs the piece's labels`)
-    narrower = `piece:${to.salt}` === pieceNodeOf(piece) && reaches(parent.node, piece)
+    if (!piece) {
+      throw new KeysmithError(
+        'needs-piece-labels',
+        `Link ${index} names a piece: checking it needs the piece's labels`,
+        {
+          linkIndex: index,
+        }
+      )
+    }
+    if (pieceNodeOf(piece) !== `piece:${to.salt}`) {
+      throw new KeysmithError('piece-mismatch', `The piece labels given do not match link ${index}'s piece node`, {
+        linkIndex: index,
+        value: own(rawLabels(piece), 'foc/salt'),
+      })
+    }
+    narrower = reaches(parent.node, piece)
   } else narrower = from.kind === 'group' && to.kind === 'group' && within(from.path, to.path)
-  if (!narrower) throw new Error(`Link ${index} widens ${parent.node} to ${child.node}`)
+  if (!narrower) {
+    throw new KeysmithError('widens', `Link ${index} widens link ${index - 1}'s node`, {
+      linkIndex: index,
+      value: child.node,
+    })
+  }
 }
 
 /** The final claim of a verified chain. */
@@ -549,25 +638,34 @@ export async function verifyChain(
   options: { now?: number; piece?: PieceLabels } = {}
 ): Promise<VerifiedClaim> {
   const now = options.now ?? Math.floor(Date.now() / 1000)
-  if (chain.expires < now - SKEW)
-    throw new Error(`The chain expired at ${new Date(chain.expires * 1000).toISOString()}`)
+  if (chain.expires < now - SKEW) {
+    throw new KeysmithError('expired', `The chain expired at ${new Date(chain.expires * 1000).toISOString()}`, {
+      value: chain.expires,
+    })
+  }
   return verifyLinks(chain, options.piece)
 }
 
 /** Every check of a chain except its expiry. */
 async function verifyLinks(chain: ClaimChain, piece: PieceLabels | undefined): Promise<VerifiedClaim> {
   const { links } = chain
-  if (links.length < 1 || links.length > MAX_CHAIN_LENGTH) throw new Error(`A chain has 1 to ${MAX_CHAIN_LENGTH} links`)
+  if (links.length < 1 || links.length > MAX_CHAIN_LENGTH) {
+    throw new KeysmithError('malformed', `A chain has 1 to ${MAX_CHAIN_LENGTH} links`)
+  }
   const root = links[0] as Claim
   if (nodeKind(root.node).kind === 'groupKey' && root.keyCommitment !== chain.groupKeyCommitment) {
-    throw new Error('A group key root must carry the group key commitment')
+    throw new KeysmithError('commitment-mismatch', 'A group key root must carry the group key commitment', {
+      linkIndex: 0,
+    })
   }
-  if ((await recoverIssuer(chain, root)) !== chain.owner) throw new Error('The root is not signed by the owner')
+  if ((await recoverIssuer(chain, root, 0)) !== chain.owner) {
+    throw new KeysmithError('wrong-signer', 'The root is not signed by the owner', { linkIndex: 0 })
+  }
   for (const [i, link] of links.entries()) {
     if (i === 0) continue
     const parent = links[i - 1] as Claim
-    if ((await recoverIssuer(chain, link)) !== parent.bearer) {
-      throw new Error(`Link ${i} is not signed by link ${i - 1}'s bearer`)
+    if ((await recoverIssuer(chain, link, i)) !== parent.bearer) {
+      throw new KeysmithError('wrong-signer', `Link ${i} is not signed by link ${i - 1}'s bearer`, { linkIndex: i })
     }
     checkStep(parent, link, piece, i)
   }
@@ -603,32 +701,49 @@ export async function verifyPresentation(
   const { chain, request } = decodePresentation(bytes)
   const now = options.now ?? Math.floor(Date.now() / 1000)
   const claim = await verifyChain(chain, { now, piece: options.piece })
-  if (chain.chainId !== options.chainId) throw new Error('The chain names another network')
-  if (bytesToHex(request.pieceCid) !== bytesToHex(options.pieceCid)) throw new Error('The request names another piece')
-  if (outsideRequestWindow(request.expires, now)) {
-    throw new Error('The request has expired, or is valid for too long')
+  if (chain.chainId !== options.chainId) {
+    throw new KeysmithError('not-covered', 'The chain names another network', { value: chain.chainId })
   }
-  const signer = await recoverTypedDataAddress({
-    domain: DOMAIN,
-    types: READ_REQUEST_TYPES,
-    primaryType: 'ReadRequest',
-    message: {
-      chainId: chain.chainId,
-      pieceCid: bytesToHex(request.pieceCid),
-      expires: BigInt(request.expires),
-    },
-    signature: request.signature,
-  })
-  if (signer !== claim.bearer) throw new Error('The request is not signed by the final bearer')
+  if (bytesToHex(request.pieceCid) !== bytesToHex(options.pieceCid)) {
+    throw new KeysmithError('piece-mismatch', 'The request names another piece')
+  }
+  if (outsideRequestWindow(request.expires, now)) {
+    throw new KeysmithError(
+      request.expires < now - SKEW ? 'expired' : 'malformed',
+      'The request has expired, or is valid for too long',
+      { value: request.expires }
+    )
+  }
+  let signer: Address
+  try {
+    signer = await recoverTypedDataAddress({
+      domain: DOMAIN,
+      types: READ_REQUEST_TYPES,
+      primaryType: 'ReadRequest',
+      message: {
+        chainId: chain.chainId,
+        pieceCid: bytesToHex(request.pieceCid),
+        expires: BigInt(request.expires),
+      },
+      signature: request.signature,
+    })
+  } catch (cause) {
+    throw new KeysmithError('invalid-signature', 'Could not recover signer for request', { cause })
+  }
+  if (signer !== claim.bearer) {
+    throw new KeysmithError('wrong-signer', 'The request is not signed by the final bearer')
+  }
   const { piece } = options
   const owner = gatedOwner(own(rawLabels(piece), 'foc/own')) // Throws on a truthy `foc/own` that is not an address
   if (owner === undefined) return claim // Not gated; other labels are not read
   if (owner.toLowerCase() !== claim.owner.toLowerCase() || idOf(piece) !== claim.groupKeyId) {
-    throw new Error('The piece belongs to another owner or group key')
+    throw new KeysmithError('not-covered', 'The piece belongs to another owner or group key')
   }
   pieceSalt(own(rawLabels(piece), 'foc/salt')) // No key opens a gated piece without a valid salt
   if (!reaches(claim.node, piece)) {
-    throw new Error(`${claim.node} does not reach this piece (group ${own(rawLabels(piece), 'foc/group') ?? '(none)'})`)
+    throw new KeysmithError('not-covered', 'The claim node does not reach this piece', {
+      value: own(rawLabels(piece), 'foc/group'),
+    })
   }
   return claim
 }
@@ -653,11 +768,17 @@ export async function openDelivery(
 ): Promise<{ chain: ClaimChain; grant: Grant; claim: VerifiedClaim; key: Uint8Array; expired: boolean }> {
   const { chain, grant } = decodeDelivery(bytes)
   const claim = await verifyLinks(chain, options.piece)
-  if (claim.bearer !== privateKeyToAccount(privateKey).address) throw new Error('This delivery is for another bearer')
+  let bearer: Address
+  try {
+    bearer = privateKeyToAccount(privateKey).address
+  } catch (cause) {
+    throw new KeysmithError('malformed', 'Expected a 32-byte secp256k1 private key', { cause })
+  }
+  if (claim.bearer !== bearer) throw new KeysmithError('wrong-bearer', 'This delivery is for another bearer')
   assertGrantNamesClaim(grant, claim)
   const key = await unwrapWith(privateKey, grant)
   if (keyCommitmentOf(key) !== claim.keyCommitment) {
-    throw new Error('The delivered key does not match the commitment in its claim')
+    throw new KeysmithError('commitment-mismatch', 'The delivered key does not match the commitment in its claim')
   }
   return { chain, grant, claim, key, expired: chain.expires <= (options.now ?? Math.floor(Date.now() / 1000)) }
 }
@@ -669,7 +790,7 @@ function assertGrantNamesClaim(grant: Grant, claim: { owner: Address; groupKeyId
     grant.groupKeyId.toLowerCase() !== claim.groupKeyId ||
     canonicalNode(grant.node) !== canonicalNode(claim.node)
   ) {
-    throw new Error("The delivery's key is for another node than its claim")
+    throw new KeysmithError('malformed', "The delivery's key is for another node than its claim")
   }
 }
 
@@ -701,60 +822,97 @@ function encodeChainLinks(chain: ClaimChain): Map<number, unknown>[] {
   })
 }
 
-function bytesField(map: Map<unknown, unknown>, key: number, length: number, what: string): Hex {
+function bytesField(map: Map<unknown, unknown>, key: number, length: number, what: string, linkIndex?: number): Hex {
   const value = map.get(key)
-  if (!(value instanceof Uint8Array) || value.length !== length) throw new Error(`${what} must be ${length} bytes`)
+  if (!(value instanceof Uint8Array) || value.length !== length) {
+    throw new KeysmithError('malformed', `${what} must be ${length} bytes`, {
+      value,
+      ...(linkIndex === undefined ? {} : { linkIndex }),
+    })
+  }
   return bytesToHex(value)
 }
 
-function signatureField(map: Map<unknown, unknown>, key: number, what: string): Hex {
-  const signature = bytesField(map, key, 65, what)
-  if (normalSignature(signature) !== signature) throw new Error(`${what} must have a low s and v = 27 or 28`)
+function signatureField(map: Map<unknown, unknown>, key: number, what: string, linkIndex?: number): Hex {
+  const signature = bytesField(map, key, 65, what, linkIndex)
+  if (normalSignature(signature, linkIndex) !== signature) {
+    throw new KeysmithError(
+      'invalid-signature',
+      `${what} must have a low s and v = 27 or 28`,
+      linkIndex === undefined ? undefined : { linkIndex }
+    )
+  }
   return signature
 }
 
-function uintField(map: Map<unknown, unknown>, key: number, what: string): number {
+function uintField(map: Map<unknown, unknown>, key: number, what: string, linkIndex?: number): number {
   const value = map.get(key)
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`${what} must be an unsigned integer`)
+    throw new KeysmithError('malformed', `${what} must be an unsigned integer`, {
+      value,
+      ...(linkIndex === undefined ? {} : { linkIndex }),
+    })
   }
   return value
 }
 
 function decodeChainLinks(value: unknown): ClaimChain {
   if (!Array.isArray(value) || value.length < 1 || value.length > MAX_CHAIN_LENGTH) {
-    throw new Error(`A chain is an array of 1 to ${MAX_CHAIN_LENGTH} links`)
+    throw new KeysmithError('malformed', `A chain is an array of 1 to ${MAX_CHAIN_LENGTH} links`)
   }
   const maps = value.map((link, i) => {
-    if (!(link instanceof Map)) throw new Error(`Link ${i} is not a map`)
-    for (const key of link.keys()) {
-      if (typeof key !== 'number' || key < 0 || key > 11)
-        throw new Error(`Link ${i} has an unknown field ${String(key)}`)
-      if (i > 0 && ROOT_ONLY.includes(key)) throw new Error(`Link ${i} repeats a root-only field`)
+    if (!(link instanceof Map)) {
+      throw new KeysmithError('malformed', `Link ${i} is not a map`, { linkIndex: i, value: link })
     }
-    assertFormatVersion(link.get(0), `claim link ${i}`)
+    for (const key of link.keys()) {
+      if (typeof key !== 'number' || key < 0 || key > 11) {
+        throw new KeysmithError('malformed', `Link ${i} has an unknown field`, { linkIndex: i, value: key })
+      }
+      if (i > 0 && ROOT_ONLY.includes(key)) {
+        throw new KeysmithError('malformed', `Link ${i} repeats a root-only field`, { linkIndex: i, value: key })
+      }
+    }
+    assertFormatVersion(link.get(0), `claim link ${i}`, { linkIndex: i })
     return link as Map<number, unknown>
   })
   const root = maps[0] as Map<number, unknown>
   return {
-    owner: getAddress(bytesField(root, 2, 20, 'owner')),
-    groupKeyId: bytesField(root, 3, 16, 'groupKeyId'),
-    chainId: BigInt(uintField(root, 6, 'The root chain id')),
-    groupKeyCommitment: bytesField(root, 10, 16, 'groupKeyCommitment'),
-    expires: uintField(root, 11, 'The root expiry'),
+    owner: getAddress(bytesField(root, 2, 20, 'owner', 0)),
+    groupKeyId: bytesField(root, 3, 16, 'groupKeyId', 0),
+    chainId: BigInt(uintField(root, 6, 'The root chain id', 0)),
+    groupKeyCommitment: bytesField(root, 10, 16, 'groupKeyCommitment', 0),
+    expires: uintField(root, 11, 'The root expiry', 0),
     links: maps.map((link, i) => {
       const node = link.get(1)
-      if (typeof node !== 'string' || canonicalNode(node) !== node)
-        throw new Error(`Link ${i} has a non-canonical node`)
+      if (typeof node !== 'string') {
+        throw new KeysmithError('malformed', `Link ${i} has a non-canonical node`, { linkIndex: i, value: node })
+      }
+      let canonical: GrantNode
+      try {
+        canonical = canonicalNode(node)
+      } catch (err) {
+        if (err instanceof KeysmithError) {
+          throw new KeysmithError(err.code, err.message, {
+            cause: err.cause,
+            ...('value' in err ? { value: err.value } : {}),
+            linkIndex: i,
+          })
+        }
+        throw err
+      }
+      if (canonical !== node) {
+        throw new KeysmithError('malformed', `Link ${i} has a non-canonical node`, { linkIndex: i, value: node })
+      }
       const pieceCid = link.get(9)
-      if (pieceCid !== undefined && !(pieceCid instanceof Uint8Array))
-        throw new Error(`Link ${i}'s pieceCid must be bytes`)
+      if (pieceCid !== undefined && !(pieceCid instanceof Uint8Array)) {
+        throw new KeysmithError('malformed', `Link ${i}'s pieceCid must be bytes`, { linkIndex: i, value: pieceCid })
+      }
       return {
         node,
-        bearer: getAddress(bytesField(link, 4, 20, `Link ${i}'s bearer`)),
-        maxDepth: depth(uintField(link, 5, `Link ${i}'s maxDepth`)),
-        keyCommitment: bytesField(link, 7, 16, `Link ${i}'s keyCommitment`),
-        signature: signatureField(link, 8, `Link ${i}'s signature`),
+        bearer: getAddress(bytesField(link, 4, 20, `Link ${i}'s bearer`, i)),
+        maxDepth: depth(uintField(link, 5, `Link ${i}'s maxDepth`, i), i),
+        keyCommitment: bytesField(link, 7, 16, `Link ${i}'s keyCommitment`, i),
+        signature: signatureField(link, 8, `Link ${i}'s signature`, i),
         ...(pieceCid ? { pieceCid } : {}),
       }
     }),
@@ -766,14 +924,16 @@ function decodeArray(bytes: Uint8Array, what: string): unknown[] {
   try {
     value = decode(bytes, STRICT)
   } catch (cause) {
-    throw new Error(`Not a ${what}: the bytes are not canonical CBOR`, { cause })
+    throw new KeysmithError('malformed', `Not a ${what}: the bytes are not canonical CBOR`, { cause })
   }
   // Exactly core deterministic CBOR (RFC 8949 §4.2.1): what the bytes decode to must encode back to the
   // same bytes. This refuses map keys out of order and ill-formed UTF-8 text, which would otherwise decode.
   if (bytesToHex(encode(value)) !== bytesToHex(bytes)) {
-    throw new Error(`Not a ${what}: the bytes are not canonical CBOR`)
+    throw new KeysmithError('malformed', `Not a ${what}: the bytes are not canonical CBOR`)
   }
-  if (!Array.isArray(value) || value.length !== 3) throw new Error(`Not a version 2 ${what}`)
+  if (!Array.isArray(value) || value.length !== 3) {
+    throw new KeysmithError('malformed', `Not a version 2 ${what}`)
+  }
   assertFormatVersion(value[0], what)
   return value
 }
@@ -785,14 +945,16 @@ function decodeArray(bytes: Uint8Array, what: string): unknown[] {
  */
 export function encodeDelivery(chain: ClaimChain, grant: Grant): Uint8Array {
   const last = chain.links.at(-1)
-  if (!last) throw new Error('A chain has at least one link')
+  if (!last) throw new KeysmithError('malformed', 'A chain has at least one link')
   assertGrantNamesClaim(grant, { owner: chain.owner, groupKeyId: chain.groupKeyId, node: last.node })
   return encode([2, encodeChainLinks(chain), encodeGrant(grant)])
 }
 
 export function decodeDelivery(bytes: Uint8Array): { chain: ClaimChain; grant: Grant } {
   const [, chain, grant] = decodeArray(bytes, 'delivery')
-  if (!(grant instanceof Uint8Array)) throw new Error("A delivery's grant must be bytes")
+  if (!(grant instanceof Uint8Array)) {
+    throw new KeysmithError('malformed', "A delivery's grant must be bytes", { value: grant })
+  }
   return { chain: decodeChainLinks(chain), grant: decodeGrant(grant) }
 }
 
@@ -808,12 +970,16 @@ export function encodePresentation(chain: ClaimChain, request: ReadRequest): Uin
 
 export function decodePresentation(bytes: Uint8Array): { chain: ClaimChain; request: ReadRequest } {
   const [, chain, req] = decodeArray(bytes, 'presentation')
-  if (!(req instanceof Map)) throw new Error('A request is a map')
+  if (!(req instanceof Map)) throw new KeysmithError('malformed', 'A request is a map', { value: req })
   for (const key of req.keys()) {
-    if (key !== 0 && key !== 1 && key !== 2) throw new Error(`The request has an unknown field ${String(key)}`)
+    if (key !== 0 && key !== 1 && key !== 2) {
+      throw new KeysmithError('malformed', 'The request has an unknown field', { value: key })
+    }
   }
   const pieceCid = req.get(0)
-  if (!(pieceCid instanceof Uint8Array)) throw new Error('A request needs a piece CID')
+  if (!(pieceCid instanceof Uint8Array)) {
+    throw new KeysmithError('malformed', 'A request needs a piece CID', { value: pieceCid })
+  }
   return {
     chain: decodeChainLinks(chain),
     request: {

@@ -773,6 +773,30 @@ a new dataset's metadata too.
 | `reaches(node, labels)` | Whether a node covers a piece, from its envelope labels |
 | `pickGrant(grants, target, { chainId, now?, owner? })` | The narrowest live grant (anything with a `claim`, such as `openDelivery`'s result) reaching a piece or a group, for one owner. `owner` is required for a piece without `foc/own`: grant owners are public, so pin it |
 | `keyCommitmentOf(key)` | The 16-byte key commitment a link carries |
+| `KeysmithError` | Structured `Error` subclass thrown by Keysmith with a stable `.code` (`KeysmithErrorCode`), optional `.value`, optional `.linkIndex`, and `.cause` |
+
+## Errors
+
+Every Keysmith-originated failure throws a `KeysmithError` (subclass of `Error`, `name: 'KeysmithError'`) with a stable `code: KeysmithErrorCode` so callers can branch on `err.code` instead of matching message text. Errors thrown by caller-provided signers (for example, a user rejecting a wallet prompt) propagate unchanged.
+
+Refused user-supplied values are not interpolated into `err.message`, so private group names or accidentally pasted secrets are not leaked into logs. When non-secret, the refused value is exposed on `err.value`. When a claim chain link fails validation, `err.linkIndex` holds its zero-based index. Underlying errors (such as CBOR decode or WebCrypto failures) are preserved on `err.cause`.
+
+| Code | Meaning |
+| --- | --- |
+| `bad-group` | Group name is empty, padded with whitespace, contains `/`, or is not well-formed Unicode |
+| `commitment-mismatch` | Derived, parent, unwrapped, or group key root key does not match its recorded or claimed commitment |
+| `expired` | Claim chain or read request has expired (`openDelivery` still opens expired deliveries and reports `expired: true`) |
+| `format-1` | Legacy keysmith 0.1.0 (format 1) grant, envelope label, commitment, delivery, presentation, or claim link |
+| `invalid-signature` | Signature is malformed, wrong length, outside secp256k1 bounds, non-canonical (`s`/`v`), or unrecoverable |
+| `malformed` | Invalid input, non-canonical CBOR, unsupported version (other than 1) or algorithm, unknown fields, bad lengths/types, or stale option names |
+| `needs-piece-labels` | Deriving a piece key or checking a group-to-piece claim link requires the piece's envelope labels |
+| `non-deterministic-signer` | `deriveGroupKey` signed the same message twice and received different signatures (RFC 6979 required) |
+| `not-covered` | Valid key, grant, or claim does not cover the requested piece, group, owner, group key, network, or write operation |
+| `piece-mismatch` | Supplied piece labels do not match the signed piece node/group key, a piece key is used on another piece, or a request names another piece CID |
+| `unwrap-failed` | Grant AES-GCM unwrap failed (addressed to another key or altered) |
+| `widens` | Claim link widens its parent's node or exceeds its parent's `maxDepth` (sets `linkIndex`) |
+| `wrong-bearer` | Delivery is addressed to a different bearer than the private key opening it |
+| `wrong-signer` | Valid signature was produced by the wrong account (not the owner, previous bearer, or final bearer) |
 
 ## Be aware
 

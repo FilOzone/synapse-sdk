@@ -30,6 +30,7 @@ import {
   newSalt,
   readPieceMetadata,
 } from '../src/derive.ts'
+import { KeysmithError } from '../src/errors.ts'
 import { decodeGrant, encodeGrant, publicKeyOf, wrapTo } from '../src/wrap.ts'
 
 const owner = privateKeyToAccount(generatePrivateKey())
@@ -98,10 +99,23 @@ describe('claims', () => {
     const piece = labels('team', newSalt())
     const one = await rootClaim(owner, { ...base, node: `piece:${piece['foc/salt']}`, piece })
     assert.deepEqual(one.nodeKey, keyForEnvelope(groupKey, { 'foc/v': 2, ...piece }))
-    await assert.rejects(rootClaim(owner, { ...base, node: `piece:${piece['foc/salt']}` }), /needs the piece's labels/)
     await assert.rejects(
-      rootClaim(owner, { ...base, node: `piece:${piece['foc/salt']}`, piece: labels('team') }),
-      /not for piece:/
+      rootClaim(owner, { ...base, node: `piece:${piece['foc/salt']}` }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'needs-piece-labels' &&
+        /needs the piece's labels/.test(err.message) &&
+        !err.message.includes(piece['foc/salt']) &&
+        err.value === `piece:${piece['foc/salt']}`
+    )
+    const otherPiece = labels('team')
+    await assert.rejects(
+      rootClaim(owner, { ...base, node: `piece:${piece['foc/salt']}`, piece: otherPiece }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'piece-mismatch' &&
+        !err.message.includes(piece['foc/salt']) &&
+        err.value === otherPiece
     )
   })
 
@@ -118,21 +132,54 @@ describe('claims', () => {
     const random = crypto.getRandomValues(new Uint8Array(32))
     await assert.rejects(
       delegateClaim(a, chain, { ...alice, parentKey: random, bearer: b.address }),
-      /parentKey is not the key link 0 commits to/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'commitment-mismatch' &&
+        err.linkIndex === 0 &&
+        err.value === undefined &&
+        /parentKey is not the key link 0 commits to/.test(err.message)
     )
     await assert.rejects(
       delegateClaim(a, chain, { node: 'group:other', parentKey: team, bearer: b.address, maxDepth: 0 }),
-      /widens group:team to group:other/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'widens' &&
+        err.linkIndex === 1 &&
+        err.value === 'group:other' &&
+        /widens link 0's node/.test(err.message) &&
+        !err.message.includes('group:other') &&
+        !err.message.includes('group:team')
     )
     await assert.rejects(
       delegateClaim(b, two, { ...alice, parentKey: nodeKey, bearer: stranger.address }),
-      /exceeds link 1's maxDepth/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'widens' &&
+        err.linkIndex === 2 &&
+        /exceeds link 1's maxDepth/.test(err.message)
     )
     const forged = await delegateClaim(stranger, chain, { ...alice, parentKey: team, bearer: b.address })
-    await assert.rejects(verifyChain(forged.chain, { now }), /not signed by link 0's bearer/)
+    await assert.rejects(
+      verifyChain(forged.chain, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'wrong-signer' &&
+        err.linkIndex === 1 &&
+        /not signed by link 0's bearer/.test(err.message)
+    )
     const deepened = { ...two, links: [two.links[0], { ...two.links[1], maxDepth: 3 }] } as typeof two
-    await assert.rejects(verifyChain(deepened, { now }), /not signed by link 0's bearer/)
-    await assert.rejects(verifyChain(two, { now: expires + 3600 }), /expired/)
+    await assert.rejects(
+      verifyChain(deepened, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'wrong-signer' &&
+        err.linkIndex === 1 &&
+        /not signed by link 0's bearer/.test(err.message)
+    )
+    await assert.rejects(
+      verifyChain(two, { now: expires + 3600 }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'expired' && /expired/.test(err.message)
+    )
 
     // A piece link: the key is the piece's own, derived through the parent's group.
     const piece = labels('team/notes', newSalt())
@@ -291,14 +338,43 @@ describe('claims', () => {
     const without = (m: Map<number, unknown>, k: number) => new Map([...m].filter(([key]) => key !== k))
     assert.throws(() => decodeDelivery(redo(l0, new Map(l1).set(2, hexToBytes(owner.address)))), /root-only field/)
     assert.throws(() => decodeDelivery(redo(l0, new Map(l1).set(11, expires))), /root-only field/)
-    assert.throws(() => decodeDelivery(redo(l0, new Map(l1).set(12, 1))), /unknown field/)
+    assert.throws(
+      () => decodeDelivery(redo(l0, new Map(l1).set(12, 1))),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.linkIndex === 1 &&
+        err.value === 12 &&
+        /unknown field/.test(err.message) &&
+        !err.message.includes('12')
+    )
     assert.throws(() => decodeDelivery(redo(without(l0, 8), l1)), /signature must be 65 bytes/)
     assert.throws(() => decodeDelivery(redo(without(l0, 11), l1)), /root expiry/)
-    assert.throws(() => decodeDelivery(encode([3, links, grantBytes])), /Unsupported delivery version: 3/)
-    const old = /keysmith 0\.1\.0 \(format 1\) data is not supported/
+    assert.throws(
+      () => decodeDelivery(encode([3, links, grantBytes])),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === 3 &&
+        /Unsupported delivery version/.test(err.message) &&
+        !err.message.includes('3')
+    )
+    const old = (err: unknown) =>
+      err instanceof KeysmithError &&
+      err.code === 'format-1' &&
+      /keysmith 0\.1\.0 \(format 1\) data is not supported/.test(err.message)
     assert.throws(() => decodeDelivery(encode([1, links, grantBytes])), old, 'a version 1 delivery')
     assert.throws(() => decodeDelivery(redo(new Map(l0).set(0, 1), l1)), old, 'a version 1 link')
-    assert.throws(() => decodeDelivery(redo(l0, new Map(l1).set(0, 3))), /Unsupported claim link 1 version: 3/)
+    assert.throws(
+      () => decodeDelivery(redo(l0, new Map(l1).set(0, 3))),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.linkIndex === 1 &&
+        err.value === 3 &&
+        /Unsupported claim link 1 version/.test(err.message) &&
+        !err.message.includes('3')
+    )
     assert.throws(
       () => decodePresentation(encode([1, [l0, l1], new Map([[0, PIECE]])])),
       old,
@@ -306,7 +382,12 @@ describe('claims', () => {
     )
     assert.throws(
       () => decodePresentation(encode([3, [l0, l1], new Map([[0, PIECE]])])),
-      /Unsupported presentation version: 3/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === 3 &&
+        /Unsupported presentation version/.test(err.message) &&
+        !err.message.includes('3')
     )
   })
 
@@ -478,13 +559,29 @@ describe('claims', () => {
     assert.ok(reaches(`piece:${piece['foc/salt']}`, piece))
   })
 
-  it('verifies a presentation, saying which group the piece is in when it is refused', async () => {
+  it('verifies a presentation, refusing pieces outside the claim node without echoing group names', async () => {
     const { chain } = await root('group:team', 0)
     const bytes = encodePresentation(chain, await signRequest(a, chain, { pieceCid: PIECE, expires: now + 100, now }))
     const check = (piece: PieceLabels) => verifyPresentation(bytes, { pieceCid: PIECE, piece, chainId, now })
     assert.equal((await check(labels('team/x'))).node, 'group:team')
-    await assert.rejects(check(labels('other')), /group:team does not reach this piece \(group other\)/)
-    await assert.rejects(check(labels()), /group:team does not reach this piece \(group \(none\)\)/)
+    await assert.rejects(
+      check(labels('other')),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'not-covered' &&
+        /does not reach this piece/.test(err.message) &&
+        !err.message.includes('other') &&
+        !err.message.includes('team') &&
+        err.value === 'other'
+    )
+    await assert.rejects(
+      check(labels()),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'not-covered' &&
+        /does not reach this piece/.test(err.message) &&
+        err.value === undefined
+    )
   })
 
   it('accepts foc/v absent, 2 or "2", and refuses 0.1.0 labels and any other foc/v', async () => {
@@ -498,8 +595,15 @@ describe('claims', () => {
     }
     for (const v of [3, '3', 0, 'x', null, 2.5]) {
       const bad = { ...labels('team/x'), 'foc/v': v }
-      const unsupported = new RegExp(`Unsupported piece label version: ${JSON.stringify(v)}`)
-      await assert.rejects(check(bad), unsupported)
+      await assert.rejects(
+        check(bad),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'malformed' &&
+          /Unsupported piece label version/.test(err.message) &&
+          err.value === v &&
+          !err.message.includes(JSON.stringify(v))
+      )
     }
     const old = /keysmith 0\.1\.0 \(format 1\) data is not supported/
     const held = [
@@ -740,7 +844,11 @@ describe('claims', () => {
     // An inherited group is ignored: the piece has no group, so a group grant does not reach it
     const viaProto = inheriting({ 'foc/group': 'team/x' }, noGroup)
     assert.equal(reaches('group:team', viaProto), false)
-    await assert.rejects(check(viaProto), /does not reach this piece \(group \(none\)\)/)
+    await assert.rejects(
+      check(viaProto),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'not-covered' && /does not reach this piece/.test(err.message)
+    )
     // An inherited foc/gkid is no foc/gkid: refused
     const { 'foc/gkid': _gkid, ...rest } = labels('team/x')
     await assert.rejects(check(inheriting({ 'foc/gkid': keyId }, rest)), /group key id/)
@@ -756,7 +864,11 @@ describe('claims', () => {
       polluted['foc/group'] = 'team/x'
       polluted['foc/own'] = stranger.address
       assert.equal(reaches('group:team', noGroup), false)
-      await assert.rejects(check(noGroup), /does not reach this piece \(group \(none\)\)/)
+      await assert.rejects(
+        check(noGroup),
+        (err: unknown) =>
+          err instanceof KeysmithError && err.code === 'not-covered' && /does not reach this piece/.test(err.message)
+      )
       assert.equal((await check({ ...without(noGroup, 'foc/own') })).node, 'group:team')
     } finally {
       delete polluted['foc/group']
@@ -767,5 +879,252 @@ describe('claims', () => {
     const bare = Object.assign(Object.create(null), labels('team/x')) as PieceLabels
     assert.equal(reaches('group:team', bare), true)
     assert.equal((await check(bare)).node, 'group:team')
+  })
+
+  describe('KeysmithError codes, linkIndex, non-echoing messages, and signer error propagation', () => {
+    it('distinguishes piece-mismatch from widens and needs-piece-labels with linkIndex on group-to-piece chains', async () => {
+      const { chain: rootChain, key: teamKey } = await root('group:private-team', 1)
+      const teamPiece = labels('private-team/notes', newSalt())
+      const otherPiece = labels('private-team/notes', newSalt())
+      const outsidePiece = labels('other-team/notes', newSalt())
+
+      const { chain: pieceChain, nodeKey: pieceKey } = await delegateClaim(a, rootChain, {
+        node: `piece:${teamPiece['foc/salt']}`,
+        parentKey: teamKey,
+        bearer: b.address,
+        maxDepth: 0,
+        piece: teamPiece,
+      })
+      const grant = await wrapTo(publicKeyOf(bKey), pieceKey, grantDescriptor(ref, `piece:${teamPiece['foc/salt']}`))
+      const delivery = encodeDelivery(pieceChain, grant)
+
+      // 1. Missing piece labels -> needs-piece-labels with linkIndex: 1
+      await assert.rejects(
+        verifyChain(pieceChain, { now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'needs-piece-labels' && err.linkIndex === 1
+      )
+      await assert.rejects(
+        openDelivery(bKey, delivery, { now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'needs-piece-labels' && err.linkIndex === 1
+      )
+
+      // 2. Wrong piece labels (different salt) -> piece-mismatch (NOT widens), with linkIndex: 1, no salt echoed
+      await assert.rejects(
+        verifyChain(pieceChain, { now, piece: otherPiece }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'piece-mismatch' &&
+          err.linkIndex === 1 &&
+          err.value === otherPiece['foc/salt'] &&
+          !err.message.includes(otherPiece['foc/salt']) &&
+          !err.message.includes(teamPiece['foc/salt'])
+      )
+      await assert.rejects(
+        openDelivery(bKey, delivery, { now, piece: otherPiece }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'piece-mismatch' &&
+          err.linkIndex === 1 &&
+          err.value === otherPiece['foc/salt']
+      )
+
+      // 3. Matching salt, but piece's group is outside parent group -> widens (NOT piece-mismatch), with linkIndex: 1
+      const outsideMatchingSalt = { ...outsidePiece, 'foc/salt': teamPiece['foc/salt'] }
+      await assert.rejects(
+        verifyChain(pieceChain, { now, piece: outsideMatchingSalt }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'widens' &&
+          err.linkIndex === 1 &&
+          !err.message.includes('private-team') &&
+          !err.message.includes('other-team')
+      )
+
+      // 4. Correct piece labels -> opens cleanly
+      const opened = await openDelivery(bKey, delivery, { now, piece: teamPiece })
+      assert.deepEqual(opened.key, pieceKey)
+    })
+
+    it('reports wrong-bearer, commitment-mismatch, expired, wrong-signer, piece-mismatch, and not-covered accurately', async () => {
+      const { chain, groupKey, key: teamKey } = await root('group:team', 1)
+      const grant = await wrapTo(publicKeyOf(aKey), teamKey, grantDescriptor(ref, 'group:team'))
+      const delivery = encodeDelivery(chain, grant)
+
+      await assert.rejects(
+        openDelivery(bKey, delivery, { now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'wrong-bearer'
+      )
+      const swappedGrant = await wrapTo(
+        publicKeyOf(aKey),
+        keyForGroup(groupKey, 'other'),
+        grantDescriptor(ref, 'group:team')
+      )
+      await assert.rejects(
+        openDelivery(aKey, encodeDelivery(chain, swappedGrant), { now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'commitment-mismatch'
+      )
+
+      // Expired delivery opens with expired: true, while signRequest / delegateClaim / verifyChain throw 'expired'
+      const later = expires + 3600
+      const openedExpired = await openDelivery(aKey, delivery, { now: later })
+      assert.equal(openedExpired.expired, true)
+      await assert.rejects(
+        signRequest(a, chain, { pieceCid: PIECE, expires: later + 120, now: later }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'expired'
+      )
+      await assert.rejects(
+        delegateClaim(a, chain, {
+          node: 'group:team/x',
+          parentKey: teamKey,
+          bearer: b.address,
+          maxDepth: 0,
+          now: later,
+        }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'expired'
+      )
+
+      // Request window: past -> expired, too far in future -> malformed
+      await assert.rejects(
+        signRequest(a, chain, { pieceCid: PIECE, expires: now - 61, now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'expired' && err.value === now - 61
+      )
+      await assert.rejects(
+        signRequest(a, chain, { pieceCid: PIECE, expires: now + MAX_REQUEST_LIFETIME + 61, now }),
+        (err: unknown) =>
+          err instanceof KeysmithError && err.code === 'malformed' && err.value === now + MAX_REQUEST_LIFETIME + 61
+      )
+
+      // verifyPresentation codes: wrong network -> not-covered, wrong pieceCid -> piece-mismatch, wrong signer -> wrong-signer
+      const req = await signRequest(a, chain, { pieceCid: PIECE, expires: now + 120, now })
+      const pres = encodePresentation(chain, req)
+      await assert.rejects(
+        verifyPresentation(pres, { pieceCid: PIECE, piece: labels('team/x'), chainId: 314n, now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'not-covered'
+      )
+      const otherCid = PIECE.slice()
+      otherCid[otherCid.length - 1] ^= 1
+      await assert.rejects(
+        verifyPresentation(pres, { pieceCid: otherCid, piece: labels('team/x'), chainId, now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'piece-mismatch'
+      )
+      const wrongSignerPres = encodePresentation(
+        chain,
+        await signRequest(b, chain, { pieceCid: PIECE, expires: now + 120, now })
+      )
+      await assert.rejects(
+        verifyPresentation(wrongSignerPres, { pieceCid: PIECE, piece: labels('team/x'), chainId, now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'wrong-signer'
+      )
+    })
+
+    it('omits refused maxDepth and unixSeconds values from message while storing them on value', async () => {
+      const { groupKey } = await keys()
+      await assert.rejects(
+        rootClaim(owner, {
+          ...ref,
+          chainId,
+          groupKey,
+          node: 'groupKey',
+          bearer: a.address,
+          maxDepth: 999,
+          expires,
+          now,
+        }),
+        (err: unknown) =>
+          err instanceof KeysmithError && err.code === 'malformed' && err.value === 999 && !err.message.includes('999')
+      )
+      await assert.rejects(
+        rootClaim(owner, {
+          ...ref,
+          chainId,
+          groupKey,
+          node: 'groupKey',
+          bearer: a.address,
+          maxDepth: 0,
+          expires: -42,
+          now,
+        }),
+        (err: unknown) =>
+          err instanceof KeysmithError && err.code === 'malformed' && err.value === -42 && !err.message.includes('-42')
+      )
+    })
+
+    it('propagates caller-provided signer errors unchanged (never wrapped in KeysmithError)', async () => {
+      const { groupKey } = await keys()
+      const { chain, key: teamKey } = await root('group:team', 1)
+      const walletError = new Error('Wallet rejected by user')
+      const rejecting = {
+        signTypedData: async () => {
+          throw walletError
+        },
+      }
+      await assert.rejects(
+        rootClaim(rejecting, {
+          ...ref,
+          chainId,
+          groupKey,
+          node: 'groupKey',
+          bearer: a.address,
+          maxDepth: 0,
+          expires,
+          now,
+        }),
+        (err: unknown) => err === walletError
+      )
+      await assert.rejects(
+        delegateClaim(rejecting, chain, {
+          node: 'group:team/x',
+          parentKey: teamKey,
+          bearer: b.address,
+          maxDepth: 0,
+          now,
+        }),
+        (err: unknown) => err === walletError
+      )
+      await assert.rejects(
+        signRequest(rejecting, chain, { pieceCid: PIECE, expires: now + 120, now }),
+        (err: unknown) => err === walletError
+      )
+      await assert.rejects(
+        authorizationHeader(rejecting, chain, { pieceCid: PIECE, now }),
+        (err: unknown) => err === walletError
+      )
+    })
+
+    it('uses invalid-signature for bad signatures returned by a signer or embedded in CBOR', async () => {
+      const { groupKey } = await keys()
+      const { chain } = await root('group:team', 0)
+      const badSigSigner = {
+        signTypedData: async () => '0xdeadbeef' as Hex,
+      }
+      await assert.rejects(
+        rootClaim(badSigSigner, {
+          ...ref,
+          chainId,
+          groupKey,
+          node: 'groupKey',
+          bearer: a.address,
+          maxDepth: 0,
+          expires,
+          now,
+        }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'invalid-signature'
+      )
+      await assert.rejects(
+        signRequest(badSigSigner, chain, { pieceCid: PIECE, expires: now + 120, now }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'invalid-signature'
+      )
+    })
+
+    it('preserves cause when wrapping CBOR decode errors', () => {
+      assert.throws(
+        () => decodeDelivery(new Uint8Array([0xff])),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.cause instanceof Error
+      )
+      assert.throws(
+        () => decodePresentation(new Uint8Array([0xff])),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.cause instanceof Error
+      )
+    })
   })
 })

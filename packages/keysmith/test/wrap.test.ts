@@ -12,6 +12,7 @@ import {
   newSalt,
   pieceMetadata,
 } from '../src/derive.ts'
+import { KeysmithError, type KeysmithErrorCode } from '../src/errors.ts'
 import type { Grant, GroupKeyRef } from '../src/types.ts'
 import { decodeGrant, encodeGrant, publicKeyOf, unwrapWith, wrapTo } from '../src/wrap.ts'
 
@@ -107,35 +108,79 @@ describe('wrapTo / unwrapWith', () => {
   it('rejects grants it does not understand', async () => {
     const recipient = generatePrivateKey()
     const grant = await wrapTo(publicKeyOf(recipient), await groupKeyOf(), descriptor)
-    await assert.rejects(unwrapWith(recipient, { ...grant, alg: 'RSA-OAEP' } as never), /Unsupported grant algorithm/)
-    await assert.rejects(unwrapWith(recipient, { ...grant, v: 3 } as never), /Unsupported grant version: 3/)
+    await assert.rejects(
+      unwrapWith(recipient, { ...grant, alg: 'RSA-OAEP' } as never),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /Unsupported grant algorithm/.test(err.message) &&
+        !err.message.includes('RSA-OAEP') &&
+        err.value === 'RSA-OAEP'
+    )
+    await assert.rejects(
+      unwrapWith(recipient, { ...grant, v: 3 } as never),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /Unsupported grant version/.test(err.message) &&
+        !err.message.includes('3') &&
+        err.value === 3
+    )
     await assert.rejects(
       unwrapWith(recipient, { ...grant, v: 1 } as never),
-      /keysmith 0\.1\.0 \(format 1\) data is not supported/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'format-1' &&
+        /keysmith 0\.1\.0 \(format 1\) data is not supported/.test(err.message) &&
+        err.value === 1
     )
     const { groupKeyId: _dropped, ...withoutGroupKey } = grant
-    await assert.rejects(unwrapWith(recipient, withoutGroupKey as never))
+    await assert.rejects(
+      unwrapWith(recipient, withoutGroupKey as never),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
   })
 
   it('refuses a malformed grant clearly, before any decryption', async () => {
     const recipient = generatePrivateKey()
     const grant = await wrapTo(publicKeyOf(recipient), await groupKeyOf(), descriptor)
-    await assert.rejects(unwrapWith(recipient, null as never), /A grant must be an object/)
-    await assert.rejects(unwrapWith(recipient, 'a grant' as never), /A grant must be an object/)
+    await assert.rejects(
+      unwrapWith(recipient, null as never),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'malformed' && /A grant must be an object/.test(err.message)
+    )
+    await assert.rejects(
+      unwrapWith(recipient, 'a grant' as never),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /A grant must be an object/.test(err.message) &&
+        !err.message.includes('a grant') &&
+        err.value === 'a grant'
+    )
     const malformed = [
-      [{ owner: 7 }, /owner must be a string/],
-      [{ owner: 'alice' }, /owner must be an address/],
-      [{ node: null }, /grant node must be a string/],
-      [{ groupKeyId: 5 }, /group key id must be a string/],
-      [{ epk: undefined }, /epk must be a string/],
-      [{ epk: 'hello' }, /epk must be 65 bytes of hex/],
-      [{ epk: `0x02${grant.epk.slice(4, 68)}` }, /epk must be 65 bytes of hex/],
-      [{ epk: `0x04${'11'.repeat(64)}` }, /not on curve/],
-      [{ iv: `0x${'00'.repeat(16)}` }, /iv must be 12 bytes of hex/],
-      [{ ct: `0x${'00'.repeat(15)}` }, /ct must be 48 bytes of hex/],
+      [{ owner: 7 }, /owner must be a string/, 7],
+      [{ owner: 'alice' }, /owner must be an address/, 'alice'],
+      [{ node: null }, /grant node must be a string/, null],
+      [{ groupKeyId: 5 }, /group key id must be a string/, 5],
+      [{ epk: undefined }, /epk must be a string/, undefined],
+      [{ epk: 'hello' }, /epk must be 65 bytes of hex/, 'hello'],
+      [{ epk: `0x02${grant.epk.slice(4, 68)}` }, /epk must be 65 bytes of hex/, `0x02${grant.epk.slice(4, 68)}`],
+      [{ epk: `0x04${'11'.repeat(64)}` }, /not on curve/, `0x04${'11'.repeat(64)}`],
+      [{ iv: `0x${'00'.repeat(16)}` }, /iv must be 12 bytes of hex/, `0x${'00'.repeat(16)}`],
+      [{ ct: `0x${'00'.repeat(15)}` }, /ct must be 48 bytes of hex/, `0x${'00'.repeat(15)}`],
     ] as const
-    for (const [fields, error] of malformed) {
-      await assert.rejects(unwrapWith(recipient, { ...grant, ...fields } as never), error, JSON.stringify(fields))
+    for (const [fields, error, expectedValue] of malformed) {
+      await assert.rejects(
+        unwrapWith(recipient, { ...grant, ...fields } as never),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'malformed' &&
+          error.test(err.message) &&
+          err.value === expectedValue &&
+          (typeof expectedValue !== 'string' || !err.message.includes(expectedValue)),
+        JSON.stringify(fields)
+      )
     }
   })
 
@@ -175,25 +220,35 @@ describe('wrapTo / unwrapWith', () => {
       change(m)
       return encode(m)
     }
-    const refused = [
-      [new Uint8Array(), /not canonical CBOR/],
-      [new Uint8Array([...bytes, 0]), /not canonical CBOR/],
-      [new Uint8Array([0xa2, 0x00, 0x01, 0x00, 0x01]), /not canonical CBOR/], // the same key twice
-      [new Uint8Array([0xbf, ...bytes.slice(1), 0xff]), /not canonical CBOR/], // indefinite length
-      [new Uint8Array([0xc0, ...bytes]), /not canonical CBOR/], // tagged
-      [encode([1, 2]), /expected a CBOR map/],
-      [reencoded((m) => m.set(7, 1)), /unknown field 7/],
-      [reencoded((m) => m.set(0, 3)), /Unsupported grant version: 3/],
-      [reencoded((m) => m.delete(0)), /Unsupported grant version: undefined/], // decoded bytes require v 2
-      [reencoded((m) => m.set(0, 1)), /keysmith 0\.1\.0 \(format 1\) data is not supported/],
-      [reencoded((m) => m.set(2, account.address)), /owner must be 20 bytes/],
-      [reencoded((m) => m.set(6, (m.get(6) as Uint8Array).slice(1))), /ct must be 48 bytes/],
-      [reencoded((m) => m.delete(1)), /grant node must be a string/],
-    ] as const
-    for (const [input, error] of refused) {
-      assert.throws(() => decodeGrant(input), error)
-      await assert.rejects(unwrapWith(recipient, input), error)
+    const refused: readonly [Uint8Array, RegExp, KeysmithErrorCode][] = [
+      [new Uint8Array(), /not canonical CBOR/, 'malformed'],
+      [new Uint8Array([...bytes, 0]), /not canonical CBOR/, 'malformed'],
+      [new Uint8Array([0xa2, 0x00, 0x01, 0x00, 0x01]), /not canonical CBOR/, 'malformed'], // the same key twice
+      [new Uint8Array([0xbf, ...bytes.slice(1), 0xff]), /not canonical CBOR/, 'malformed'], // indefinite length
+      [new Uint8Array([0xc0, ...bytes]), /not canonical CBOR/, 'malformed'], // tagged
+      [encode([1, 2]), /expected a CBOR map/, 'malformed'],
+      [reencoded((m) => m.set(7, 1)), /unknown field/, 'malformed'],
+      [reencoded((m) => m.set(0, 3)), /Unsupported grant version/, 'malformed'],
+      [reencoded((m) => m.delete(0)), /Unsupported grant version/, 'malformed'], // decoded bytes require v 2
+      [reencoded((m) => m.set(0, 1)), /keysmith 0\.1\.0 \(format 1\) data is not supported/, 'format-1'],
+      [reencoded((m) => m.set(2, account.address)), /owner must be 20 bytes/, 'malformed'],
+      [reencoded((m) => m.set(6, (m.get(6) as Uint8Array).slice(1))), /ct must be 48 bytes/, 'malformed'],
+      [reencoded((m) => m.delete(1)), /grant node must be a string/, 'malformed'],
+    ]
+    for (const [input, error, code] of refused) {
+      const check = (err: unknown) => err instanceof KeysmithError && err.code === code && error.test(err.message)
+      assert.throws(() => decodeGrant(input), check)
+      await assert.rejects(unwrapWith(recipient, input), check)
     }
+    assert.throws(
+      () => decodeGrant(reencoded((m) => m.set(7, 1))),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'malformed' && err.value === 7 && !err.message.includes('7')
+    )
+    assert.throws(
+      () => decodeGrant(new Uint8Array()),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.cause instanceof Error
+    )
   })
 
   it('refuses a grant that decodes but is not what encodeGrant writes: a float v, or keys out of order', async () => {
@@ -219,13 +274,14 @@ describe('wrapTo / unwrapWith', () => {
   it('says plainly when a well-formed grant does not open', async () => {
     const recipient = generatePrivateKey()
     const grant = await wrapTo(publicKeyOf(recipient), await groupKeyOf(), descriptor)
-    await assert.rejects(unwrapWith(generatePrivateKey(), grant), /does not open with this key/, 'a stranger')
+    const isUnwrapFailed = (err: unknown) =>
+      err instanceof KeysmithError &&
+      err.code === 'unwrap-failed' &&
+      /does not open with this key/.test(err.message) &&
+      err.cause !== undefined
+    await assert.rejects(unwrapWith(generatePrivateKey(), grant), isUnwrapFailed, 'a stranger')
     const otherOwner = privateKeyToAccount(generatePrivateKey()).address
-    await assert.rejects(
-      unwrapWith(recipient, { ...grant, owner: otherOwner }),
-      /does not open with this key/,
-      'relabelled'
-    )
+    await assert.rejects(unwrapWith(recipient, { ...grant, owner: otherOwner }), isUnwrapFailed, 'relabelled')
   })
 
   it('wraps only a version it writes, and carries exactly the canonical descriptor', async () => {
@@ -233,11 +289,18 @@ describe('wrapTo / unwrapWith', () => {
     const recipient = generatePrivateKey()
     await assert.rejects(
       wrapTo(publicKeyOf(recipient), groupKey, { ...descriptor, v: 3 } as never),
-      /Unsupported grant version/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /Unsupported grant version/.test(err.message) &&
+        err.value === 3
     )
     await assert.rejects(
       wrapTo(publicKeyOf(recipient), groupKey, { ...descriptor, v: 1 } as never),
-      /keysmith 0\.1\.0 \(format 1\) data is not supported/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'format-1' &&
+        /keysmith 0\.1\.0 \(format 1\) data is not supported/.test(err.message)
     )
     const handBuilt = {
       v: 2,
@@ -251,15 +314,50 @@ describe('wrapTo / unwrapWith', () => {
     assert.deepStrictEqual(carried, grantDescriptor(ref, 'group:caf\u00e9'), 'canonical, and nothing extra')
   })
 
-  it('refuses something that is not a private key where one is needed', async () => {
+  it('refuses something that is not a private key where one is needed, without leaking the value', async () => {
     const grant = await wrapTo(publicKeyOf(generatePrivateKey()), await groupKeyOf(), descriptor)
-    assert.throws(() => publicKeyOf(account.address), /32-byte secp256k1 private key/, 'an address')
-    assert.throws(() => publicKeyOf(`0x${'00'.repeat(32)}`), /32-byte secp256k1 private key/, 'zero')
-    assert.throws(() => publicKeyOf(`0x${'ff'.repeat(32)}`), /32-byte secp256k1 private key/, 'above the order')
-    await assert.rejects(unwrapWith(account.address, grant), /32-byte secp256k1 private key/)
+    const badKey = `0x${'ff'.repeat(32)}` as const
+    const isBadKey = (err: unknown) =>
+      err instanceof KeysmithError &&
+      err.code === 'malformed' &&
+      /32-byte secp256k1 private key/.test(err.message) &&
+      !err.message.includes(badKey) &&
+      err.value === undefined
+    assert.throws(() => publicKeyOf(account.address), isBadKey, 'an address')
+    assert.throws(() => publicKeyOf(`0x${'00'.repeat(32)}`), isBadKey, 'zero')
+    assert.throws(() => publicKeyOf(badKey), isBadKey, 'above the order')
+    assert.throws(() => publicKeyOf('not-a-key' as never), isBadKey, 'non-hex')
+    await assert.rejects(unwrapWith(account.address, grant), isBadKey)
   })
 
-  it('only wraps a 32-byte node key', async () => {
-    await assert.rejects(wrapTo(publicKeyOf(generatePrivateKey()), new Uint8Array(16), descriptor), /32-byte node key/)
+  it('only wraps a 32-byte node key and a valid recipient public key', async () => {
+    await assert.rejects(
+      wrapTo(publicKeyOf(generatePrivateKey()), new Uint8Array(16), descriptor),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /32-byte node key/.test(err.message) &&
+        err.value === undefined
+    )
+    const badPubKey = `0x04${'11'.repeat(64)}` as const
+    await assert.rejects(
+      wrapTo(badPubKey, await groupKeyOf(), descriptor),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /not on curve/.test(err.message) &&
+        err.value === badPubKey &&
+        !err.message.includes(badPubKey) &&
+        err.cause !== undefined
+    )
+    const grant = await wrapTo(publicKeyOf(generatePrivateKey()), await groupKeyOf(), descriptor)
+    assert.throws(
+      () => encodeGrant({ ...grant, alg: 'RSA-OAEP' } as never),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === 'RSA-OAEP' &&
+        !err.message.includes('RSA-OAEP')
+    )
   })
 })

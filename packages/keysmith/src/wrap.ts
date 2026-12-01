@@ -22,6 +22,7 @@ import { decode, encode } from 'cborg'
 import type { Address, Hex } from 'viem'
 import { bytesToHex, hexToBytes, isAddress } from 'viem'
 import { assertFormatVersion, canonicalNode, groupKeyId, text } from './derive.ts'
+import { KeysmithError } from './errors.ts'
 import type { Grant, GrantDescriptor } from './types.ts'
 
 /**
@@ -60,9 +61,12 @@ const STRICT = {
  * key passed by mistake would otherwise hash to a key nobody holds.
  */
 function ecdhSecretKey(privateKey: Hex): Uint8Array {
+  if (typeof privateKey !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(privateKey)) {
+    throw new KeysmithError('malformed', 'Expected a 32-byte secp256k1 private key')
+  }
   const raw = hexToBytes(privateKey)
-  if (raw.length !== 32 || !secp256k1.utils.isValidSecretKey(raw)) {
-    throw new Error(`Expected a 32-byte secp256k1 private key, got ${raw.length} bytes that are not one`)
+  if (!secp256k1.utils.isValidSecretKey(raw)) {
+    throw new KeysmithError('malformed', 'Expected a 32-byte secp256k1 private key')
   }
   const seed = hkdf(sha256, raw, undefined, ECDH_INFO, 48)
   return mapHashToField(seed, secp256k1.Point.CURVE().n)
@@ -90,10 +94,18 @@ export const publicKeyOf = (privateKey: Hex): Hex =>
 export async function wrapTo(recipientPublicKey: Hex, key: Uint8Array, input: GrantDescriptor): Promise<Grant> {
   const descriptor = canonical(input)
   if (key.length !== KEY_LENGTH) {
-    throw new Error(`Expected a ${KEY_LENGTH}-byte node key, got ${key.length} bytes`)
+    throw new KeysmithError('malformed', `Expected a ${KEY_LENGTH}-byte node key, got ${key.length} bytes`)
   }
   // Accept either encoding, but derive from one, or the two sides would disagree.
-  const pkR = secp256k1.Point.fromBytes(hexToBytes(recipientPublicKey)).toBytes(false)
+  let pkR: Uint8Array
+  try {
+    pkR = secp256k1.Point.fromBytes(hexToBytes(recipientPublicKey)).toBytes(false)
+  } catch (cause) {
+    throw new KeysmithError('malformed', 'Invalid recipient public key: point is not on curve', {
+      cause,
+      value: recipientPublicKey,
+    })
+  }
   const ephemeral = secp256k1.utils.randomSecretKey()
   const epk = secp256k1.getPublicKey(ephemeral, false)
   const kek = wrapKek(sharedSecret(ephemeral, pkR), epk, pkR)
@@ -124,12 +136,14 @@ export async function wrapTo(recipientPublicKey: Hex, key: Uint8Array, input: Gr
 export async function unwrapWith(privateKey: Hex, input: Grant | Uint8Array): Promise<Uint8Array> {
   const grant = input instanceof Uint8Array ? decodeGrant(input) : input
   if (grant == null || typeof grant !== 'object') {
-    throw new Error(`A grant must be an object, got ${grant === null ? 'null' : typeof grant}`)
+    throw new KeysmithError('malformed', `A grant must be an object, got ${grant === null ? 'null' : typeof grant}`, {
+      value: grant,
+    })
   }
   const { alg, epk, iv, ct, ...rest } = grant
   const descriptor = canonical(rest)
   if (alg !== ALG) {
-    throw new Error(`Unsupported grant algorithm: ${String(alg)}`)
+    throw new KeysmithError('malformed', 'Unsupported grant algorithm', { value: alg })
   }
   // Exactly the sizes wrapTo writes: an uncompressed point, a GCM nonce, a node key and its tag.
   const epkBytes = grantBytes(epk, 'epk', 65)
@@ -137,7 +151,13 @@ export async function unwrapWith(privateKey: Hex, input: Grant | Uint8Array): Pr
   const ctBytes = grantBytes(ct, 'ct', KEY_LENGTH + 16)
   const sk = ecdhSecretKey(privateKey)
   const pkR = secp256k1.getPublicKey(sk, false)
-  const kek = wrapKek(sharedSecret(sk, epkBytes), epkBytes, pkR)
+  let shared: Uint8Array
+  try {
+    shared = sharedSecret(sk, epkBytes)
+  } catch (cause) {
+    throw new KeysmithError('malformed', "A grant's epk is not on curve", { cause, value: epk })
+  }
+  const kek = wrapKek(shared, epkBytes, pkR)
   const aesKey = await crypto.subtle.importKey('raw', buffer(kek), 'AES-GCM', false, ['decrypt'])
   try {
     return new Uint8Array(
@@ -148,9 +168,11 @@ export async function unwrapWith(privateKey: Hex, input: Grant | Uint8Array): Pr
       )
     )
   } catch (cause) {
-    throw new Error('This grant does not open with this key: it is addressed to another key, or was altered', {
-      cause,
-    })
+    throw new KeysmithError(
+      'unwrap-failed',
+      'This grant does not open with this key: it is addressed to another key, or was altered',
+      { cause }
+    )
   }
 }
 
@@ -169,7 +191,7 @@ export function encodeGrant<G extends Grant>(grant: G): Uint8Array {
   const { v, node, owner, groupKeyId, alg, epk, iv, ct, ...info } = grant
   const descriptor = canonical({ v, node, owner, groupKeyId })
   if (alg !== ALG) {
-    throw new Error(`Unsupported grant algorithm: ${String(alg)}`)
+    throw new KeysmithError('malformed', 'Unsupported grant algorithm', { value: alg })
   }
   const fields = new Map<number | string, unknown>([
     [FIELD.v, descriptor.v],
@@ -198,29 +220,29 @@ export function decodeGrant(bytes: Uint8Array): DecodedGrant {
   try {
     map = decode(bytes, STRICT)
   } catch (cause) {
-    throw new Error('Not a grant: the bytes are not canonical CBOR', { cause })
+    throw new KeysmithError('malformed', 'Not a grant: the bytes are not canonical CBOR', { cause })
   }
   // Exactly what encodeGrant writes: the decoded map must encode back to the same bytes. This refuses a
   // float `v` or reordered keys, which would otherwise decode, as `decodeArray` does for presentations.
   if (bytesToHex(encode(map)) !== bytesToHex(bytes)) {
-    throw new Error('Not a grant: the bytes are not canonical CBOR')
+    throw new KeysmithError('malformed', 'Not a grant: the bytes are not canonical CBOR')
   }
   if (!(map instanceof Map)) {
-    throw new Error('Not a grant: expected a CBOR map')
+    throw new KeysmithError('malformed', 'Not a grant: expected a CBOR map')
   }
   const info: Record<string, unknown> = {}
   for (const [key, value] of map) {
     if (typeof key === 'string') {
       info[key] = value
     } else if (!Object.values(FIELD).includes(key)) {
-      throw new Error(`Not a grant this version understands: unknown field ${String(key)}`)
+      throw new KeysmithError('malformed', 'Not a grant this version understands: unknown field', { value: key })
     }
   }
   assertFormatVersion(map.get(FIELD.v), 'grant')
   const field = (key: number, name: string, length: number): Hex => {
     const value = map.get(key)
     if (!(value instanceof Uint8Array) || value.length !== length) {
-      throw new Error(`A grant's ${name} must be ${length} bytes`)
+      throw new KeysmithError('malformed', `A grant's ${name} must be ${length} bytes`, { value })
     }
     return bytesToHex(value)
   }
@@ -241,7 +263,7 @@ export function decodeGrant(bytes: Uint8Array): DecodedGrant {
 function grantBytes(value: unknown, field: string, length: number): Uint8Array {
   const hex = text(value, `A grant's ${field}`)
   if (!/^0x[0-9a-fA-F]*$/.test(hex) || hex.length !== 2 + 2 * length) {
-    throw new Error(`A grant's ${field} must be ${length} bytes of hex`)
+    throw new KeysmithError('malformed', `A grant's ${field} must be ${length} bytes of hex`, { value })
   }
   return hexToBytes(hex as Hex)
 }
@@ -268,7 +290,7 @@ function canonical(d: GrantDescriptor): GrantDescriptor {
   assertFormatVersion(d.v, 'grant')
   const owner = text(d.owner, "A grant's owner").toLowerCase()
   if (!isAddress(owner, { strict: false })) {
-    throw new Error(`A grant's owner must be an address, got ${JSON.stringify(d.owner)}`)
+    throw new KeysmithError('malformed', "A grant's owner must be an address", { value: d.owner })
   }
   return {
     v: 2,

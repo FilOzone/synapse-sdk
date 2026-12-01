@@ -19,6 +19,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { utf8ToBytes } from '@noble/hashes/utils.js'
 import type { Address, Hex } from 'viem'
 import { bytesToHex, hashTypedData, hexToBytes, isAddress, recoverAddress } from 'viem'
+import { format1Error, KeysmithError } from './errors.ts'
 import type {
   DerivedGroupKey,
   DeriveGroupKeyOptions,
@@ -71,28 +72,22 @@ const INFO = {
 } as const
 
 /**
- * The refusal for anything written by keysmith 0.1.0 (format 1): a different derivation, so it
- * cannot be read, and refusing early beats a confusing failure further down.
- */
-export const format1Error = (what: string): Error =>
-  new Error(`keysmith 0.1.0 (format 1) data is not supported: ${what}`)
-
-/**
  * The one check for a format version field (grant `v`, link and presentation versions, `foc/v`):
  * exactly the number 2. `1` or `"1"` is keysmith 0.1.0's and gets {@link format1Error}; anything else is unsupported.
  * `absent` also passes `undefined`, `string` also passes `"2"`: for input that is not typed CBOR we wrote.
  *
- * @param what The noun for the message, e.g. `grant`: "a grant with v 1", "Unsupported grant version: 3".
+ * @param what The noun for the message, e.g. `grant`: "a grant with v 1", "Unsupported grant version".
  * @throws If `v` is not accepted.
  */
 export function assertFormatVersion(
   v: unknown,
   what: string,
-  { absent = false, string = false }: { absent?: boolean; string?: boolean } = {}
+  { absent = false, string = false, linkIndex }: { absent?: boolean; string?: boolean; linkIndex?: number } = {}
 ): void {
-  if (v === 1 || v === '1') throw format1Error(`a ${what} with v 1`)
+  const opts = linkIndex === undefined ? { value: v } : { value: v, linkIndex }
+  if (v === 1 || v === '1') throw format1Error(`a ${what} with v 1`, opts)
   if (v === 2 || (absent && v === undefined) || (string && v === '2')) return
-  throw new Error(`Unsupported ${what} version: ${JSON.stringify(v)}`)
+  throw new KeysmithError('malformed', `Unsupported ${what} version`, opts)
 }
 
 /** The FWSS data-set metadata key the commitment is written to. */
@@ -118,11 +113,16 @@ const PASSWORD_KDF = { t: 3, m: 65536, p: 1, dkLen: 32, version: 0x13 } as const
  * @throws If it is empty or not well-formed Unicode.
  */
 function passwordBytes(password: unknown): Uint8Array {
-  const pw = text(password, 'A password')
-  if (/\p{Cs}/u.test(pw) || pw.length === 0) {
-    throw new Error('A password must be non-empty, well-formed Unicode (no lone surrogates)')
+  if (typeof password !== 'string') {
+    throw new KeysmithError(
+      'malformed',
+      `A password must be a string, got ${password === null ? 'null' : typeof password}`
+    )
   }
-  return utf8ToBytes(pw.normalize('NFC'))
+  if (/\p{Cs}/u.test(password) || password.length === 0) {
+    throw new KeysmithError('malformed', 'A password must be non-empty, well-formed Unicode (no lone surrogates)')
+  }
+  return utf8ToBytes(password.normalize('NFC'))
 }
 
 /**
@@ -157,7 +157,7 @@ export const newGroupKeyId = (): Hex => randomHex(16)
 export function groupKeyId(id: string): Hex {
   const lower = text(id, 'A group key id').toLowerCase()
   if (!/^0x[0-9a-f]{32}$/.test(lower)) {
-    throw new Error(`A group key id is 16 bytes of hex, got ${JSON.stringify(id)}`)
+    throw new KeysmithError('malformed', 'A group key id is 16 bytes of hex', { value: id })
   }
   return lower as Hex
 }
@@ -215,7 +215,8 @@ export async function deriveGroupKey(
   if (options.verifySigner ?? options.commitment == null) {
     const second = await signer.signTypedData(args)
     if (first !== second) {
-      throw new Error(
+      throw new KeysmithError(
+        'non-deterministic-signer',
         'Signer is not deterministic (RFC 6979 expected), so it cannot root a group key. ' +
           'Signing the same message twice produced different signatures.'
       )
@@ -229,7 +230,8 @@ export async function deriveGroupKey(
   if (options.commitment != null && !matchesCommitment(groupKey, options.commitment)) {
     const cause =
       password == null ? 'the group key may need a password' : 'the password is wrong, or this group key has none'
-    throw new Error(
+    throw new KeysmithError(
+      'commitment-mismatch',
       `This key does not match the recorded commitment: ${cause}; ` +
         'or the signer is not deterministic, or the commitment belongs to another group key.'
     )
@@ -244,13 +246,26 @@ export async function deriveGroupKey(
 async function assertSignedBy(owner: Address, hash: Hex, rs: Uint8Array): Promise<void> {
   const r = bytesToHex(rs.subarray(0, 32))
   const s = bytesToHex(rs.subarray(32, 64))
+  let recovered = false
+  let lastCause: unknown
   for (const yParity of [0, 1]) {
-    if ((await recoverAddress({ hash, signature: { r, s, yParity } })).toLowerCase() === owner.toLowerCase()) {
-      return
+    try {
+      if ((await recoverAddress({ hash, signature: { r, s, yParity } })).toLowerCase() === owner.toLowerCase()) {
+        return
+      }
+      recovered = true
+    } catch (cause) {
+      lastCause = cause
     }
   }
-  throw new Error(
-    `This signature is not from the group key owner ${owner}. Only the owner's wallet can sign for its group key; ` +
+  if (!recovered) {
+    throw new KeysmithError('invalid-signature', 'Could not recover a signer from this ECDSA signature', {
+      cause: lastCause,
+    })
+  }
+  throw new KeysmithError(
+    'wrong-signer',
+    "This signature is not from the group key owner. Only the owner's wallet can sign for its group key; " +
       'a delegate, such as a session key, receives a grant instead.'
   )
 }
@@ -264,9 +279,9 @@ export const commitment = (groupKey: Uint8Array): string =>
 
 function commitmentFormat(recorded: string): string {
   // Not a version field but a `v<n>.` prefix, so it keeps its own check
-  if (/^v1\./.test(recorded)) throw format1Error('a v1 commitment')
-  if (!/^v2\.[0-9a-f]{32}$/.test(recorded)) {
-    throw new Error(`Not a group key commitment in format v2: ${JSON.stringify(recorded)}`)
+  if (typeof recorded === 'string' && /^v1\./.test(recorded)) throw format1Error('a v1 commitment', { value: recorded })
+  if (typeof recorded !== 'string' || !/^v2\.[0-9a-f]{32}$/.test(recorded)) {
+    throw new KeysmithError('malformed', 'Not a group key commitment in format v2', { value: recorded })
   }
   return recorded
 }
@@ -291,9 +306,17 @@ export function matchesCommitment(groupKey: Uint8Array, recorded: string): boole
  * `r, s ∈ [1, n−1]` is refused.
  */
 export function lowSrs(signature: Hex): Uint8Array {
+  if (typeof signature !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(signature)) {
+    throw new KeysmithError(
+      'invalid-signature',
+      'Expected a 64- or 65-byte ECDSA signature in hex. ' +
+        'Contract accounts and smart wallets return other encodings and cannot root a group key.'
+    )
+  }
   const raw = hexToBytes(signature)
   if (raw.length !== 64 && raw.length !== 65) {
-    throw new Error(
+    throw new KeysmithError(
+      'invalid-signature',
       `Expected a 64- or 65-byte ECDSA signature, got ${raw.length} bytes. ` +
         'Contract accounts and smart wallets return other encodings and cannot root a group key.'
     )
@@ -301,7 +324,10 @@ export function lowSrs(signature: Hex): Uint8Array {
   const r = BigInt(bytesToHex(raw.subarray(0, 32)))
   const s = BigInt(bytesToHex(raw.subarray(32, 64)))
   if (r < 1n || r >= N || s < 1n || s >= N) {
-    throw new Error('Signature r and s must lie in [1, n−1]; this is not a secp256k1 ECDSA signature.')
+    throw new KeysmithError(
+      'invalid-signature',
+      'Signature r and s must lie in [1, n−1]; this is not a secp256k1 ECDSA signature.'
+    )
   }
   const lowS = s > HALF_N ? N - s : s
   const out = new Uint8Array(64)
@@ -328,14 +354,19 @@ const walk = (key: Uint8Array, names: string[]): Uint8Array =>
  * @throws If the name is empty, padded with whitespace, contains `/`, or is not well-formed Unicode.
  */
 export function groupName(name: string): string {
+  const raw = text(name, 'A group name')
   // Lone surrogates risk two different names deriving the same key, so refuse them.
-  if (/\p{Cs}/u.test(name)) {
-    throw new Error(`A group name must be well-formed Unicode (no lone surrogates), got ${JSON.stringify(name)}`)
+  if (/\p{Cs}/u.test(raw)) {
+    throw new KeysmithError('bad-group', 'A group name must be well-formed Unicode (no lone surrogates)', {
+      value: name,
+    })
   }
-  const normalised = name.normalize('NFC')
+  const normalised = raw.normalize('NFC')
   if (normalised.length === 0 || normalised.trim() !== normalised || normalised.includes('/')) {
-    throw new Error(
-      `A group name must be non-empty, with no leading or trailing whitespace and no "/", got ${JSON.stringify(name)}`
+    throw new KeysmithError(
+      'bad-group',
+      'A group name must be non-empty, with no leading or trailing whitespace and no "/"',
+      { value: name }
     )
   }
   return normalised
@@ -358,10 +389,12 @@ export function nodeKind(node: string): NodeKind {
   if (node.startsWith('group:')) return { kind: 'group', path: groupPath(node.slice('group:'.length)) }
   if (node.startsWith('piece:')) {
     const salt = saltOf(node.slice('piece:'.length))
-    if (salt.length !== 2 + 2 * 16) throw new Error(`A piece node names a 16-byte salt, got ${JSON.stringify(node)}`)
+    if (salt.length !== 2 + 2 * 16) {
+      throw new KeysmithError('malformed', 'A piece node names a 16-byte salt', { value: node })
+    }
     return { kind: 'piece', salt }
   }
-  throw new Error(`Unrecognised grant node: ${node}`)
+  throw new KeysmithError('malformed', 'Unrecognised grant node', { value: node })
 }
 
 /**
@@ -398,7 +431,11 @@ export function dataSetMetadata(ref: GroupKeyRef, groupKeyCommitment: string): R
  */
 export function groupKeyIdOf(metadata: Readonly<Record<string, string>>): Hex | undefined {
   if (metadata == null || typeof metadata !== 'object') {
-    throw new Error(`Data set metadata must be an object, got ${metadata === null ? 'null' : typeof metadata}`)
+    throw new KeysmithError(
+      'malformed',
+      `Data set metadata must be an object, got ${metadata === null ? 'null' : typeof metadata}`,
+      { value: metadata }
+    )
   }
   const id = own(metadata, 'foc/gkid')
   return id === undefined ? undefined : groupKeyId(id as string)
@@ -423,7 +460,7 @@ export const pieceNode = (metadata: Pick<PieceMetadata, 'foc/salt'>): GrantNode 
 export function gatedOwner(value: unknown): Address | undefined {
   if (!value) return undefined
   if (typeof value !== 'string' || !isAddress(value, { strict: false })) {
-    throw new Error(`foc/own must be an address, got ${JSON.stringify(value)}`)
+    throw new KeysmithError('malformed', 'foc/own must be an address', { value })
   }
   return value
 }
@@ -467,8 +504,10 @@ export function readPieceMetadata(
   envelopeMetadata: PieceMetadataV2 | Readonly<Record<string, unknown>> | undefined
 ): PieceMetadataView {
   if (envelopeMetadata == null || typeof envelopeMetadata !== 'object') {
-    throw new Error(
-      `A piece's envelope metadata must be an object, got ${envelopeMetadata === null ? 'null' : typeof envelopeMetadata}`
+    throw new KeysmithError(
+      'malformed',
+      `A piece's envelope metadata must be an object, got ${envelopeMetadata === null ? 'null' : typeof envelopeMetadata}`,
+      { value: envelopeMetadata }
     )
   }
   const m = envelopeMetadata as Readonly<Record<string, unknown>>
@@ -494,7 +533,7 @@ export const own = (m: object, key: string): unknown => (Object.hasOwn(m, key) ?
 function saltOf(salt: unknown): Hex {
   const lower = text(salt, 'A piece salt').toLowerCase()
   if (!/^0x([0-9a-f]{2})+$/.test(lower)) {
-    throw new Error(`A piece salt is hex bytes, got ${JSON.stringify(salt)}`)
+    throw new KeysmithError('malformed', 'A piece salt is hex bytes', { value: salt })
   }
   return lower as Hex
 }
@@ -508,7 +547,13 @@ function saltOf(salt: unknown): Hex {
 export function pieceSalt(salt: unknown): Hex {
   const canonical = saltOf(salt)
   if (canonical.length !== 2 + 2 * 16) {
-    throw new Error(`A piece salt is 16 random bytes, from newSalt(); got ${(canonical.length - 2) / 2}`)
+    throw new KeysmithError(
+      'malformed',
+      `A piece salt is 16 random bytes, from newSalt(); got ${(canonical.length - 2) / 2}`,
+      {
+        value: salt,
+      }
+    )
   }
   return canonical
 }
@@ -522,7 +567,9 @@ export const pieceKey = (node: Uint8Array, salt: Hex): Uint8Array => derive(node
  */
 export function text(value: unknown, what: string): string {
   if (typeof value !== 'string') {
-    throw new Error(`${what} must be a string, got ${value === null ? 'null' : typeof value}`)
+    throw new KeysmithError('malformed', `${what} must be a string, got ${value === null ? 'null' : typeof value}`, {
+      value,
+    })
   }
   return value
 }
@@ -538,7 +585,7 @@ export function text(value: unknown, what: string): string {
  */
 export function pieceMetadata(ref: GroupKeyRef, options: { salt: Hex; group?: string }): PieceMetadata {
   // A stale `scope` would be dropped silently, leaving a piece nobody can open.
-  if ('scope' in options) throw new Error('pieceMetadata takes `group`, not `scope`')
+  if ('scope' in options) throw new KeysmithError('malformed', 'pieceMetadata takes `group`, not `scope`')
   const salt = pieceSalt(options.salt)
   return {
     'foc/v': 2,
@@ -599,17 +646,23 @@ export function keyForEnvelope(
   if (typeof holder === 'object' && 'node' in holder) {
     holding = holdingOf(holder)
     if (groupKeyId(holder.groupKeyId) !== piece.groupKeyId) {
-      throw new Error(`This key is for group key ${holder.groupKeyId}; the piece is in group key ${piece.groupKeyId}.`)
+      throw new KeysmithError('not-covered', 'This key is for another group key than the piece.', {
+        value: piece.groupKeyId,
+      })
     }
     if (piece.owner != null && piece.owner.toLowerCase() !== holder.owner.toLowerCase()) {
-      throw new Error(`This key is from owner ${holder.owner}; the piece belongs to ${piece.owner}.`)
+      throw new KeysmithError('not-covered', 'This key is from another owner than the piece.', { value: piece.owner })
     }
   } else holding = holder
 
   // If a direct piece grant, verify this is for the correct piece before deriving
   if (holding !== 'groupKey' && 'piece' in holding) {
     if (saltOf(holding.piece) !== piece.salt) {
-      throw new Error('This piece key belongs to another piece: the envelope names a different salt.')
+      throw new KeysmithError(
+        'piece-mismatch',
+        'This piece key belongs to another piece: the envelope names a different salt.',
+        { value: piece.salt }
+      )
     }
     return node.slice()
   }
@@ -619,9 +672,10 @@ export function keyForEnvelope(
   const target = group == null ? [] : group.split('/')
   const held = holding === 'groupKey' ? [] : groupPath(holding.group).split('/')
   if (held.length > target.length || held.some((name, i) => name !== target[i])) {
-    throw new Error(
-      `Group "${held.join('/')}" does not contain this piece's group "${group ?? '(none)'}"; ` +
-        'a group opens itself and the groups beneath it.'
+    throw new KeysmithError(
+      'not-covered',
+      "The held group does not contain this piece's group; a group opens itself and the groups beneath it.",
+      { value: group }
     )
   }
 
@@ -681,17 +735,23 @@ export function holdingOf(grant: Pick<GrantDescriptor, 'node'> & { v?: unknown }
  */
 export function writeTarget(grant: GrantDescriptor, nodeKey: Uint8Array, group?: string): WriteTarget {
   if (nodeKey.length !== 32) {
-    throw new Error(`Expected a 32-byte node key, got ${nodeKey.length} bytes`)
+    throw new KeysmithError('malformed', `Expected a 32-byte node key, got ${nodeKey.length} bytes`)
   }
   const holding = holdingOf(grant)
   if (holding !== 'groupKey' && 'piece' in holding) {
-    throw new Error('A piece grant opens one existing piece and cannot write: FEE needs a fresh key for every object.')
+    throw new KeysmithError(
+      'not-covered',
+      'A piece grant opens one existing piece and cannot write: FEE needs a fresh key for every object.'
+    )
   }
   const held = holding === 'groupKey' ? [] : holding.group.split('/')
   const path = group == null ? held : groupPath(group).split('/')
   if (held.length > path.length || held.some((name, i) => name !== path[i])) {
-    const covers = held.length === 0 ? 'the whole group key' : `group "${held.join('/')}" and the groups beneath it`
-    throw new Error(`This grant covers ${covers}; it cannot write under "${group}".`)
+    throw new KeysmithError(
+      'not-covered',
+      'This grant does not cover the target group; it cannot write outside its subtree.',
+      { value: group }
+    )
   }
   return {
     ref: { owner: grant.owner, groupKeyId: groupKeyId(grant.groupKeyId) },

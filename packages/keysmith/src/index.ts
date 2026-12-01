@@ -58,6 +58,8 @@ export {
   readPieceMetadata,
   writeTarget,
 } from './derive.ts'
+export type { KeysmithErrorCode, KeysmithErrorOptions } from './errors.ts'
+export { KeysmithError } from './errors.ts'
 export type {
   DerivedGroupKey,
   DeriveGroupKeyOptions,

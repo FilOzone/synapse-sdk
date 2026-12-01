@@ -150,7 +150,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "group:agent-memory does not reach this piece (group super-secret)"
+        "reason": "The claim node does not reach this piece"
       }
     },
     {
@@ -204,7 +204,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "group:admin/finance does not reach this piece (group admin/legal)"
+        "reason": "The claim node does not reach this piece"
       }
     },
     {
@@ -221,7 +221,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "group:admin/finance does not reach this piece (group (none))"
+        "reason": "The claim node does not reach this piece"
       }
     },
     {
@@ -239,7 +239,7 @@
       "expect": {
         "result": "refused",
         "step": "link",
-        "reason": "Link 2 widens group:admin to groupKey"
+        "reason": "Link 2 widens link 1's node"
       }
     },
     {
@@ -383,7 +383,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "piece:0x9f3c41d2e07b6a58c1f20e4d7b93a6c5 does not reach this piece (group super-secret)"
+        "reason": "The claim node does not reach this piece"
       }
     },
     {
@@ -419,7 +419,7 @@
       "expect": {
         "result": "refused",
         "step": "link",
-        "reason": "Link 1 widens group:agent-memory to piece:0x9f3c41d2e07b6a58c1f20e4d7b93a6c5"
+        "reason": "Link 1 widens link 0's node"
       }
     },
     {
@@ -671,7 +671,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "The request has an unknown field 3"
+        "reason": "The request has an unknown field"
       }
     },
     {
@@ -689,7 +689,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "Link 1 has an unknown field 12"
+        "reason": "Link 1 has an unknown field"
       }
     },
     {
@@ -707,7 +707,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "Link 1 has an unknown field x"
+        "reason": "Link 1 has an unknown field"
       }
     },
     {
@@ -779,7 +779,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "Unsupported presentation version: 3"
+        "reason": "Unsupported presentation version"
       }
     },
     {
@@ -815,7 +815,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "Unsupported claim link 0 version: 3"
+        "reason": "Unsupported claim link 0 version"
       }
     },
     {
@@ -851,7 +851,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "maxDepth must be 0 to 255, got 256"
+        "reason": "maxDepth must be 0 to 255"
       }
     },
     {
@@ -869,7 +869,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "A group name must be non-empty, with no leading or trailing whitespace and no \"/\", got \"\""
+        "reason": "A group name must be non-empty, with no leading or trailing whitespace and no \"/\""
       }
     },
     {
@@ -887,7 +887,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "A piece node names a 16-byte salt, got \"piece:0xab\""
+        "reason": "A piece node names a 16-byte salt"
       }
     },
     {
@@ -1069,7 +1069,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "Unsupported piece label version: 3"
+        "reason": "Unsupported piece label version"
       }
     },
     {
@@ -1088,7 +1088,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "Unsupported piece label version: \"3\""
+        "reason": "Unsupported piece label version"
       }
     },
     {
