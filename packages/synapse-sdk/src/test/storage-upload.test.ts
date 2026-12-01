@@ -225,7 +225,7 @@ describe('Storage Upload', () => {
     )
   })
 
-  it('should accept exactly 127 bytes', async () => {
+  it('should accept a 1 byte upload', async () => {
     let addPiecesCalls = 0
     const pdpOptions = {
       baseUrl: 'https://pdp.example.com',
@@ -246,11 +246,28 @@ describe('Storage Upload', () => {
       },
     })
 
-    const expectedSize = 127
+    const expectedSize = SIZE_CONSTANTS.MIN_UPLOAD_SIZE
     const upload = await context.upload(new Uint8Array(expectedSize))
     assert.strictEqual(addPiecesCalls, 1, 'addPieces should be called 1 time')
     assert.strictEqual(upload.copies[0].pieceId, 0n, 'pieceId should be 0')
-    assert.strictEqual(upload.size, expectedSize, 'size should be 127')
+    assert.strictEqual(upload.size, expectedSize, 'size should be 1')
+  })
+
+  it('should reject empty data', async () => {
+    server.use(
+      Mocks.JSONRPC({ ...Mocks.presets.basic, debug: false }),
+      Mocks.PING(),
+      ...Mocks.pdp.streamingUploadHandlers()
+    )
+    const synapse = new Synapse({ client, source: null })
+    const context = await synapse.storage.createContext({ withCDN: true })
+
+    try {
+      await context.upload(new Uint8Array(0))
+      assert.fail('Should have thrown for empty data')
+    } catch (error: any) {
+      assert.include(error.message, 'Empty data cannot be uploaded')
+    }
   })
 
   it('should accept data up to 200 MiB', async () => {
