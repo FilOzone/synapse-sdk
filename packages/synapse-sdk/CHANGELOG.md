@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.1.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.0.1...synapse-sdk-v3.1.0) (2026-12-01)
+
+
+### Features
+
+* **core:** retrieve pieces from /public and send read: public on upload ([#1161](https://github.com/FilOzone/synapse-sdk/issues/1161)) ([60e4d2f](https://github.com/FilOzone/synapse-sdk/commit/60e4d2f8ae97b816b1159c55b46919d6e56c4dbe))
+
+
+### Bug Fixes
+
+* **sdk:** sign data set creation with the registered payee ([#1180](https://github.com/FilOzone/synapse-sdk/issues/1180)) ([0c8da60](https://github.com/FilOzone/synapse-sdk/commit/0c8da60c746c3fb7b36b705db704a5486a248ec4))
+
+
+### Chores
+
+* **deps:** bump minor and patch dependencies ([#1155](https://github.com/FilOzone/synapse-sdk/issues/1155)) ([63f145e](https://github.com/FilOzone/synapse-sdk/commit/63f145ea9bbb316093bc7fed6669de9f9bc64bc9))
+
 ## [3.0.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.0.0...synapse-sdk-v3.0.1) (2026-11-18)
 
 
