@@ -6,7 +6,7 @@
  * deregister) require it.
  */
 
-import { createClient, formatUnits, hexToString, http } from 'viem'
+import { createClient, formatUnits, hexToString, http, maxUint256 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { waitForTransactionReceipt } from 'viem/actions'
 import { calibration, mainnet } from '../packages/synapse-core/src/chains.ts'
@@ -456,22 +456,35 @@ async function handleUpdate(client, account, options) {
   console.log(`\nProvider #${existing.id} updated.`)
 }
 
-async function handleDeregister(client, account) {
+async function handleDeregister(client, account, options) {
   const registry = new SPRegistryService({ client })
 
-  const existingId = await getProviderIdByAddress(client, { providerAddress: account.address })
-  const existing = existingId === null ? null : await getPDPProvider(client, { providerId: existingId })
-  if (!existing) {
-    die(`Signer ${account.address} is not a registered provider; nothing to deregister.`)
+  let providerId
+  if (options.id !== undefined) {
+    if (typeof options.id !== 'string' || !/^\d+$/.test(options.id)) {
+      die('--id must be a positive decimal provider ID.')
+    }
+    providerId = BigInt(options.id)
+    if (providerId === 0n || providerId > maxUint256) die('--id is outside the valid provider ID range.')
   }
 
-  console.log(`\nDeregistering provider #${existing.id} (${existing.name})...`)
-  const hash = await registry.removeProvider()
+  let targetId = providerId
+  if (targetId === undefined) {
+    const existingId = await getProviderIdByAddress(client, { providerAddress: account.address })
+    const existing = existingId === null ? null : await getPDPProvider(client, { providerId: existingId })
+    if (!existing) {
+      die(`Signer ${account.address} is not a registered provider. If signing as the payee, pass --id <n>.`)
+    }
+    targetId = existing.id
+  }
+
+  console.log(`\nDeregistering provider #${targetId}...`)
+  const hash = await registry.removeProvider({ providerId })
   console.log(`Transaction sent: ${hash}`)
 
   const receipt = await waitForTransactionReceipt(client, { hash })
   console.log(`Confirmed in block ${receipt.blockNumber}`)
-  console.log(`\nProvider #${existing.id} deregistered.`)
+  console.log(`\nProvider #${targetId} deregistered.`)
 }
 
 async function main() {
@@ -509,7 +522,7 @@ async function main() {
     case 'update':
       return handleUpdate(client, account, options)
     case 'deregister':
-      return handleDeregister(client, account)
+      return handleDeregister(client, account, options)
     case 'info':
       return handleInfo(client, options)
     case 'list':
@@ -542,7 +555,8 @@ Write commands (require --key):
                            --price-per-day | --price-per-month, --min-piece-size,
                            --max-piece-size, --ipni-piece, --ipni-ipfs,
                            --min-proving-period, --payment-token, --capability
-  deregister       Deregister signer's provider
+  deregister       Deregister signer's provider, or use --id with the payee wallet
+                   (removal by ID requires an upgraded registry)
 
 Network:
   --network <n>    'mainnet' | 'calibration' (default) | 'devnet'
@@ -554,7 +568,7 @@ Authentication:
   --key <0x...>    Private key for signing (or PRIVATE_KEY env)
 
 Identification:
-  --id <n>         Provider ID (info / update sanity check)
+  --id <n>         Provider ID (info / update sanity check / deregister as payee)
   --address <0x>   Provider address (info)
 
 Provider info:
