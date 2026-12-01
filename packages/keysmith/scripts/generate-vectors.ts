@@ -514,7 +514,20 @@ async function claimVectors() {
     const signer = i === 0 ? WHO.owner : WHO[ring[i - 1] as Who]
     nine.links.push(await signed(signer, nine, link('groupKey', bearer, ring.length - 1 - i, groupKey)))
   }
-  add('Too long: a chain of nine links', await present(nine, 'A', P1), P1, L1, 'decode', /array of 1 to 8 links/)
+  // Build the 9-link negative fixture via raw CBOR since encodePresentation rejects chains > 8 links.
+  const eightParts = parts(await present({ ...nine, links: nine.links.slice(0, 8) }, 'A', P1))
+  const ninth = nine.links[8] as Claim
+  eightParts.links.push(
+    new Map<number | string, unknown>([
+      [0, 2],
+      [1, ninth.node],
+      [4, hexToBytes(ninth.bearer)],
+      [5, ninth.maxDepth],
+      [7, hexToBytes(ninth.keyCommitment)],
+      [8, hexToBytes(ninth.signature)],
+    ])
+  )
+  add('Too long: a chain of nine links', cbor(eightParts), P1, L1, 'decode', /array of 1 to 8 links/)
 
   // Example 3, one piece
   add('Example 3: B fetches the one piece it was given', e3Bytes, P3, L3, 'served')

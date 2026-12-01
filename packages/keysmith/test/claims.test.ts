@@ -1103,7 +1103,7 @@ describe('claims', () => {
 
     it('uses invalid-signature for bad signatures returned by a signer or embedded in CBOR', async () => {
       const { groupKey } = await keys()
-      const { chain } = await root('group:team', 0)
+      const { chain, key } = await root('group:team', 0)
       const badSigSigner = {
         signTypedData: async () => '0xdeadbeef' as Hex,
       }
@@ -1123,6 +1123,53 @@ describe('claims', () => {
       await assert.rejects(
         signRequest(badSigSigner, chain, { pieceCid: PIECE, expires: now + 120, now }),
         (err: unknown) => err instanceof KeysmithError && err.code === 'invalid-signature'
+      )
+
+      // Wrong-length signatures embedded in CBOR classify as invalid-signature for both delivery and presentation.
+      const shortSig = new Uint8Array(64)
+      const grant = await wrapTo(publicKeyOf(aKey), key, grantDescriptor(ref, 'group:team'))
+      const [dVer, dLinks, dGrant] = decode(encodeDelivery(chain, grant), { useMaps: true }) as [
+        number,
+        Map<number, unknown>[],
+        Uint8Array,
+      ]
+      const badDeliveryLink = new Map(dLinks[0])
+      badDeliveryLink.set(8, shortSig)
+      assert.throws(
+        () => decodeDelivery(encode([dVer, [badDeliveryLink], dGrant])),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'invalid-signature' &&
+          err.linkIndex === 0 &&
+          /signature must be 65 bytes/.test(err.message)
+      )
+
+      const req = await signRequest(a, chain, { pieceCid: PIECE, expires: now + 120, now })
+      const [pVer, pLinks, pReq] = decode(encodePresentation(chain, req), { useMaps: true }) as [
+        number,
+        Map<number, unknown>[],
+        Map<number, unknown>,
+      ]
+      const badPresLink = new Map(pLinks[0])
+      badPresLink.set(8, shortSig)
+      assert.throws(
+        () => decodePresentation(encode([pVer, [badPresLink], pReq])),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'invalid-signature' &&
+          err.linkIndex === 0 &&
+          /signature must be 65 bytes/.test(err.message)
+      )
+
+      const badPresReq = new Map(pReq)
+      badPresReq.set(2, shortSig)
+      assert.throws(
+        () => decodePresentation(encode([pVer, pLinks, badPresReq])),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'invalid-signature' &&
+          err.linkIndex === undefined &&
+          /signature must be 65 bytes/.test(err.message)
       )
     })
 

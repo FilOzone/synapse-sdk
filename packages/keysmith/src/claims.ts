@@ -866,7 +866,9 @@ export interface InspectedDelivery {
    *
    * This is a verified claim chain lookup hint (for finding storage providers
    * before downloading), not proof that the delivery applies to a specific
-   * piece until {@link openDelivery} completes with the piece's labels.
+   * envelope. Pass the piece's labels to {@link openDelivery} to complete
+   * deferred chain and label checks, then authenticate the downloaded envelope
+   * via FEE decryption (for example with {@link keyResolver}).
    */
   owner: Address
   /** Whether the claim chain has expired (`chain.expires <= now`). */
@@ -874,7 +876,7 @@ export interface InspectedDelivery {
   /**
    * Indexes in `chain.links` whose narrowing to a piece could not be checked
    * without the piece's labels. Empty when every step was decided. Pass the
-   * piece's labels to {@link openDelivery} to complete verification.
+   * piece's labels to {@link openDelivery} to complete deferred chain checks.
    */
   uncheckedLinks: readonly number[]
 }
@@ -890,8 +892,10 @@ export interface InspectedDelivery {
  * index is recorded in `uncheckedLinks` and checking continues across all
  * remaining links. The returned `owner` is a verified claim chain lookup hint
  * (for locating providers before download), not proof that the delivery
- * applies to a specific piece until {@link openDelivery} completes with the
- * piece's labels.
+ * applies to a specific envelope: call {@link openDelivery} with the piece's
+ * labels to finish deferred chain and unauthenticated label checks, then pass
+ * the returned key and grant to {@link keyResolver} for authenticated FEE
+ * decryption.
  *
  * As with {@link openDelivery}, an expired delivery still inspects and reports
  * `expired: true`.
@@ -1052,10 +1056,17 @@ function encodeChainLinks(chain: ClaimChain): Map<number, unknown>[] {
   })
 }
 
-function bytesField(map: Map<unknown, unknown>, key: number, length: number, what: string, linkIndex?: number): Hex {
+function bytesField(
+  map: Map<unknown, unknown>,
+  key: number,
+  length: number,
+  what: string,
+  linkIndex?: number,
+  code: 'malformed' | 'invalid-signature' = 'malformed'
+): Hex {
   const value = map.get(key)
   if (!(value instanceof Uint8Array) || value.length !== length) {
-    throw new KeysmithError('malformed', `${what} must be ${length} bytes`, {
+    throw new KeysmithError(code, `${what} must be ${length} bytes`, {
       value,
       ...(linkIndex === undefined ? {} : { linkIndex }),
     })
@@ -1064,7 +1075,7 @@ function bytesField(map: Map<unknown, unknown>, key: number, length: number, wha
 }
 
 function signatureField(map: Map<unknown, unknown>, key: number, what: string, linkIndex?: number): Hex {
-  const signature = bytesField(map, key, 65, what, linkIndex)
+  const signature = bytesField(map, key, 65, what, linkIndex, 'invalid-signature')
   if (normalSignature(signature, linkIndex) !== signature) {
     throw new KeysmithError(
       'invalid-signature',
