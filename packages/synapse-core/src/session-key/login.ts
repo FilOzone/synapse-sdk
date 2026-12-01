@@ -12,11 +12,12 @@ import type {
   WaitForTransactionReceiptErrorType,
   WriteContractErrorType,
 } from 'viem'
-import { parseEventLogs } from 'viem'
+import { isAddressEqual, parseEventLogs, zeroAddress } from 'viem'
 import { simulateContract, writeContract } from 'viem/actions'
 import type { sessionKeyRegistry as sessionKeyRegistryAbi } from '../abis/index.ts'
 import * as Abis from '../abis/index.ts'
 import { asChain } from '../chains.ts'
+import { ValidationError } from '../errors/base.ts'
 import type { ActionCallChain, ActionSyncCallback, ActionSyncOutput } from '../types.ts'
 import { waitForTransactionReceipt } from '../utils/wait-for-transaction-receipt.ts'
 import { DefaultFwssPermissions, type Permission } from './permissions.ts'
@@ -37,7 +38,7 @@ export namespace login {
 
   export type OutputType = Hash
 
-  export type ErrorType = asChain.ErrorType | SimulateContractErrorType | WriteContractErrorType
+  export type ErrorType = loginCall.ErrorType | SimulateContractErrorType | WriteContractErrorType
 }
 
 /**
@@ -103,7 +104,7 @@ export async function loginSync(
 
 export namespace loginCall {
   export type OptionsType = Simplify<login.OptionsType & ActionCallChain>
-  export type ErrorType = asChain.ErrorType
+  export type ErrorType = asChain.ErrorType | ValidationError
   export type OutputType = ContractFunctionParameters<typeof sessionKeyRegistryAbi, 'nonpayable', 'login'>
 }
 
@@ -115,6 +116,9 @@ export namespace loginCall {
  * @throws Errors {@link loginCall.ErrorType}
  */
 export function loginCall(options: loginCall.OptionsType) {
+  if (isAddressEqual(options.address, zeroAddress)) {
+    throw new ValidationError('Session key address cannot be the zero address')
+  }
   const chain = asChain(options.chain)
   const expiresAt = BigInt(Math.floor(Date.now() / 1000) + 3600)
   const permissions = options.permissions ?? DefaultFwssPermissions
