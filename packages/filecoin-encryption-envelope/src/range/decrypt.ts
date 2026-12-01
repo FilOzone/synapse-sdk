@@ -8,10 +8,11 @@ import type { DecodedEnvelope } from '../cose/decode.ts'
 import { encStructure } from '../cose/enc-structure.ts'
 import { describeCborType } from '../cose/headers.ts'
 import { InvalidSourceLengthError, MalformedEnvelopeError, UnsupportedSchemeError } from '../errors.ts'
+import { assertOptionalAbortSignal, onAbort, raceAbort } from '../internal/abort.ts'
 import { assertAes256Key } from '../internal/keys.ts'
 import { aesGcmDecrypt, importAesGcmKey } from '../internal/web-crypto.ts'
 import { deriveChunkNonce } from '../nonce.ts'
-import { recoverCek } from '../recipients/recover.ts'
+import { recoverCekKey } from '../recipients/recover.ts'
 import type { Unwrapper } from '../recipients/types.ts'
 import { type ChunkedEnvelopeParams, paramsState } from './inspect.ts'
 import { type ByteRange, planRange, type RangePlan } from './plan.ts'
@@ -40,20 +41,36 @@ export interface RangeResult {
   includesFinalChunk: boolean
 }
 
-interface RangeDecryptOptions {
+/** Options for {@link decryptRange} and {@link decryptRangeWith}. */
+export interface RangeDecryptOptions {
+  /** Cached envelope parameters from `parse()` on this same object version. */
   params?: ChunkedEnvelopeParams
+  /**
+   * Optional cancellation signal covering setup (envelope read, key recovery/import)
+   * and the lifetime of the returned `RangeResult.stream`.
+   *
+   * While `stream` is unsettled, the listener on `signal` keeps the stream (and
+   * its `source`) reachable so pending reads remain abortable. When reusing a
+   * long-lived signal, consume or explicitly cancel unused streams (or use an
+   * operation-scoped signal).
+   */
+  signal?: AbortSignal
 }
 
-function readParams(options: RangeDecryptOptions | undefined): ChunkedEnvelopeParams | undefined {
-  if (options === undefined) return undefined
+function readRangeOptions(options: RangeDecryptOptions | undefined): {
+  params: ChunkedEnvelopeParams | undefined
+  signal: AbortSignal | undefined
+} {
+  if (options === undefined) return { params: undefined, signal: undefined }
   // An array passes typeof 'object' but isn't a valid options shape.
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new MalformedEnvelopeError(
       `Invalid range decryption options: expected an object, got ${describeCborType(options)}.`
     )
   }
-  const { params } = options
-  return params
+  const { params, signal } = options
+  assertOptionalAbortSignal(signal)
+  return { params, signal }
 }
 
 /**
@@ -127,39 +144,91 @@ function createRangeStream(
   source: RandomAccessSource,
   plan: RangePlan,
   chunkSize: number,
-  keyed: KeyedRangePlan
+  keyed: KeyedRangePlan,
+  signal?: AbortSignal
 ): ReadableStream<Uint8Array> {
   const stride = chunkSize + TAG_SIZE
-  let opened: { reader: ExactRangeReader; pieces: ReturnType<typeof createPieceReader> } | undefined
+  const streamAbortController = new AbortController()
+  const streamSignal = streamAbortController.signal
   let index = plan.firstChunk
   let remainingToEmit = plan.rangeLength
 
+  const state = {
+    opened: undefined as { reader: ExactRangeReader; pieces: ReturnType<typeof createPieceReader> } | undefined,
+    streamController: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,
+    cleanupAbort: undefined as (() => void) | undefined,
+    settled: false,
+    aborted: false,
+    cleanup() {
+      if (this.settled) return
+      this.settled = true
+      this.cleanupAbort?.()
+      this.cleanupAbort = undefined
+    },
+    abortStreamSignal(reason: unknown) {
+      if (!streamSignal.aborted) {
+        streamAbortController.abort(reason)
+      }
+    },
+    handleAbort(reason: unknown) {
+      if (this.settled) return
+      this.aborted = true
+      this.cleanup()
+      // Error the output stream BEFORE cancelling the source or notifying the
+      // adapter signal, so re-entrant cleanup calling `reader.cancel()` cannot
+      // turn an aborted read into a clean EOF.
+      this.streamController?.error(reason)
+      void this.opened?.reader.cancel(reason)
+      this.abortStreamSignal(reason)
+    },
+  }
+
   return new ReadableStream<Uint8Array>(
     {
+      start(controller) {
+        state.streamController = controller
+        if (signal !== undefined) {
+          state.cleanupAbort = onAbort(signal, (reason) => state.handleAbort(reason))
+        }
+      },
       async pull(controller) {
         let reader: ExactRangeReader | undefined
         try {
-          if (opened === undefined) {
-            const newReader = openExactRange(source, plan.ciphertextSpan.offset, plan.ciphertextSpan.length)
-            opened = { reader: newReader, pieces: createPieceReader(newReader, stride) }
+          streamSignal.throwIfAborted()
+
+          if (state.opened === undefined) {
+            // `cancelOnError: false` lets this stream's catch error the output
+            // stream BEFORE invoking source `cancel()`, so re-entrant cleanup
+            // cannot turn a read failure into a clean EOF.
+            const newReader = openExactRange(
+              source,
+              plan.ciphertextSpan.offset,
+              plan.ciphertextSpan.length,
+              streamSignal,
+              false
+            )
+            state.opened = { reader: newReader, pieces: createPieceReader(newReader, stride) }
           }
-          reader = opened.reader
+          reader = state.opened.reader
 
           const isLastPiece = index === plan.lastChunk
           const pieceLength = isLastPiece ? plan.lastChunkCipherLength : stride
-          const piece = await opened.pieces.readPiece(pieceLength)
+          const piece = await state.opened.pieces.readPiece(pieceLength)
+          streamSignal.throwIfAborted()
 
           // The size-derived layout decides finality, never "last piece of this span".
           const isFinalChunk = index === plan.chunkCount - 1
           const nonce = deriveChunkNonce(keyed.baseNonce, index, isFinalChunk)
           // Decrypt before reading again: `piece` may be a view into a block
           // the source could reuse or overwrite on the next read.
-          let plaintext = await aesGcmDecrypt(keyed.cekKey, nonce, keyed.additionalData, piece)
+          let plaintext = await raceAbort(aesGcmDecrypt(keyed.cekKey, nonce, keyed.additionalData, piece), streamSignal)
+          streamSignal.throwIfAborted()
 
           if (isLastPiece) {
             // Confirms the source has nothing left beyond the planned span,
             // before this final piece's plaintext is ever released.
             const extra = await reader.read()
+            streamSignal.throwIfAborted()
             if (extra !== undefined) {
               throw new InvalidSourceLengthError('Invalid range source: produced extra bytes beyond the planned span.')
             }
@@ -178,15 +247,28 @@ function createRangeStream(
           }
           index++
           if (isLastPiece) {
+            state.cleanup()
             controller.close()
           }
         } catch (cause) {
-          await reader?.cancel(cause)
-          throw cause
+          state.cleanup()
+          if (state.aborted) {
+            void reader?.cancel(streamSignal.reason)
+            return
+          }
+          const error = streamSignal.aborted ? streamSignal.reason : cause
+          // Error the output stream BEFORE cancelling the source or aborting
+          // the adapter signal, so neither re-entrant `reader.cancel()` nor a
+          // hung source `cancel()` can turn a failure into a clean EOF or hang.
+          state.streamController?.error(error)
+          void reader?.cancel(error)
+          state.abortStreamSignal(error)
         }
       },
       cancel(reason) {
-        return opened?.reader.cancel(reason)
+        state.cleanup()
+        state.abortStreamSignal(reason)
+        return state.opened?.reader.cancel(reason)
       },
     },
     { highWaterMark: 0 }
@@ -202,14 +284,16 @@ async function createRangeResult(
   source: Uint8Array | RandomAccessSource,
   range: unknown,
   options: RangeDecryptOptions | undefined,
-  getCekKey: (decoded: DecodedEnvelope) => Promise<CryptoKey>
+  getCekKey: (decoded: DecodedEnvelope, signal: AbortSignal | undefined) => Promise<CryptoKey>
 ): Promise<RangeResult> {
+  const { params, signal } = readRangeOptions(options)
+  signal?.throwIfAborted()
   const randomAccessSource = toRandomAccessSource(source)
-  const params = readParams(options)
 
   // With params, the envelope is never read: `paramsState` hands back the
   // one this package already decoded when it created them.
-  const decoded = params === undefined ? await readEnvelope(randomAccessSource) : paramsState(params).decoded
+  const decoded = params === undefined ? await readEnvelope(randomAccessSource, signal) : paramsState(params).decoded
+  signal?.throwIfAborted()
   if (decoded.protectedHeader.alg !== ALG_CHUNKED_AES_256_GCM_STREAM) {
     throw new UnsupportedSchemeError(
       `Unsupported content algorithm ${decoded.protectedHeader.alg}: range decryption requires alg ${ALG_CHUNKED_AES_256_GCM_STREAM}.`
@@ -225,13 +309,15 @@ async function createRangeResult(
     range
   )
 
-  const cekKey = await getCekKey(decoded)
+  signal?.throwIfAborted()
+  const cekKey = await raceAbort(getCekKey(decoded, signal), signal)
+  signal?.throwIfAborted()
   const additionalData = encStructure(decoded.tag, decoded.protectedHeader.bytes)
   // Copied: retained for every chunk over the life of the stream.
   const baseNonce = new Uint8Array(decoded.protectedHeader.iv)
 
   return {
-    stream: createRangeStream(randomAccessSource, plan, chunkSize, { cekKey, additionalData, baseNonce }),
+    stream: createRangeStream(randomAccessSource, plan, chunkSize, { cekKey, additionalData, baseNonce }, signal),
     rangeLength: plan.rangeLength,
     totalPlaintextLength: plan.totalPlaintextLength,
     // A copy: the stream opens `plan.ciphertextSpan` later, so a caller
@@ -257,6 +343,13 @@ async function createRangeResult(
  * guaranteed to be caught: most fail authentication, but versions that differ
  * only outside the protected header and the chunks read can still decrypt.
  *
+ * Pass `options.signal` to cancel setup (envelope reads and key import) or the
+ * returned `stream`. Aborting rejects setup or errors `stream` with the exact
+ * `signal.reason`, forwards `signal` to `source.openRange` during envelope
+ * setup, mirrors it onto the stream-scoped `AbortSignal` passed to
+ * `source.openRange` for ciphertext reads (which also aborts if `stream` is
+ * cancelled or fails), and cancels any active or late-arriving source stream.
+ *
  * Truncation: a declared `plaintext_length` catches a size mismatch before
  * any fetch. A range that includes the presumed final chunk catches
  * truncation via that chunk's authenticated `last_flag`. A range stopping
@@ -271,7 +364,7 @@ export async function decryptRange(
   options?: RangeDecryptOptions
 ): Promise<RangeResult> {
   assertAes256Key(cek, 'CEK')
-  return createRangeResult(source, range, options, () => importAesGcmKey(cek, 'decrypt', false))
+  return createRangeResult(source, range, options, async () => importAesGcmKey(cek, 'decrypt', false))
 }
 
 /**
@@ -280,10 +373,14 @@ export async function decryptRange(
  *
  * - Tag 96 only: a tag-16 object fails with `NoUsableRecipientError` without
  *   calling `unwrapper`.
- * - `unwrapper` is called once, with copies of every recipient in wire order,
- *   also when `options.params` skips the envelope read; its CEK is validated.
+ * - `unwrapper` is called once, with copies of every recipient in wire order
+ *   (and `options.signal` when provided), also when `options.params` skips
+ *   the envelope read; its CEK is validated.
  * - The range is planned first and the key recovered before the promise
  *   settles, so recipient failures reject it, never the stream.
+ * - When `options.signal` aborts during setup or streaming, setup rejects or
+ *   `stream` errors with the exact `signal.reason`, active or late source
+ *   streams are cancelled, and any late key result is discarded without import.
  */
 export async function decryptRangeWith(
   source: RandomAccessSource | Uint8Array,
@@ -294,8 +391,5 @@ export async function decryptRangeWith(
   if (typeof unwrapper !== 'function') {
     throw new MalformedEnvelopeError(`Invalid unwrapper: expected a function, got ${describeCborType(unwrapper)}.`)
   }
-  return createRangeResult(source, range, options, async (decoded) => {
-    const cek = await recoverCek(decoded, unwrapper)
-    return importAesGcmKey(cek, 'decrypt', false)
-  })
+  return createRangeResult(source, range, options, async (decoded, signal) => recoverCekKey(decoded, unwrapper, signal))
 }

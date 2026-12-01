@@ -2,7 +2,12 @@ import assert from 'assert'
 import { type ChunkedEncryptOptions, decrypt, encrypt, type KeyResolver } from '../src/aes-gcm-stream.ts'
 import { KEY_SIZE, MIN_CHUNK_SIZE } from '../src/constants.ts'
 import { decodeEnvelope } from '../src/cose/decode.ts'
-import { AuthenticationError, InvalidKeyError, KeyResolutionError } from '../src/errors.ts'
+import {
+  AuthenticationError,
+  InvalidCiphertextLengthError,
+  InvalidKeyError,
+  KeyResolutionError,
+} from '../src/errors.ts'
 import { type EnvelopeInfo, parse } from '../src/range/inspect.ts'
 import { deterministicPlaintext } from './aes-gcm-stream-fixtures.ts'
 import { concatBytes } from './cose-fixtures.ts'
@@ -225,18 +230,339 @@ describe('aesGcmStream.decrypt with a KeyResolver', () => {
       await abortDone
       assert.strictEqual(calls, 1)
     })
+
+    it('passes an AbortSignal that stays un-aborted through successful EOF and leaves the returned key untouched', async () => {
+      const cek = testKey(11)
+      const snapshot = new Uint8Array(cek)
+      const plaintext = deterministicPlaintext(CHUNK_SIZE + 50)
+      const encoded = await encryptFull(plaintext, cek)
+
+      let receivedSignal: AbortSignal | undefined
+      let abortEvents = 0
+      const resolver: KeyResolver = (_info, signal) => {
+        receivedSignal = signal
+        assert.ok(signal instanceof AbortSignal)
+        assert.strictEqual(signal.aborted, false)
+        signal.addEventListener('abort', () => {
+          abortEvents++
+        })
+        return cek
+      }
+
+      assert.deepStrictEqual(await decryptBytes(encoded, resolver), plaintext)
+      assert.ok(receivedSignal !== undefined)
+      assert.strictEqual(receivedSignal.aborted, false)
+      assert.strictEqual(abortEvents, 0)
+      assert.deepStrictEqual(cek, snapshot)
+    })
+
+    it('aborts the signal when the readable is cancelled while the resolver is pending', async () => {
+      const cek = testKey(12)
+      const encoded = await encryptFull(deterministicPlaintext(20), cek)
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+
+      let resolveEntered: (() => void) | undefined
+      const entered = new Promise<void>((resolve) => {
+        resolveEntered = resolve
+      })
+      let receivedSignal: AbortSignal | undefined
+      let abortEvents = 0
+      const resolver: KeyResolver = (_info, signal) => {
+        receivedSignal = signal
+        assert.strictEqual(signal.aborted, false)
+        signal.addEventListener('abort', () => {
+          abortEvents++
+        })
+        resolveEntered?.()
+        return new Promise<Uint8Array>(() => {
+          // Stays pending until cancel.
+        })
+      }
+
+      const { writable, readable } = decrypt(resolver)
+      const writer = writable.getWriter()
+      await writer.write(encoded.subarray(0, envelopeLength))
+
+      const reader = readable.getReader()
+      const pending = reader.read()
+      await entered
+
+      const reason = new Error('cancel while resolver pending')
+      await reader.cancel(reason)
+      const readResult = await pending
+
+      assert.deepStrictEqual(readResult, { value: undefined, done: true })
+      assert.ok(receivedSignal !== undefined)
+      assert.strictEqual(receivedSignal.aborted, true)
+      assert.strictEqual(receivedSignal.reason, reason)
+      assert.strictEqual(abortEvents, 1)
+    })
+
+    it('aborts the signal when the readable is cancelled without a reason while the resolver is pending', async () => {
+      const cek = testKey(13)
+      const encoded = await encryptFull(deterministicPlaintext(20), cek)
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+
+      let resolveEntered: (() => void) | undefined
+      const entered = new Promise<void>((resolve) => {
+        resolveEntered = resolve
+      })
+      let receivedSignal: AbortSignal | undefined
+      const resolver: KeyResolver = (_info, signal) => {
+        receivedSignal = signal
+        resolveEntered?.()
+        return new Promise<Uint8Array>(() => {
+          // Stays pending until cancel.
+        })
+      }
+
+      const { writable, readable } = decrypt(resolver)
+      const writer = writable.getWriter()
+      await writer.write(encoded.subarray(0, envelopeLength))
+
+      const reader = readable.getReader()
+      const pending = reader.read()
+      await entered
+
+      await reader.cancel()
+      await pending
+
+      assert.ok(receivedSignal !== undefined)
+      assert.strictEqual(receivedSignal.aborted, true)
+    })
+
+    it('aborts the signal on writable abort and preserves the original stream error when the resolver rejects on abort', async () => {
+      const cek = testKey(14)
+      const encoded = await encryptFull(deterministicPlaintext(20), cek)
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+
+      let resolveEntered: (() => void) | undefined
+      const entered = new Promise<void>((resolve) => {
+        resolveEntered = resolve
+      })
+      let receivedSignal: AbortSignal | undefined
+      let abortEvents = 0
+      const resolver: KeyResolver = (_info, signal) => {
+        receivedSignal = signal
+        assert.strictEqual(signal.aborted, false)
+        return new Promise<Uint8Array>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            abortEvents++
+            reject(new Error('resolver aborted cleanly'))
+          })
+          resolveEntered?.()
+        })
+      }
+
+      const { writable, readable } = decrypt(resolver)
+      const writer = writable.getWriter()
+      await writer.write(encoded.subarray(0, envelopeLength))
+
+      const reader = readable.getReader()
+      const pending = reader.read()
+      await entered
+
+      const reason = new Error('writable abort while resolver pending')
+      const abortDone = writer.abort(reason)
+
+      await assert.rejects(pending, (err) => err === reason)
+      await abortDone
+      assert.ok(receivedSignal !== undefined)
+      assert.strictEqual(receivedSignal.aborted, true)
+      assert.strictEqual(receivedSignal.reason, reason)
+      assert.strictEqual(abortEvents, 1)
+    })
+
+    it('aborts the signal when a stream failure occurs on the writable while the resolver is pending', async () => {
+      const cek = testKey(15)
+      const encoded = await encryptFull(deterministicPlaintext(20), cek, { contentLength: 20 })
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+
+      let resolveEntered: (() => void) | undefined
+      const entered = new Promise<void>((resolve) => {
+        resolveEntered = resolve
+      })
+      let receivedSignal: AbortSignal | undefined
+      let abortEvents = 0
+      const resolver: KeyResolver = (_info, signal) => {
+        receivedSignal = signal
+        signal.addEventListener('abort', () => {
+          abortEvents++
+        })
+        resolveEntered?.()
+        return new Promise<Uint8Array>(() => {
+          // Stays pending until the write fails.
+        })
+      }
+
+      const { writable, readable } = decrypt(resolver)
+      const writer = writable.getWriter()
+      await writer.write(encoded.subarray(0, envelopeLength))
+
+      const reader = readable.getReader()
+      const pending = reader.read()
+      await entered
+
+      // Exceed the declared plaintext_length (20 bytes + 16-byte tag = 36 ciphertext bytes).
+      let writeError: unknown
+      await assert.rejects(writer.write(new Uint8Array(100)), (err) => {
+        writeError = err
+        return err instanceof InvalidCiphertextLengthError
+      })
+      await assert.rejects(pending, (err) => err === writeError)
+      assert.ok(receivedSignal !== undefined)
+      assert.strictEqual(receivedSignal.aborted, true)
+      assert.strictEqual(receivedSignal.reason, writeError)
+      assert.strictEqual(abortEvents, 1)
+    })
+
+    it('leaves a late key returned after readable cancel untouched (not zeroed, not validated, never imported)', async () => {
+      const cek = testKey(16)
+      const encoded = await encryptFull(deterministicPlaintext(20), cek)
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+
+      const lateKey = testKey(0x50)
+      const snapshot = new Uint8Array(lateKey)
+      const touchedProps: Array<string | symbol> = []
+      const instrumentedLateKey = new Proxy(lateKey, {
+        get(target, prop, receiver) {
+          // Promise resolution checks `.then` to detect thenables before returning to FEE.
+          if (prop !== 'then') {
+            touchedProps.push(prop)
+          }
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+
+      let releaseResolver: ((value: Uint8Array) => void) | undefined
+      let resolveEntered: (() => void) | undefined
+      const entered = new Promise<void>((resolve) => {
+        resolveEntered = resolve
+      })
+      const resolver: KeyResolver = () => {
+        resolveEntered?.()
+        return new Promise<Uint8Array>((resolve) => {
+          releaseResolver = resolve
+        })
+      }
+
+      const originalImportKey = globalThis.crypto.subtle.importKey
+      let importCalls = 0
+      globalThis.crypto.subtle.importKey = ((...args: Parameters<SubtleCrypto['importKey']>) => {
+        importCalls++
+        return originalImportKey.apply(globalThis.crypto.subtle, args)
+      }) as SubtleCrypto['importKey']
+
+      try {
+        const { writable, readable } = decrypt(resolver)
+        const writer = writable.getWriter()
+        await writer.write(encoded.subarray(0, envelopeLength))
+
+        const reader = readable.getReader()
+        const pending = reader.read()
+        await entered
+
+        await reader.cancel(new Error('cancel before late key'))
+        await pending
+
+        // Deliver the late key after cancellation and let any follow-up microtasks run.
+        releaseResolver?.(instrumentedLateKey)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+
+        assert.strictEqual(importCalls, 0)
+        assert.deepStrictEqual(touchedProps, [])
+        assert.deepStrictEqual(lateKey, snapshot)
+      } finally {
+        globalThis.crypto.subtle.importKey = originalImportKey
+      }
+    })
+
+    it('leaves a late key returned after writable abort untouched (not zeroed, not validated, never imported)', async () => {
+      const cek = testKey(17)
+      const encoded = await encryptFull(deterministicPlaintext(20), cek)
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+
+      // Wrong length with non-zero bytes: verifies neither validation nor zeroing runs.
+      const lateKey = testKey(0x60).subarray(0, KEY_SIZE - 1)
+      const snapshot = new Uint8Array(lateKey)
+      const touchedProps: Array<string | symbol> = []
+      const instrumentedLateKey = new Proxy(lateKey, {
+        get(target, prop, receiver) {
+          if (prop !== 'then') {
+            touchedProps.push(prop)
+          }
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+
+      let releaseResolver: ((value: Uint8Array) => void) | undefined
+      let resolveEntered: (() => void) | undefined
+      const entered = new Promise<void>((resolve) => {
+        resolveEntered = resolve
+      })
+      const resolver: KeyResolver = () => {
+        resolveEntered?.()
+        return new Promise<Uint8Array>((resolve) => {
+          releaseResolver = resolve
+        })
+      }
+
+      const originalImportKey = globalThis.crypto.subtle.importKey
+      let importCalls = 0
+      globalThis.crypto.subtle.importKey = ((...args: Parameters<SubtleCrypto['importKey']>) => {
+        importCalls++
+        return originalImportKey.apply(globalThis.crypto.subtle, args)
+      }) as SubtleCrypto['importKey']
+
+      try {
+        const { writable, readable } = decrypt(resolver)
+        const writer = writable.getWriter()
+        await writer.write(encoded.subarray(0, envelopeLength))
+
+        const reader = readable.getReader()
+        const pending = reader.read()
+        await entered
+
+        const reason = new Error('abort before late key')
+        const abortDone = writer.abort(reason)
+        await assert.rejects(pending, (err) => err === reason)
+        await abortDone
+
+        releaseResolver?.(instrumentedLateKey)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+
+        assert.strictEqual(importCalls, 0)
+        assert.deepStrictEqual(touchedProps, [])
+        assert.deepStrictEqual(lateKey, snapshot)
+      } finally {
+        globalThis.crypto.subtle.importKey = originalImportKey
+      }
+    })
+
+    it('keeps working with a 1-argument resolver that ignores the signal parameter', async () => {
+      const cek = testKey(18)
+      const plaintext = deterministicPlaintext(64)
+      const encoded = await encryptFull(plaintext, cek)
+      const oneArgResolver: KeyResolver = (info) => {
+        assert.strictEqual(info.scheme, 'chunked')
+        return cek
+      }
+      assert.deepStrictEqual(await decryptBytes(encoded, oneArgResolver), plaintext)
+    })
   })
 })
 
 describe('aesGcmStream.decrypt with a resolver that never settles', () => {
-  it('still ends a pending read when the writable is aborted', async () => {
+  it('still ends a pending read and aborts the signal when the writable is aborted', async () => {
     const cek = testKey(10)
     const encoded = await encryptFull(deterministicPlaintext(100), cek)
     let signalEntered: (() => void) | undefined
     const entered = new Promise<void>((resolve) => {
       signalEntered = resolve
     })
-    const { writable, readable } = decrypt(() => {
+    let receivedSignal: AbortSignal | undefined
+    const { writable, readable } = decrypt((_info, signal) => {
+      receivedSignal = signal
       signalEntered?.()
       return new Promise<Uint8Array>(() => {
         // A KMS call that never answers.
@@ -250,5 +576,8 @@ describe('aesGcmStream.decrypt with a resolver that never settles', () => {
     const reason = new Error('abort while the resolver hangs')
     await writer.abort(reason)
     await assert.rejects(read, (err) => err === reason)
+    assert.ok(receivedSignal !== undefined)
+    assert.strictEqual(receivedSignal.aborted, true)
+    assert.strictEqual(receivedSignal.reason, reason)
   })
 })

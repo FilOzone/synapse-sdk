@@ -6,8 +6,9 @@ import {
   MAX_CHUNK_SIZE,
   MAX_ENCODED_OBJECT_SIZE,
   MIN_CHUNK_SIZE,
+  TAG_SIZE,
 } from '../src/constants.ts'
-import { ALG_A256KW, ENVELOPE_TYPE } from '../src/cose/constants.ts'
+import { ALG_A256KW, ENVELOPE_TYPE, MAX_ENVELOPE_SIZE } from '../src/cose/constants.ts'
 import { EnvelopeError } from '../src/errors.ts'
 // `../src/index.ts` (the root barrel) is the file under test here; every
 // other test file in this package imports source files directly instead.
@@ -22,13 +23,16 @@ const EXPECTED_PUBLIC_CONSTANTS: Record<string, unknown> = {
   MAX_AES_GCM_PLAINTEXT_SIZE,
   MAX_CHUNK_SIZE,
   MAX_ENCODED_OBJECT_SIZE,
+  MAX_ENVELOPE_SIZE,
   MIN_CHUNK_SIZE,
+  TAG_SIZE,
 }
 
 describe('public surface (src/index.ts)', () => {
   it('exposes exactly the allowlisted root runtime exports', () => {
     assert.deepStrictEqual(Object.keys(fee).sort(), [
       'aesGcm',
+      'ciphertextLengthForPlaintext',
       'constants',
       'cose',
       'decrypt',
@@ -60,19 +64,21 @@ describe('public surface (src/index.ts)', () => {
     }
     const object = concatBytes(...encoded)
 
-    const info = await fee.parse(object)
+    const parseOptions: fee.ParseOptions = { signal: new AbortController().signal }
+    const info = await fee.parse(object, parseOptions)
     assert.strictEqual(info.scheme, 'chunked')
     if (info.scheme !== 'chunked') return
     const range = { offset: MIN_CHUNK_SIZE - 10, length: 20 } // crosses the first chunk boundary
     const expected = plaintext.subarray(range.offset, range.offset + range.length)
 
-    const direct = await fee.decryptRange(object, cek, range, { params: info.params })
+    const directOptions: fee.RangeDecryptOptions = { params: info.params, signal: new AbortController().signal }
+    const direct = await fee.decryptRange(object, cek, range, directOptions)
     const directBytes: Uint8Array[] = []
     for await (const chunk of direct.stream) directBytes.push(chunk)
     assert.deepStrictEqual(concatBytes(...directBytes), expected)
 
     const unwrapper = await fee.recipients.createA256KWUnwrapper([{ kek }])
-    const viaRecipient = await fee.decryptRangeWith(object, unwrapper, range)
+    const viaRecipient = await fee.decryptRangeWith(object, unwrapper, range, { signal: new AbortController().signal })
     const recipientBytes: Uint8Array[] = []
     for await (const chunk of viaRecipient.stream) recipientBytes.push(chunk)
     assert.deepStrictEqual(concatBytes(...recipientBytes), expected)
@@ -105,10 +111,11 @@ describe('public surface (src/index.ts)', () => {
         controller.close()
       },
     })
+    const options: fee.DecryptOptions = { signal: new AbortController().signal }
     const chunks: Uint8Array[] = []
     for await (const chunk of source
       .pipeThrough(fee.encrypt({ cek, chunkSize: MIN_CHUNK_SIZE }))
-      .pipeThrough(fee.decrypt(cek))) {
+      .pipeThrough(fee.decrypt(cek, options))) {
       chunks.push(chunk)
     }
     assert.deepStrictEqual(concatBytes(...chunks), plaintext)
@@ -125,10 +132,11 @@ describe('public surface (src/index.ts)', () => {
       },
     })
     const unwrapper = await fee.recipients.createA256KWUnwrapper([{ kek }])
+    const options: fee.DecryptOptions = { signal: new AbortController().signal }
     const chunks: Uint8Array[] = []
     for await (const chunk of source
       .pipeThrough(fee.encrypt({ cek, chunkSize: MIN_CHUNK_SIZE, recipients: [{ alg: ALG_A256KW, kek }] }))
-      .pipeThrough(fee.decryptWith(unwrapper))) {
+      .pipeThrough(fee.decryptWith(unwrapper, options))) {
       chunks.push(chunk)
     }
     assert.deepStrictEqual(concatBytes(...chunks), plaintext)
@@ -161,6 +169,7 @@ describe('public surface (src/index.ts)', () => {
       'CriticalHeaderError',
       'CryptoOperationError',
       'EnvelopeError',
+      'ExcessCiphertextError',
       'InvalidChunkSizeError',
       'InvalidCiphertextLengthError',
       'InvalidKeyError',
@@ -174,6 +183,7 @@ describe('public surface (src/index.ts)', () => {
       'NoUsableRecipientError',
       'RecipientAttemptLimitError',
       'RecipientUnwrapError',
+      'TruncatedCiphertextError',
       'UnsupportedSchemeError',
     ])
     assert.strictEqual('hasErrorName' in errors, false)
@@ -183,5 +193,78 @@ describe('public surface (src/index.ts)', () => {
       const ctor = value as new (...args: never[]) => unknown
       assert.ok(ctor === EnvelopeError || ctor.prototype instanceof EnvelopeError, `${name} must extend EnvelopeError`)
     }
+
+    const truncated = new fee.errors.TruncatedCiphertextError('short')
+    assert.ok(truncated instanceof fee.errors.TruncatedCiphertextError)
+    assert.ok(truncated instanceof fee.errors.InvalidCiphertextLengthError)
+    assert.strictEqual(truncated instanceof fee.errors.ExcessCiphertextError, false)
+    assert.strictEqual(truncated.name, 'TruncatedCiphertextError')
+
+    const excess = new fee.errors.ExcessCiphertextError('long')
+    assert.ok(excess instanceof fee.errors.ExcessCiphertextError)
+    assert.ok(excess instanceof fee.errors.InvalidCiphertextLengthError)
+    assert.strictEqual(excess instanceof fee.errors.TruncatedCiphertextError, false)
+    assert.strictEqual(excess.name, 'ExcessCiphertextError')
+  })
+
+  describe('size preflight helpers (root public API)', () => {
+    function maxPlaintextForCiphertextBudget(budget: number, chunkSize: number): number {
+      const stride = chunkSize + fee.constants.TAG_SIZE
+      const fullChunks = Math.floor(budget / stride)
+      const remainder = budget % stride
+      assert.ok(remainder > fee.constants.TAG_SIZE, 'test requires a partial final chunk so +1 byte stays in the chunk')
+      return fullChunks * chunkSize + (remainder - fee.constants.TAG_SIZE)
+    }
+
+    it('computes detached ciphertext length for empty input and chunk boundaries', () => {
+      const chunkSize = fee.constants.DEFAULT_CHUNK_SIZE
+      const tagSize = fee.constants.TAG_SIZE
+
+      // Empty plaintext still produces one final chunk carrying only its tag.
+      assert.strictEqual(fee.ciphertextLengthForPlaintext(0, chunkSize), tagSize)
+      assert.strictEqual(fee.ciphertextLengthForPlaintext(0, fee.constants.MIN_CHUNK_SIZE), tagSize)
+
+      // Chunk boundaries: one tag per chunk, no trailing empty chunk at exact multiples.
+      assert.strictEqual(fee.ciphertextLengthForPlaintext(1, chunkSize), 1 + tagSize)
+      assert.strictEqual(fee.ciphertextLengthForPlaintext(chunkSize - 1, chunkSize), chunkSize - 1 + tagSize)
+      assert.strictEqual(fee.ciphertextLengthForPlaintext(chunkSize, chunkSize), chunkSize + tagSize)
+      assert.strictEqual(fee.ciphertextLengthForPlaintext(chunkSize + 1, chunkSize), chunkSize + 1 + 2 * tagSize)
+      assert.strictEqual(fee.ciphertextLengthForPlaintext(chunkSize * 2, chunkSize), chunkSize * 2 + 2 * tagSize)
+      assert.strictEqual(
+        fee.ciphertextLengthForPlaintext(chunkSize * 2 + 1, chunkSize),
+        chunkSize * 2 + 1 + 3 * tagSize
+      )
+    })
+
+    it('accepts detached ciphertext at MAX_ENCODED_OBJECT_SIZE and throws 1 byte over', () => {
+      const chunkSize = fee.constants.DEFAULT_CHUNK_SIZE
+      const maxPlaintext = maxPlaintextForCiphertextBudget(fee.constants.MAX_ENCODED_OBJECT_SIZE, chunkSize)
+
+      assert.strictEqual(
+        fee.ciphertextLengthForPlaintext(maxPlaintext, chunkSize),
+        fee.constants.MAX_ENCODED_OBJECT_SIZE
+      )
+      assert.throws(
+        () => fee.ciphertextLengthForPlaintext(maxPlaintext + 1, chunkSize),
+        fee.errors.InvalidPlaintextLengthError
+      )
+    })
+
+    it('checks full-object totals with MAX_ENVELOPE_SIZE and exact envelope lengths at and 1 byte over MAX_ENCODED_OBJECT_SIZE', () => {
+      const chunkSize = fee.constants.DEFAULT_CHUNK_SIZE
+
+      for (const envelopeLength of [fee.constants.MAX_ENVELOPE_SIZE, 100]) {
+        const budget = fee.constants.MAX_ENCODED_OBJECT_SIZE - envelopeLength
+        const maxPlaintext = maxPlaintextForCiphertextBudget(budget, chunkSize)
+
+        const totalAtLimit = envelopeLength + fee.ciphertextLengthForPlaintext(maxPlaintext, chunkSize)
+        assert.strictEqual(totalAtLimit, fee.constants.MAX_ENCODED_OBJECT_SIZE)
+        assert.strictEqual(totalAtLimit <= fee.constants.MAX_ENCODED_OBJECT_SIZE, true)
+
+        const totalOneOver = envelopeLength + fee.ciphertextLengthForPlaintext(maxPlaintext + 1, chunkSize)
+        assert.strictEqual(totalOneOver, fee.constants.MAX_ENCODED_OBJECT_SIZE + 1)
+        assert.strictEqual(totalOneOver <= fee.constants.MAX_ENCODED_OBJECT_SIZE, false)
+      }
+    })
   })
 })

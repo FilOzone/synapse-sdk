@@ -1,6 +1,12 @@
 import assert from 'assert'
 import { TAG_SIZE } from '../src/constants.ts'
-import { InvalidCiphertextLengthError, InvalidRangeError, InvalidSourceLengthError } from '../src/errors.ts'
+import {
+  ExcessCiphertextError,
+  InvalidCiphertextLengthError,
+  InvalidRangeError,
+  InvalidSourceLengthError,
+  TruncatedCiphertextError,
+} from '../src/errors.ts'
 import { type ChunkedRangeLayoutInput, planRange, type RangePlan } from '../src/range/plan.ts'
 
 const HEADER_LENGTH = 200
@@ -407,25 +413,119 @@ describe('planRange', () => {
       })
     }
 
-    it('rejects sourceSize < headerLength', () => {
+    it('rejects sourceSize < headerLength even when plaintextLength is declared', () => {
       assert.throws(
         () => planRange({ sourceSize: 100, headerLength: 200, chunkSize: CHUNK_SIZE }, { offset: 0 }),
         InvalidSourceLengthError
       )
+      assert.throws(
+        () =>
+          planRange({ sourceSize: 100, headerLength: 200, chunkSize: CHUNK_SIZE, plaintextLength: 100 }, { offset: 0 }),
+        InvalidSourceLengthError
+      )
     })
 
-    it('rejects an impossible ciphertext length (remainder below the tag size)', () => {
+    it('rejects an impossible ciphertext length (remainder below the tag size) without plaintextLength as InvalidCiphertextLengthError', () => {
       const layout: ChunkedRangeLayoutInput = {
         sourceSize: HEADER_LENGTH + STRIDE + 5,
         headerLength: HEADER_LENGTH,
         chunkSize: CHUNK_SIZE,
       }
-      assert.throws(() => planRange(layout, { offset: 0 }), InvalidCiphertextLengthError)
+      assert.throws(
+        () => planRange(layout, { offset: 0 }),
+        (error: unknown) =>
+          error instanceof InvalidCiphertextLengthError &&
+          !(error instanceof TruncatedCiphertextError) &&
+          !(error instanceof ExcessCiphertextError)
+      )
     })
 
-    it('rejects a plaintextLength that disagrees with the derived layout', () => {
-      const layout: ChunkedRangeLayoutInput = { ...LAYOUT_A, plaintextLength: TOTAL_A - 1 }
-      assert.throws(() => planRange(layout, { offset: 0 }), InvalidCiphertextLengthError)
+    it('rejects a source size smaller than declared plaintextLength with TruncatedCiphertextError', () => {
+      const isTruncated = (error: unknown) =>
+        error instanceof TruncatedCiphertextError &&
+        error instanceof InvalidCiphertextLengthError &&
+        !(error instanceof ExcessCiphertextError)
+
+      // Valid chunk shape, short by 1 byte or by a whole chunk
+      assert.throws(() => planRange({ ...LAYOUT_A, plaintextLength: TOTAL_A + 1 }, { offset: 0 }), isTruncated)
+      assert.throws(
+        () =>
+          planRange(
+            {
+              sourceSize: HEADER_LENGTH + STRIDE,
+              headerLength: HEADER_LENGTH,
+              chunkSize: CHUNK_SIZE,
+              plaintextLength: TOTAL_A,
+            },
+            { offset: 0 }
+          ),
+        isTruncated
+      )
+      // Impossible chunk shapes (zero ciphertext, incomplete tag, bare tag) are not masked by chunkLayout
+      for (const shortCipherLen of [0, 5, STRIDE + 5, STRIDE + TAG_SIZE]) {
+        assert.throws(
+          () =>
+            planRange(
+              {
+                sourceSize: HEADER_LENGTH + shortCipherLen,
+                headerLength: HEADER_LENGTH,
+                chunkSize: CHUNK_SIZE,
+                plaintextLength: TOTAL_A,
+              },
+              { offset: 0 }
+            ),
+          isTruncated,
+          `shortCipherLen=${shortCipherLen}`
+        )
+      }
+    })
+
+    it('rejects a source size larger than declared plaintextLength with ExcessCiphertextError', () => {
+      const isExcess = (error: unknown) =>
+        error instanceof ExcessCiphertextError &&
+        error instanceof InvalidCiphertextLengthError &&
+        !(error instanceof TruncatedCiphertextError)
+
+      // Valid chunk shape, 1 byte over or whole chunk over
+      assert.throws(() => planRange({ ...LAYOUT_A, plaintextLength: TOTAL_A - 1 }, { offset: 0 }), isExcess)
+      assert.throws(() => planRange({ ...LAYOUT_B, plaintextLength: CHUNK_SIZE }, { offset: 0 }), isExcess)
+      // Impossible chunk shapes (incomplete tag, bare tag after full chunk) are not masked by chunkLayout
+      for (const extraBytes of [1, 5, TAG_SIZE]) {
+        assert.throws(
+          () =>
+            planRange(
+              {
+                sourceSize: HEADER_LENGTH + STRIDE + extraBytes,
+                headerLength: HEADER_LENGTH,
+                chunkSize: CHUNK_SIZE,
+                plaintextLength: CHUNK_SIZE,
+              },
+              { offset: 0 }
+            ),
+          isExcess,
+          `extraBytes=${extraBytes}`
+        )
+      }
+    })
+
+    it('rejects a declared plaintextLength implying more than 64 GiB total with InvalidCiphertextLengthError', () => {
+      // At chunk size 4096 and headerLength 83, 68_452_085_693 puts total at 2^36; +1 is one over.
+      assert.throws(
+        () =>
+          planRange(
+            {
+              sourceSize: 83 + STRIDE,
+              headerLength: 83,
+              chunkSize: CHUNK_SIZE,
+              plaintextLength: 68_452_085_694,
+            },
+            { offset: 0 }
+          ),
+        (error: unknown) =>
+          error instanceof InvalidCiphertextLengthError &&
+          !(error instanceof TruncatedCiphertextError) &&
+          !(error instanceof ExcessCiphertextError)
+      )
     })
   })
 

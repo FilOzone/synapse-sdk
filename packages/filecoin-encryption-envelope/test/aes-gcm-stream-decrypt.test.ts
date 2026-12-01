@@ -7,9 +7,11 @@ import { decodeEnvelope } from '../src/cose/decode.ts'
 import { encStructure } from '../src/cose/enc-structure.ts'
 import {
   AuthenticationError,
+  ExcessCiphertextError,
   InvalidCiphertextLengthError,
   InvalidKeyError,
   MalformedEnvelopeError,
+  TruncatedCiphertextError,
   UnsupportedSchemeError,
 } from '../src/errors.ts'
 import { FIXED_CEK, fixedBaseNonceRandomValues, withRandomValues } from './aes-gcm-fixtures.ts'
@@ -216,6 +218,7 @@ describe('aesGcmStream.decrypt', () => {
 
       const { chunks, error } = await decryptUntilFailure(droppedFinalChunk)
       assert.strictEqual(chunks.length, 0)
+      assert.ok(error instanceof TruncatedCiphertextError)
       assert.ok(error instanceof InvalidCiphertextLengthError)
     })
   })
@@ -290,13 +293,19 @@ describe('aesGcmStream.decrypt', () => {
       await assert.rejects(decryptBytes(dropped), AuthenticationError)
     })
 
-    it('rejects truncation leaving fewer than 16 trailing bytes with InvalidCiphertextLengthError', async () => {
+    it('rejects truncation leaving fewer than 16 trailing bytes with InvalidCiphertextLengthError when no plaintext_length is declared', async () => {
       const plaintext = deterministicPlaintext(CHUNK_SIZE * 2)
       const encoded = await encryptFull(plaintext)
       const decodedEnvelope = decodeEnvelope(encoded)
       const stride = CHUNK_SIZE + TAG_SIZE
       const truncated = encoded.subarray(0, decodedEnvelope.envelopeLength + stride + 10)
-      await assert.rejects(decryptBytes(truncated), InvalidCiphertextLengthError)
+      await assert.rejects(
+        decryptBytes(truncated),
+        (error: unknown) =>
+          error instanceof InvalidCiphertextLengthError &&
+          !(error instanceof TruncatedCiphertextError) &&
+          !(error instanceof ExcessCiphertextError)
+      )
     })
 
     it('rejects appended trailing bytes with AuthenticationError', async () => {
@@ -321,52 +330,116 @@ describe('aesGcmStream.decrypt', () => {
       }
     })
 
-    it('rejects zero ciphertext bytes after the envelope with InvalidCiphertextLengthError', async () => {
+    it('rejects zero ciphertext bytes after the envelope with InvalidCiphertextLengthError when no plaintext_length is declared', async () => {
       const encoded = await encryptFull(deterministicPlaintext(0))
       const decodedEnvelope = decodeEnvelope(encoded)
       const envelopeOnly = encoded.subarray(0, decodedEnvelope.envelopeLength)
-      await assert.rejects(decryptBytes(envelopeOnly), InvalidCiphertextLengthError)
+      await assert.rejects(
+        decryptBytes(envelopeOnly),
+        (error: unknown) =>
+          error instanceof InvalidCiphertextLengthError &&
+          !(error instanceof TruncatedCiphertextError) &&
+          !(error instanceof ExcessCiphertextError)
+      )
     })
 
-    it('rejects received bytes exceeding what the declared plaintext_length allows, immediately on write', async () => {
+    it('rejects received bytes exceeding what the declared plaintext_length allows, immediately on write, with ExcessCiphertextError', async () => {
       const encoded = await encryptFull(deterministicPlaintext(100), { contentLength: 100 })
       const withExtra = concatBytes(
         encoded,
         Uint8Array.from({ length: 50 }, () => 0xaa)
       )
-      const { writable } = decrypt(new Uint8Array(FIXED_CEK))
+      const { writable, readable } = decrypt(new Uint8Array(FIXED_CEK))
       const writer = writable.getWriter()
-      await assert.rejects(writer.write(withExtra), InvalidCiphertextLengthError)
+      const isExcess = (error: unknown) =>
+        error instanceof ExcessCiphertextError &&
+        error instanceof InvalidCiphertextLengthError &&
+        !(error instanceof TruncatedCiphertextError)
+      await assert.rejects(writer.write(withExtra), isExcess)
+      await assert.rejects(readAllChunks(readable), isExcess)
     })
 
-    it('rejects an overrun on a later write, after the envelope was already parsed', async () => {
+    it('rejects a 1-byte overrun on a later write, after the envelope and valid ciphertext were already written, with ExcessCiphertextError', async () => {
       // Distinct from the "immediately on write" case above: there, the
       // whole envelope, ciphertext, and overrun arrive in one write() call,
       // so the overrun is only ever caught by the check made right after
       // computing expectedTotal for the first time. Splitting the envelope
-      // into its own write() call exercises the *separate* check that runs
-      // on every write() using the already-computed expectedTotal.
+      // and ciphertext into separate write() calls exercises the check that
+      // runs on every write() using the already-computed expectedTotal.
       const encoded = await encryptFull(deterministicPlaintext(100), { contentLength: 100 })
       const decodedEnvelope = decodeEnvelope(encoded)
       const envelopeBytes = encoded.subarray(0, decodedEnvelope.envelopeLength)
-      const rest = encoded.subarray(decodedEnvelope.envelopeLength)
-      const withExtra = concatBytes(
-        rest,
-        Uint8Array.from({ length: 50 }, () => 0xaa)
-      )
-      const { writable } = decrypt(new Uint8Array(FIXED_CEK))
-      const writer = writable.getWriter()
-      await writer.write(envelopeBytes)
-      await assert.rejects(writer.write(withExtra), InvalidCiphertextLengthError)
+      const ciphertext = encoded.subarray(decodedEnvelope.envelopeLength)
+      const isExcess = (error: unknown) =>
+        error instanceof ExcessCiphertextError &&
+        error instanceof InvalidCiphertextLengthError &&
+        !(error instanceof TruncatedCiphertextError)
+
+      const firstSplit = decrypt(new Uint8Array(FIXED_CEK))
+      const firstWriter = firstSplit.writable.getWriter()
+      await firstWriter.write(envelopeBytes)
+      await assert.rejects(firstWriter.write(concatBytes(ciphertext, Uint8Array.from([0xaa]))), isExcess)
+      await assert.rejects(readAllChunks(firstSplit.readable), isExcess)
+
+      const secondSplit = decrypt(new Uint8Array(FIXED_CEK))
+      const secondWriter = secondSplit.writable.getWriter()
+      await secondWriter.write(envelopeBytes)
+      await secondWriter.write(ciphertext)
+      await assert.rejects(secondWriter.write(Uint8Array.from([0xaa])), isExcess)
+      await assert.rejects(readAllChunks(secondSplit.readable), isExcess)
     })
 
-    it('rejects when the declared plaintext_length is larger than what arrives, at EOF', async () => {
+    it('rejects EOF with a missing chunk against a declared plaintext_length with TruncatedCiphertextError', async () => {
       const plaintext = deterministicPlaintext(CHUNK_SIZE + 50)
       const encoded = await encryptFull(plaintext, { contentLength: CHUNK_SIZE + 50 })
       const decodedEnvelope = decodeEnvelope(encoded)
       const stride = CHUNK_SIZE + TAG_SIZE
       const truncated = encoded.subarray(0, decodedEnvelope.envelopeLength + stride)
-      await assert.rejects(decryptBytes(truncated), InvalidCiphertextLengthError)
+      await assert.rejects(
+        decryptBytes(truncated),
+        (error: unknown) =>
+          error instanceof TruncatedCiphertextError &&
+          error instanceof InvalidCiphertextLengthError &&
+          !(error instanceof ExcessCiphertextError)
+      )
+    })
+
+    it('rejects EOF with missing bytes inside the final chunk against a declared plaintext_length with TruncatedCiphertextError', async () => {
+      const encoded = await encryptFull(deterministicPlaintext(100), { contentLength: 100 })
+      const truncated = encoded.subarray(0, encoded.length - 1)
+      await assert.rejects(
+        decryptBytes(truncated),
+        (error: unknown) =>
+          error instanceof TruncatedCiphertextError &&
+          error instanceof InvalidCiphertextLengthError &&
+          !(error instanceof ExcessCiphertextError)
+      )
+    })
+
+    it('rejects EOF with an incomplete tag, bare tag, or zero ciphertext bytes against a declared plaintext_length with TruncatedCiphertextError', async () => {
+      const isTruncated = (error: unknown) =>
+        error instanceof TruncatedCiphertextError &&
+        error instanceof InvalidCiphertextLengthError &&
+        !(error instanceof ExcessCiphertextError)
+
+      // Single-chunk object: zero ciphertext bytes, incomplete tag (< 16 bytes)
+      const single = await encryptFull(deterministicPlaintext(100), { contentLength: 100 })
+      const singleHeaderLen = decodeEnvelope(single).envelopeLength
+      await assert.rejects(decryptBytes(single.subarray(0, singleHeaderLen)), isTruncated)
+      await assert.rejects(decryptBytes(single.subarray(0, singleHeaderLen + TAG_SIZE - 1)), isTruncated)
+
+      // Empty declared object: zero ciphertext bytes or incomplete tag
+      const empty = await encryptFull(deterministicPlaintext(0), { contentLength: 0 })
+      const emptyHeaderLen = decodeEnvelope(empty).envelopeLength
+      await assert.rejects(decryptBytes(empty.subarray(0, emptyHeaderLen)), isTruncated)
+      await assert.rejects(decryptBytes(empty.subarray(0, emptyHeaderLen + 10)), isTruncated)
+
+      // Multi-chunk object: incomplete tag or bare 16-byte tag after chunk 0
+      const multi = await encryptFull(deterministicPlaintext(CHUNK_SIZE + 50), { contentLength: CHUNK_SIZE + 50 })
+      const multiHeaderLen = decodeEnvelope(multi).envelopeLength
+      const stride = CHUNK_SIZE + TAG_SIZE
+      await assert.rejects(decryptBytes(multi.subarray(0, multiHeaderLen + stride + 10)), isTruncated)
+      await assert.rejects(decryptBytes(multi.subarray(0, multiHeaderLen + stride + TAG_SIZE)), isTruncated)
     })
 
     it('rejects a scheme-1 (whole-object AES-GCM) object with UnsupportedSchemeError', async () => {
@@ -692,6 +765,12 @@ describe('aesGcmStream.decrypt declared total', () => {
 
     const over = decrypt(new Uint8Array(FIXED_CEK))
     const overWrite = over.writable.getWriter().write(rewritePlaintextLength(envelope, atLimit, atLimit + 1))
-    await assert.rejects(overWrite, InvalidCiphertextLengthError)
+    await assert.rejects(
+      overWrite,
+      (error: unknown) =>
+        error instanceof InvalidCiphertextLengthError &&
+        !(error instanceof TruncatedCiphertextError) &&
+        !(error instanceof ExcessCiphertextError)
+    )
   })
 })

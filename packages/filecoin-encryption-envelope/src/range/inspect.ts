@@ -18,8 +18,9 @@
  */
 import { ALG_AES_256_GCM } from '../constants.ts'
 import type { DecodedEnvelope } from '../cose/decode.ts'
-import type { AppMetadata } from '../cose/headers.ts'
+import { type AppMetadata, describeCborType } from '../cose/headers.ts'
 import { MalformedEnvelopeError } from '../errors.ts'
+import { assertOptionalAbortSignal } from '../internal/abort.ts'
 import { toRecipientInfo } from '../recipients/info.ts'
 import type { RecipientInfo } from '../recipients/types.ts'
 import { type RandomAccessSource, readEnvelope, toRandomAccessSource } from './source.ts'
@@ -107,14 +108,34 @@ export function toEnvelopeInfo(decoded: DecodedEnvelope): EnvelopeInfo {
   return { ...base, scheme: 'chunked', params: createChunkedParams(decoded) }
 }
 
+/** Options for {@link parse}. */
+export interface ParseOptions {
+  /** Optional cancellation signal covering the envelope read. */
+  signal?: AbortSignal
+}
+
+function readParseOptions(options: ParseOptions | undefined): AbortSignal | undefined {
+  if (options === undefined) return undefined
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new MalformedEnvelopeError(`Invalid parse options: expected an object, got ${describeCborType(options)}.`)
+  }
+  const { signal } = options
+  assertOptionalAbortSignal(signal)
+  return signal
+}
+
 /**
  * Inspect an encoded FEE object without a key: scheme, content type,
  * application metadata, and recipients. Unauthenticated -- see above.
  *
  * Reads only as much of `source` as it takes to find the envelope boundary
- * (see `readEnvelope`), never the detached ciphertext.
+ * (see `readEnvelope`), never the detached ciphertext. Pass `options.signal`
+ * to cancel envelope reads (forwarding `signal` to `source.openRange`).
  */
-export async function parse(source: Uint8Array | RandomAccessSource): Promise<EnvelopeInfo> {
-  const decoded = await readEnvelope(toRandomAccessSource(source))
+export async function parse(source: Uint8Array | RandomAccessSource, options?: ParseOptions): Promise<EnvelopeInfo> {
+  const signal = readParseOptions(options)
+  signal?.throwIfAborted()
+  const decoded = await readEnvelope(toRandomAccessSource(source), signal)
+  signal?.throwIfAborted()
   return toEnvelopeInfo(decoded)
 }

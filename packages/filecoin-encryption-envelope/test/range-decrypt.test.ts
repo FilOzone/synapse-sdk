@@ -5,11 +5,13 @@ import { KEY_SIZE, MIN_CHUNK_SIZE, TAG_SIZE } from '../src/constants.ts'
 import { decodeEnvelope } from '../src/cose/decode.ts'
 import {
   AuthenticationError,
+  ExcessCiphertextError,
   InvalidCiphertextLengthError,
   InvalidKeyError,
   InvalidRangeError,
   InvalidSourceLengthError,
   MalformedEnvelopeError,
+  TruncatedCiphertextError,
   UnsupportedSchemeError,
 } from '../src/errors.ts'
 import { decryptRange } from '../src/range/decrypt.ts'
@@ -419,15 +421,40 @@ describe('decryptRange', () => {
       await assert.rejects(readAllChunks(result.stream), AuthenticationError)
     })
 
-    it('rejects a truncated source with plaintext_length before opening any ciphertext span', async () => {
+    it('rejects a truncated source with plaintext_length as TruncatedCiphertextError before opening any ciphertext span', async () => {
       const plaintext = deterministicPlaintext(CHUNK_SIZE * 3)
       const encoded = await encryptChunkedFull(plaintext, { contentLength: plaintext.length })
       const envelopeLength = decodeEnvelope(encoded).envelopeLength
-      const truncated = encoded.subarray(0, envelopeLength + STRIDE * 2)
-      const { source, calls } = recordingSource(truncated)
-      await assert.rejects(decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 }), InvalidCiphertextLengthError)
-      const bytesRequested = calls.reduce((sum, call) => sum + call.length, 0)
-      assert.ok(bytesRequested < envelopeLength + CHUNK_SIZE, 'must not have opened a ciphertext span')
+      const isTruncated = (error: unknown) =>
+        error instanceof TruncatedCiphertextError &&
+        error instanceof InvalidCiphertextLengthError &&
+        !(error instanceof ExcessCiphertextError)
+
+      for (const cutLength of [envelopeLength, envelopeLength + 10, envelopeLength + STRIDE * 2]) {
+        const truncated = encoded.subarray(0, cutLength)
+        const { source, calls } = recordingSource(truncated)
+        await assert.rejects(decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 }), isTruncated)
+        const bytesRequested = calls.reduce((sum, call) => sum + call.length, 0)
+        assert.ok(bytesRequested < envelopeLength + CHUNK_SIZE, 'must not have opened a ciphertext span')
+      }
+    })
+
+    it('rejects an oversized source with plaintext_length as ExcessCiphertextError before opening any ciphertext span', async () => {
+      const plaintext = deterministicPlaintext(CHUNK_SIZE * 2)
+      const encoded = await encryptChunkedFull(plaintext, { contentLength: plaintext.length })
+      const envelopeLength = decodeEnvelope(encoded).envelopeLength
+      const isExcess = (error: unknown) =>
+        error instanceof ExcessCiphertextError &&
+        error instanceof InvalidCiphertextLengthError &&
+        !(error instanceof TruncatedCiphertextError)
+
+      for (const extra of [1, 10, 100]) {
+        const oversized = concatBytes(encoded, new Uint8Array(extra))
+        const { source, calls } = recordingSource(oversized)
+        await assert.rejects(decryptRange(source, new Uint8Array(FIXED_CEK), { offset: 0 }), isExcess)
+        const bytesRequested = calls.reduce((sum, call) => sum + call.length, 0)
+        assert.ok(bytesRequested < envelopeLength + CHUNK_SIZE, 'must not have opened a ciphertext span')
+      }
     })
   })
 
