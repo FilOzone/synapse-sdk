@@ -150,7 +150,8 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "group:agent-memory does not reach this piece (group super-secret)"
+        "code": "not-covered",
+        "reason": "The claim node does not reach this piece"
       }
     },
     {
@@ -168,6 +169,7 @@
       "expect": {
         "result": "refused",
         "step": "link",
+        "code": "widens",
         "reason": "Link 2 exceeds link 1's maxDepth"
       }
     },
@@ -204,7 +206,8 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "group:admin/finance does not reach this piece (group admin/legal)"
+        "code": "not-covered",
+        "reason": "The claim node does not reach this piece"
       }
     },
     {
@@ -221,7 +224,8 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "group:admin/finance does not reach this piece (group (none))"
+        "code": "not-covered",
+        "reason": "The claim node does not reach this piece"
       }
     },
     {
@@ -239,7 +243,8 @@
       "expect": {
         "result": "refused",
         "step": "link",
-        "reason": "Link 2 widens group:admin to groupKey"
+        "code": "widens",
+        "reason": "Link 2 widens link 1's node"
       }
     },
     {
@@ -257,6 +262,7 @@
       "expect": {
         "result": "refused",
         "step": "link",
+        "code": "wrong-signer",
         "reason": "Link 2 is not signed by link 1's bearer"
       }
     },
@@ -275,6 +281,7 @@
       "expect": {
         "result": "refused",
         "step": "request",
+        "code": "piece-mismatch",
         "reason": "The request names another piece"
       }
     },
@@ -293,6 +300,7 @@
       "expect": {
         "result": "refused",
         "step": "request",
+        "code": "expired",
         "reason": "The request has expired, or is valid for too long"
       }
     },
@@ -329,6 +337,7 @@
       "expect": {
         "result": "refused",
         "step": "root",
+        "code": "expired",
         "reason": "The chain expired at 2026-10-25T00:00:00.000Z"
       }
     },
@@ -347,6 +356,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "A chain is an array of 1 to 8 links"
       }
     },
@@ -383,7 +393,8 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "piece:0x9f3c41d2e07b6a58c1f20e4d7b93a6c5 does not reach this piece (group super-secret)"
+        "code": "not-covered",
+        "reason": "The claim node does not reach this piece"
       }
     },
     {
@@ -419,7 +430,8 @@
       "expect": {
         "result": "refused",
         "step": "link",
-        "reason": "Link 1 widens group:agent-memory to piece:0x9f3c41d2e07b6a58c1f20e4d7b93a6c5"
+        "code": "widens",
+        "reason": "Link 1 widens link 0's node"
       }
     },
     {
@@ -437,6 +449,7 @@
       "expect": {
         "result": "refused",
         "step": "root",
+        "code": "wrong-signer",
         "reason": "The root is not signed by the owner"
       }
     },
@@ -455,6 +468,7 @@
       "expect": {
         "result": "refused",
         "step": "root",
+        "code": "wrong-signer",
         "reason": "The root is not signed by the owner"
       }
     },
@@ -473,6 +487,7 @@
       "expect": {
         "result": "refused",
         "step": "root",
+        "code": "wrong-signer",
         "reason": "The root is not signed by the owner"
       }
     },
@@ -509,6 +524,7 @@
       "expect": {
         "result": "refused",
         "step": "root",
+        "code": "wrong-signer",
         "reason": "The root is not signed by the owner"
       }
     },
@@ -527,6 +543,7 @@
       "expect": {
         "result": "refused",
         "step": "request",
+        "code": "wrong-signer",
         "reason": "The request is not signed by the final bearer"
       }
     },
@@ -545,6 +562,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a presentation: the bytes are not canonical CBOR"
       }
     },
@@ -563,6 +581,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a presentation: the bytes are not canonical CBOR"
       }
     },
@@ -581,6 +600,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a presentation: the bytes are not canonical CBOR"
       }
     },
@@ -599,6 +619,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a presentation: the bytes are not canonical CBOR"
       }
     },
@@ -617,6 +638,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a presentation: the bytes are not canonical CBOR"
       }
     },
@@ -635,6 +657,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a presentation: the bytes are not canonical CBOR"
       }
     },
@@ -653,6 +676,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a presentation: the bytes are not canonical CBOR"
       }
     },
@@ -671,7 +695,8 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "The request has an unknown field 3"
+        "code": "malformed",
+        "reason": "The request has an unknown field"
       }
     },
     {
@@ -689,7 +714,8 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "Link 1 has an unknown field 12"
+        "code": "malformed",
+        "reason": "Link 1 has an unknown field"
       }
     },
     {
@@ -707,7 +733,8 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "Link 1 has an unknown field x"
+        "code": "malformed",
+        "reason": "Link 1 has an unknown field"
       }
     },
     {
@@ -725,6 +752,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Link 1 repeats a root-only field"
       }
     },
@@ -743,6 +771,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a version 2 presentation"
       }
     },
@@ -761,6 +790,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "format-1",
         "reason": "keysmith 0.1.0 (format 1) data is not supported: a presentation with v 1"
       }
     },
@@ -779,7 +809,8 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "Unsupported presentation version: 3"
+        "code": "malformed",
+        "reason": "Unsupported presentation version"
       }
     },
     {
@@ -797,6 +828,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "format-1",
         "reason": "keysmith 0.1.0 (format 1) data is not supported: a claim link 0 with v 1"
       }
     },
@@ -815,7 +847,8 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "Unsupported claim link 0 version: 3"
+        "code": "malformed",
+        "reason": "Unsupported claim link 0 version"
       }
     },
     {
@@ -833,6 +866,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "malformed",
         "reason": "Not a presentation: the bytes are not canonical CBOR"
       }
     },
@@ -851,7 +885,8 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "maxDepth must be 0 to 255, got 256"
+        "code": "malformed",
+        "reason": "maxDepth must be 0 to 255"
       }
     },
     {
@@ -869,7 +904,8 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "A group name must be non-empty, with no leading or trailing whitespace and no \"/\", got \"\""
+        "code": "bad-group",
+        "reason": "A group name must be non-empty, with no leading or trailing whitespace and no \"/\""
       }
     },
     {
@@ -887,7 +923,8 @@
       "expect": {
         "result": "refused",
         "step": "decode",
-        "reason": "A piece node names a 16-byte salt, got \"piece:0xab\""
+        "code": "malformed",
+        "reason": "A piece node names a 16-byte salt"
       }
     },
     {
@@ -905,6 +942,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "invalid-signature",
         "reason": "The request's signature must have a low s and v = 27 or 28"
       }
     },
@@ -923,6 +961,7 @@
       "expect": {
         "result": "refused",
         "step": "decode",
+        "code": "invalid-signature",
         "reason": "The request's signature must have a low s and v = 27 or 28"
       }
     },
@@ -941,6 +980,7 @@
       "expect": {
         "result": "refused",
         "step": "request",
+        "code": "not-covered",
         "reason": "The chain names another network"
       }
     },
@@ -1050,6 +1090,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
+        "code": "malformed",
         "reason": "A piece salt is 16 random bytes, from newSalt(); got 1"
       }
     },
@@ -1069,7 +1110,8 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "Unsupported piece label version: 3"
+        "code": "malformed",
+        "reason": "Unsupported piece label version"
       }
     },
     {
@@ -1088,7 +1130,8 @@
       "expect": {
         "result": "refused",
         "step": "piece",
-        "reason": "Unsupported piece label version: \"3\""
+        "code": "malformed",
+        "reason": "Unsupported piece label version"
       }
     },
     {
@@ -1142,6 +1185,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
+        "code": "format-1",
         "reason": "keysmith 0.1.0 (format 1) data is not supported: a piece with foc/ks labels"
       }
     },
@@ -1160,6 +1204,7 @@
       "expect": {
         "result": "refused",
         "step": "piece",
+        "code": "format-1",
         "reason": "keysmith 0.1.0 (format 1) data is not supported: a piece with foc/ks labels"
       }
     }

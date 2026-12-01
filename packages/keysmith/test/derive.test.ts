@@ -1,6 +1,6 @@
 import { secp256k1 } from '@noble/curves/secp256k1.js'
 import assert from 'assert'
-import { bytesToHex, type Hex, hashDomain, hexToBytes } from 'viem'
+import { type Address, bytesToHex, type Hex, hashDomain, hexToBytes } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import {
   COMMITMENT_KEY,
@@ -19,6 +19,7 @@ import {
   holdingOf,
   keyForEnvelope,
   keyForGroup,
+  keyResolver,
   labelsGroupKeyId,
   lowSrs,
   matchesCommitment,
@@ -31,6 +32,7 @@ import {
   readPieceMetadata,
   writeTarget,
 } from '../src/derive.ts'
+import { KeysmithError } from '../src/index.ts'
 import type { GrantDescriptor, GroupKeyRef, TypedDataSigner } from '../src/types.ts'
 
 const account = privateKeyToAccount(generatePrivateKey())
@@ -86,7 +88,11 @@ describe('deriveGroupKey', () => {
 
   it('refuses a signature from any wallet but the owner’s, a session key included', async () => {
     const session = privateKeyToAccount(generatePrivateKey())
-    await assert.rejects(deriveGroupKey(session, ref), /not from the group key owner/)
+    await assert.rejects(
+      deriveGroupKey(session, ref),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'wrong-signer' && /not from the group key owner/.test(err.message)
+    )
     const ownerInOtherCase = { ...ref, owner: account.address.toLowerCase() as `0x${string}` }
     await deriveGroupKey(account, ownerInOtherCase)
   })
@@ -121,12 +127,27 @@ describe('deriveGroupKey', () => {
     const other = await deriveGroupKey(account, { ...ref, groupKeyId: newGroupKeyId() })
     await assert.rejects(
       deriveGroupKey(account, ref, { commitment: other.commitment }),
-      /does not match the recorded commitment/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'commitment-mismatch' &&
+        /does not match the recorded commitment/.test(err.message)
     )
-    await assert.rejects(deriveGroupKey(account, ref, { commitment: 'v2.00' }), /format v2/)
+    await assert.rejects(
+      deriveGroupKey(account, ref, { commitment: 'v2.00' }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /format v2/.test(err.message) &&
+        err.value === 'v2.00' &&
+        !err.message.includes('v2.00')
+    )
     await assert.rejects(
       deriveGroupKey(account, ref, { commitment: 'v1.0123' }),
-      /keysmith 0\.1\.0 \(format 1\) data is not supported/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'format-1' &&
+        /keysmith 0\.1\.0 \(format 1\) data is not supported/.test(err.message) &&
+        err.value === 'v1.0123'
     )
   })
 
@@ -156,11 +177,29 @@ describe('deriveGroupKey', () => {
       await assert.rejects(deriveGroupKey(account, ref, { commitment: locked.commitment }), /may need a password/)
     })
 
-    it('refuses a bad password or commitment before the wallet prompts', async () => {
+    it('refuses a bad password or commitment before the wallet prompts, without leaking the password', async () => {
       const signer = counting(account)
-      await assert.rejects(deriveGroupKey(signer, ref, { password: '' }), /non-empty/)
-      await assert.rejects(deriveGroupKey(signer, ref, { password: '\ud800' }), /well-formed/)
-      await assert.rejects(deriveGroupKey(signer, ref, { password: 'x', commitment: 'v2.00' }), /format v2/)
+      await assert.rejects(
+        deriveGroupKey(signer, ref, { password: '' }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'malformed' &&
+          /non-empty/.test(err.message) &&
+          err.value === undefined
+      )
+      await assert.rejects(
+        deriveGroupKey(signer, ref, { password: 'secret\ud800pass' }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'malformed' &&
+          /well-formed/.test(err.message) &&
+          !err.message.includes('secret') &&
+          err.value === undefined
+      )
+      await assert.rejects(
+        deriveGroupKey(signer, ref, { password: 'x', commitment: 'v2.00' }),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && /format v2/.test(err.message)
+      )
       assert.equal(signer.calls, 0)
     })
   })
@@ -171,11 +210,29 @@ describe('deriveGroupKey', () => {
     const flaky: TypedDataSigner = {
       signTypedData: async () => `${r}${(++calls).toString(16).padStart(64, '0')}1b` as const,
     }
-    await assert.rejects(deriveGroupKey(flaky, ref), /not deterministic/)
+    await assert.rejects(
+      deriveGroupKey(flaky, ref),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'non-deterministic-signer' && /not deterministic/.test(err.message)
+    )
     const abiLike: TypedDataSigner = {
       signTypedData: async () => `0x${'20'.padStart(64, '0')}${'41'.padStart(64, '0')}${'ab'.repeat(65)}` as const,
     }
-    await assert.rejects(deriveGroupKey(abiLike, ref), /64- or 65-byte/)
+    await assert.rejects(
+      deriveGroupKey(abiLike, ref),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'invalid-signature' && /64- or 65-byte/.test(err.message)
+    )
+  })
+
+  it('propagates caller-provided signer errors unchanged', async () => {
+    const walletRejected = new Error('User rejected the request.')
+    const rejectingSigner: TypedDataSigner = {
+      signTypedData: async () => {
+        throw walletRejected
+      },
+    }
+    await assert.rejects(deriveGroupKey(rejectingSigner, ref), (err: unknown) => err === walletRejected)
   })
 })
 
@@ -239,7 +296,15 @@ describe('location independence', () => {
   it('refuses an envelope in a future format, clearly', async () => {
     const groupKey = await groupKeyOf(account, ref)
     const future = { ...pieceMetadata(ref, { salt: newSalt() }), 'foc/v': 3 } as never
-    assert.throws(() => keyForEnvelope(groupKey, future), /Unsupported piece label version: 3/)
+    assert.throws(
+      () => keyForEnvelope(groupKey, future),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /Unsupported piece label version/.test(err.message) &&
+        !err.message.includes('3') &&
+        err.value === 3
+    )
   })
 
   it('refuses malformed envelope metadata clearly, rather than deriving from it', () => {
@@ -272,13 +337,26 @@ describe('location independence', () => {
     const otherGroupKey = grantDescriptor({ ...ref, groupKeyId: newGroupKeyId() }, 'group:team')
     assert.throws(
       () => keyForEnvelope(teamKey, metadata, otherGroupKey),
-      /This key is for group key 0x.*; the piece is in/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'not-covered' &&
+        /another group key/.test(err.message) &&
+        !err.message.includes(metadata['foc/gkid']) &&
+        err.value === metadata['foc/gkid']
     )
     const otherOwner = grantDescriptor(
       { ...ref, owner: privateKeyToAccount(generatePrivateKey()).address },
       'group:team'
     )
-    assert.throws(() => keyForEnvelope(teamKey, metadata, otherOwner), /This key is from owner/)
+    assert.throws(
+      () => keyForEnvelope(teamKey, metadata, otherOwner),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'not-covered' &&
+        /another owner/.test(err.message) &&
+        !err.message.includes(metadata['foc/own']) &&
+        err.value === metadata['foc/own']
+    )
   })
 
   it('writes only a 16-byte hex salt', () => {
@@ -339,10 +417,25 @@ describe('holdingOf', () => {
     for (const [name, f] of Object.entries(run)) {
       assert.doesNotThrow(() => f(noV), `${name} without v`)
       assert.doesNotThrow(() => f({ ...noV, v: 2 }), `${name} v 2`)
-      for (const v of [1, '1']) assert.throws(() => f({ ...noV, v }), named, `${name} v ${JSON.stringify(v)}`)
+      for (const v of [1, '1']) {
+        assert.throws(
+          () => f({ ...noV, v }),
+          (err: unknown) =>
+            err instanceof KeysmithError && err.code === 'format-1' && named.test(err.message) && err.value === v,
+          `${name} v ${JSON.stringify(v)}`
+        )
+      }
       for (const v of [3, '2', 2.5, null]) {
-        const unsupported = new RegExp(`Unsupported grant version: ${JSON.stringify(v)}`)
-        assert.throws(() => f({ ...noV, v }), unsupported, `${name} v ${JSON.stringify(v)}`)
+        assert.throws(
+          () => f({ ...noV, v }),
+          (err: unknown) =>
+            err instanceof KeysmithError &&
+            err.code === 'malformed' &&
+            /Unsupported grant version/.test(err.message) &&
+            err.value === v &&
+            !err.message.includes(JSON.stringify(v)),
+          `${name} v ${JSON.stringify(v)}`
+        )
       }
     }
     assert.equal(holdingOf({ node: 'groupKey' }), 'groupKey', 'node-only input')
@@ -487,8 +580,24 @@ describe('writeTarget', () => {
       'the owner can read what the delegate wrote'
     )
 
-    assert.throws(() => writeTarget(grant, financeKey, 'admin'), /cannot write under "admin"/)
-    assert.throws(() => writeTarget(grant, financeKey, 'admin/legal'), /cannot write under/)
+    assert.throws(
+      () => writeTarget(grant, financeKey, 'admin'),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'not-covered' &&
+        /cannot write outside its subtree/.test(err.message) &&
+        !err.message.includes('admin') &&
+        err.value === 'admin'
+    )
+    assert.throws(
+      () => writeTarget(grant, financeKey, 'admin/legal'),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'not-covered' &&
+        /cannot write outside its subtree/.test(err.message) &&
+        !err.message.includes('admin/legal') &&
+        err.value === 'admin/legal'
+    )
   })
 
   it('lets a group key grant write under any group, or none', async () => {
@@ -595,18 +704,27 @@ describe('readPieceMetadata', () => {
   })
 
   it('is strict about the version and the group key id', () => {
-    assert.throws(() => readPieceMetadata({ ...written, 'foc/v': 3 }), /Unsupported piece label version: 3/)
+    for (const v of [3, undefined, '2']) {
+      assert.throws(
+        () => readPieceMetadata({ ...written, 'foc/v': v }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'malformed' &&
+          /Unsupported piece label version/.test(err.message) &&
+          err.value === v &&
+          (v === undefined || !err.message.includes(String(v)))
+      )
+    }
     assert.throws(
-      () => readPieceMetadata({ ...written, 'foc/v': undefined }),
-      /Unsupported piece label version: undefined/
+      () => readPieceMetadata({ ...written, 'foc/gkid': undefined }),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'malformed' && /group key id must be a string/.test(err.message)
     )
     assert.throws(
-      () => readPieceMetadata({ ...written, 'foc/v': '2' }),
-      /version: "2"/,
-      'a string is shown as a string'
+      () => readPieceMetadata(undefined),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'malformed' && /must be an object/.test(err.message)
     )
-    assert.throws(() => readPieceMetadata({ ...written, 'foc/gkid': undefined }), /group key id must be a string/)
-    assert.throws(() => readPieceMetadata(undefined), /must be an object/)
   })
 
   it('refuses a keysmith 0.1.0 envelope by name, before reading anything else', () => {
@@ -617,15 +735,33 @@ describe('readPieceMetadata', () => {
       'foc/scope': 'admin/finance',
       'foc/salt': salt,
     }
-    assert.throws(() => readPieceMetadata(format1), /keysmith 0\.1\.0 \(format 1\) data is not supported/)
+    assert.throws(
+      () => readPieceMetadata(format1),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'format-1' &&
+        /keysmith 0\.1\.0 \(format 1\) data is not supported/.test(err.message)
+    )
   })
 
   it('refuses foc/v "1" as a string as 0.1.0 too, but "2" as a string is just refused', () => {
     assert.throws(
       () => readPieceMetadata({ ...written, 'foc/v': '1' }),
-      /keysmith 0\.1\.0 \(format 1\) data is not supported/
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'format-1' &&
+        /keysmith 0\.1\.0 \(format 1\) data is not supported/.test(err.message) &&
+        err.value === '1'
     )
-    assert.throws(() => readPieceMetadata({ ...written, 'foc/v': '2' }), /Unsupported piece label version: "2"/)
+    assert.throws(
+      () => readPieceMetadata({ ...written, 'foc/v': '2' }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /Unsupported piece label version/.test(err.message) &&
+        err.value === '2' &&
+        !err.message.includes('"2"')
+    )
   })
 
   it('canonicalises nodes, and refuses malformed ones', () => {
@@ -720,7 +856,14 @@ describe('labels are own properties', () => {
     const noId = Object.assign(Object.create({ 'foc/gkid': ref.groupKeyId }), noGkid)
     assert.throws(() => readPieceMetadata(noId), /group key id must be a string/)
     const onlyInherited = Object.create(written) as Record<string, unknown>
-    assert.throws(() => readPieceMetadata(onlyInherited), /Unsupported piece label version: undefined/)
+    assert.throws(
+      () => readPieceMetadata(onlyInherited),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        /Unsupported piece label version/.test(err.message) &&
+        err.value === undefined
+    )
     assert.equal(groupKeyIdOf(Object.create({ 'foc/gkid': ref.groupKeyId })), undefined)
     assert.throws(() => pieceNode(Object.create(written)), /piece salt/)
   })
@@ -752,5 +895,413 @@ describe('labels are own properties', () => {
     const bare = Object.assign(Object.create(null), written)
     assert.deepStrictEqual(readPieceMetadata(bare), readPieceMetadata(written))
     assert.equal(keyForEnvelope(new Uint8Array(32), bare).length, 32)
+  })
+})
+
+describe('KeysmithError codes and non-echoing messages in derive', () => {
+  it('uses bad-group for invalid group names and omits the refused value from message', () => {
+    for (const bad of [' private-folder ', 'private/folder', 'private\ud800folder', '']) {
+      assert.throws(
+        () => groupName(bad),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.name === 'KeysmithError' &&
+          err.code === 'bad-group' &&
+          err.value === bad &&
+          !Object.keys(err).includes('value') &&
+          !JSON.stringify(err).includes('private') &&
+          (bad === '' || !err.message.includes('private'))
+      )
+    }
+  })
+
+  it('omits refused salts, nodes, and group key ids from message while keeping them on value', () => {
+    const secretLike = 'super-secret-value-xyz'
+    assert.throws(
+      () => groupKeyId(secretLike),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === secretLike &&
+        !err.message.includes(secretLike)
+    )
+    assert.throws(
+      () => nodeKind(`unknown:${secretLike}`),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === `unknown:${secretLike}` &&
+        !err.message.includes(secretLike)
+    )
+    assert.throws(
+      () => nodeKind('piece:0xab'),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === 'piece:0xab' &&
+        !err.message.includes('0xab')
+    )
+    assert.throws(
+      () => pieceKey(new Uint8Array(32), secretLike as Hex),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === secretLike &&
+        !err.message.includes(secretLike)
+    )
+  })
+
+  it('distinguishes piece-mismatch from not-covered in keyForEnvelope and writeTarget', async () => {
+    const groupKey = await groupKeyOf(account, ref)
+    const pieceA = pieceMetadata(ref, { salt: newSalt(), group: 'private-team/alpha' })
+    const pieceB = pieceMetadata(ref, { salt: newSalt(), group: 'private-team/beta' })
+    const keyA = keyForEnvelope(groupKey, pieceA)
+    assert.throws(
+      () => keyForEnvelope(keyA, pieceB, { piece: pieceA['foc/salt'] }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'piece-mismatch' &&
+        err.value === pieceB['foc/salt'] &&
+        !err.message.includes(pieceB['foc/salt'])
+    )
+    const alphaKey = keyForGroup(groupKey, 'private-team/alpha')
+    assert.throws(
+      () => keyForEnvelope(alphaKey, pieceB, { group: 'private-team/alpha' }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'not-covered' &&
+        err.value === 'private-team/beta' &&
+        !err.message.includes('private-team')
+    )
+    const pieceGrant = grantDescriptor(ref, `piece:${pieceA['foc/salt']}`)
+    assert.throws(
+      () => writeTarget(pieceGrant, keyA),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'not-covered'
+    )
+  })
+
+  it('uses invalid-signature for bad signatures in lowSrs without leaking signature bytes', () => {
+    const fakeSecretSig = `0x${'ab'.repeat(10)}` as Hex
+    assert.throws(
+      () => lowSrs(fakeSecretSig),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'invalid-signature' &&
+        err.value === undefined &&
+        !err.message.includes('abab')
+    )
+    assert.throws(
+      () => lowSrs('not-hex' as Hex),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'invalid-signature' &&
+        err.value === undefined &&
+        !err.message.includes('not-hex')
+    )
+  })
+})
+
+describe('key buffer cleanup', () => {
+  type ZeroedRecord = { buffer: Uint8Array; before: Uint8Array }
+
+  async function recordZeroed<T>(
+    fn: () => Promise<T> | T
+  ): Promise<{ value?: T; error?: unknown; zeroed: ZeroedRecord[] }> {
+    const originalFill = Uint8Array.prototype.fill
+    const zeroed: ZeroedRecord[] = []
+    Uint8Array.prototype.fill = function (this: Uint8Array, value: number, start?: number, end?: number) {
+      if (value === 0 && start === undefined && end === undefined) {
+        zeroed.push({ buffer: this, before: this.slice() })
+      }
+      return originalFill.call(this, value, start, end)
+    }
+    try {
+      return { value: await fn(), zeroed }
+    } catch (error) {
+      return { error, zeroed }
+    } finally {
+      Uint8Array.prototype.fill = originalFill
+    }
+  }
+
+  const findZeroed = (zeroed: ZeroedRecord[], expected: Uint8Array) =>
+    zeroed.find((entry) => entry.before.length === expected.length && bytesToHex(entry.before) === bytesToHex(expected))
+
+  it('zeroes rs on both success and error paths, and zeroes groupKey on commitment mismatch', async () => {
+    const sig = await account.signTypedData({
+      domain: DOMAIN,
+      types: {
+        GroupKey: [
+          { name: 'owner', type: 'address' },
+          { name: 'groupKeyId', type: 'bytes16' },
+        ],
+      },
+      primaryType: 'GroupKey',
+      message: groupKeyMessage(ref),
+    })
+    const expectedRs = lowSrs(sig)
+    const { groupKey: expectedGroupKey } = await deriveGroupKey(account, ref)
+
+    // Success path: rs is zeroed, returned groupKey stays intact
+    const ok = await recordZeroed(() => deriveGroupKey(account, ref))
+    assert.equal(ok.error, undefined)
+    assert.ok(ok.value)
+    assert.deepStrictEqual(ok.value.groupKey, expectedGroupKey, 'returned groupKey must retain its bytes')
+    assert.equal(findZeroed(ok.zeroed, expectedGroupKey), undefined, 'returned groupKey must not be zeroed')
+    const okRs = findZeroed(ok.zeroed, expectedRs)
+    assert.ok(okRs, 'rs must be zeroed on success')
+    assert.deepStrictEqual(okRs.buffer, new Uint8Array(64))
+
+    // Commitment mismatch: both rs and discarded groupKey are zeroed
+    const other = await deriveGroupKey(account, { ...ref, groupKeyId: newGroupKeyId() })
+    const mismatch = await recordZeroed(() => deriveGroupKey(account, ref, { commitment: other.commitment }))
+    assert.match(String(mismatch.error), /does not match the recorded commitment/)
+    const mismatchRs = findZeroed(mismatch.zeroed, expectedRs)
+    assert.ok(mismatchRs, 'rs must be zeroed on commitment mismatch')
+    assert.deepStrictEqual(mismatchRs.buffer, new Uint8Array(64))
+    const mismatchKey = findZeroed(mismatch.zeroed, expectedGroupKey)
+    assert.ok(mismatchKey, 'discarded groupKey must be zeroed on commitment mismatch')
+    assert.deepStrictEqual(mismatchKey.buffer, new Uint8Array(32))
+
+    // Wrong signer: rs is zeroed before rethrowing
+    const stranger = privateKeyToAccount(generatePrivateKey())
+    const strangerSig = await stranger.signTypedData({
+      domain: DOMAIN,
+      types: {
+        GroupKey: [
+          { name: 'owner', type: 'address' },
+          { name: 'groupKeyId', type: 'bytes16' },
+        ],
+      },
+      primaryType: 'GroupKey',
+      message: groupKeyMessage(ref),
+    })
+    const strangerRs = lowSrs(strangerSig)
+    const wrongSigner = await recordZeroed(() => deriveGroupKey(stranger, ref))
+    assert.match(String(wrongSigner.error), /not from the group key owner/)
+    const wrongSignerRs = findZeroed(wrongSigner.zeroed, strangerRs)
+    assert.ok(wrongSignerRs, 'rs must be zeroed when signer verification fails')
+    assert.deepStrictEqual(wrongSignerRs.buffer, new Uint8Array(64))
+  })
+
+  it('zeroes intermediate group keys while walking paths in keyForGroup and keyForEnvelope', async () => {
+    const { groupKey } = await deriveGroupKey(account, ref)
+    const originalGroupKey = groupKey.slice()
+    const keyA = keyForGroup(groupKey, 'a')
+    const keyAB = keyForGroup(groupKey, 'a/b')
+    const keyABC = keyForGroup(groupKey, 'a/b/c')
+
+    const walked = await recordZeroed(() => keyForGroup(groupKey, 'a/b/c'))
+    assert.equal(walked.error, undefined)
+    assert.ok(walked.value)
+    assert.deepStrictEqual(walked.value, keyABC, 'returned leaf group key must stay intact')
+    assert.equal(findZeroed(walked.zeroed, keyABC), undefined)
+    assert.deepStrictEqual(groupKey, originalGroupKey, 'caller groupKey must stay intact')
+    const zA = findZeroed(walked.zeroed, keyA)
+    const zAB = findZeroed(walked.zeroed, keyAB)
+    assert.ok(zA, 'intermediate key "a" must be zeroed')
+    assert.deepStrictEqual(zA.buffer, new Uint8Array(32))
+    assert.ok(zAB, 'intermediate key "a/b" must be zeroed')
+    assert.deepStrictEqual(zAB.buffer, new Uint8Array(32))
+
+    const meta = pieceMetadata(ref, { salt: newSalt(), group: 'a/b' })
+    const expectedPieceKey = keyForEnvelope(groupKey, meta)
+    const env = await recordZeroed(() => keyForEnvelope(groupKey, meta))
+    assert.equal(env.error, undefined)
+    assert.ok(env.value)
+    assert.deepStrictEqual(env.value, expectedPieceKey, 'returned piece key must stay intact')
+    assert.equal(findZeroed(env.zeroed, expectedPieceKey), undefined)
+    assert.deepStrictEqual(groupKey, originalGroupKey, 'caller groupKey must stay intact')
+    const envA = findZeroed(env.zeroed, keyA)
+    const envAB = findZeroed(env.zeroed, keyAB)
+    assert.ok(envA, 'intermediate key "a" must be zeroed in keyForEnvelope')
+    assert.deepStrictEqual(envA.buffer, new Uint8Array(32))
+    assert.ok(envAB, 'walked group key "a/b" must be zeroed in keyForEnvelope')
+    assert.deepStrictEqual(envAB.buffer, new Uint8Array(32))
+  })
+
+  it('returns independent key copies from writeTarget and piece keyForEnvelope, even for shared-slice buffers', async () => {
+    const { groupKey } = await deriveGroupKey(account, ref)
+    const originalGroupKey = groupKey.slice()
+    const makeSharedSliceKey = (src: Uint8Array): Uint8Array => {
+      const BufferCtor = (globalThis as { Buffer?: { from: (b: Uint8Array) => Uint8Array } }).Buffer
+      if (typeof BufferCtor?.from === 'function') return BufferCtor.from(src)
+      class SharedSliceBytes extends Uint8Array {
+        override slice(start?: number, end?: number): Uint8Array<ArrayBuffer> {
+          return this.subarray(start, end)
+        }
+      }
+      return new SharedSliceBytes(src)
+    }
+
+    const bufGroupKey = makeSharedSliceKey(originalGroupKey)
+    const target = writeTarget(grantDescriptor(ref, 'groupKey'), bufGroupKey)
+    assert.notEqual(target.key, bufGroupKey)
+    target.key.fill(0)
+    assert.equal(
+      bytesToHex(bufGroupKey),
+      bytesToHex(originalGroupKey),
+      'zeroing writeTarget.key must not wipe caller key'
+    )
+
+    const meta = pieceMetadata(ref, { salt: newSalt(), group: 'a' })
+    const expectedPieceKey = keyForEnvelope(originalGroupKey, meta)
+    const bufPieceKey = makeSharedSliceKey(expectedPieceKey)
+    const openedPieceKey = keyForEnvelope(bufPieceKey, meta, { piece: meta['foc/salt'] })
+    assert.notEqual(openedPieceKey, bufPieceKey)
+    openedPieceKey.fill(0)
+    assert.equal(bytesToHex(bufPieceKey), bytesToHex(expectedPieceKey), 'zeroing piece key must not wipe caller key')
+  })
+
+  it('refuses invalid owner before prompting wallet in deriveGroupKey, and rejects non-Uint8Array keys with KeysmithError', async () => {
+    let prompts = 0
+    const spy = {
+      signTypedData: async (args: Parameters<typeof account.signTypedData>[0]) => {
+        prompts++
+        return account.signTypedData(args)
+      },
+    }
+    const secretKey = generatePrivateKey()
+    await assert.rejects(
+      deriveGroupKey(spy, { owner: secretKey as Address, groupKeyId: ref.groupKeyId }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === undefined &&
+        !('value' in err) &&
+        !JSON.stringify(err).includes(secretKey)
+    )
+    assert.equal(prompts, 0, 'invalid owner must fail before any wallet prompt')
+
+    assert.throws(
+      () => grantDescriptor({ owner: secretKey as Address, groupKeyId: ref.groupKeyId }, 'groupKey'),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.value === undefined
+    )
+    assert.throws(
+      () => writeTarget(grantDescriptor(ref, 'groupKey'), 'x'.repeat(32) as never),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    assert.throws(
+      () => keyForEnvelope('x'.repeat(32) as never, pieceMetadata(ref, { salt: newSalt() })),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+
+    // Bad mixed-case EIP-55 checksum in ref.owner fails with KeysmithError before prompting wallet
+    const flipped =
+      account.address.slice(0, 2) +
+      [...account.address.slice(2)]
+        .map((c) => (c >= 'a' && c <= 'f' ? c.toUpperCase() : c >= 'A' && c <= 'F' ? c.toLowerCase() : c))
+        .join('')
+    await assert.rejects(
+      deriveGroupKey(spy, { owner: flipped as Address, groupKeyId: ref.groupKeyId }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === undefined &&
+        !err.message.includes(flipped)
+    )
+    assert.equal(prompts, 0, 'bad-checksum owner must fail before any wallet prompt')
+
+    // Detached (transferred) and wrong-length keys are refused everywhere
+    const { groupKey } = await deriveGroupKey(account, ref)
+    const detached = new Uint8Array(groupKey)
+    structuredClone(detached, { transfer: [detached.buffer] })
+    assert.equal(detached.length, 0)
+    const meta = pieceMetadata(ref, { salt: newSalt(), group: 'a' })
+    for (const badKey of [detached, new Uint8Array(0), new Uint8Array(16)]) {
+      assert.throws(
+        () => keyForEnvelope(badKey, meta),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+      )
+      assert.throws(
+        () => keyForGroup(badKey, 'a'),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+      )
+      assert.throws(
+        () => pieceKey(badKey, meta['foc/salt']),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+      )
+      assert.throws(
+        () => commitment(badKey),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+      )
+      assert.throws(
+        () => writeTarget(grantDescriptor(ref, 'groupKey'), badKey),
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+      )
+    }
+
+    // Non-object ref / bad owner in grantDescriptor, pieceMetadata, and keyForEnvelope throw KeysmithError
+    assert.throws(
+      () => grantDescriptor(null as never, 'groupKey'),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    assert.throws(
+      () => pieceMetadata({ owner: 'nope' as Address, groupKeyId: ref.groupKeyId }, { salt: newSalt() }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    assert.throws(
+      () =>
+        keyForEnvelope(groupKey, meta, {
+          v: 2,
+          node: 'groupKey',
+          owner: 123 as never,
+          groupKeyId: ref.groupKeyId,
+        }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+
+    // Invalid holder (string, null, empty object) in keyForEnvelope/keyResolver throws KeysmithError without echoing (R5-04)
+    const secretNode = 'group:secret-team'
+    for (const badHolder of [secretNode, null, {}]) {
+      assert.throws(
+        () => keyForEnvelope(groupKey, meta, badHolder as never),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'malformed' &&
+          !('value' in err) &&
+          !err.message.includes(secretNode)
+      )
+      assert.throws(
+        () => keyResolver(groupKey, badHolder as never)({ appMetadata: meta }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'malformed' &&
+          !('value' in err) &&
+          !err.message.includes(secretNode)
+      )
+    }
+
+    // Null descriptor in holdingOf and writeTarget throws KeysmithError('malformed') (R5-07)
+    assert.throws(
+      () => holdingOf(null as never),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+    assert.throws(
+      () => writeTarget(null as never, groupKey),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed'
+    )
+
+    // Cross-realm Uint8Array works across key derivation APIs (Node vm or browser iframe)
+    let foreignKey: Uint8Array | undefined
+    if (typeof globalThis.document === 'undefined') {
+      const vmModName = `${'node:'}vm`
+      const vm = (await import(vmModName)) as { runInNewContext: (code: string) => (src: Uint8Array) => Uint8Array }
+      foreignKey = vm.runInNewContext('(src) => new Uint8Array(src)')(groupKey)
+    } else {
+      const iframe = globalThis.document.createElement('iframe')
+      globalThis.document.body.appendChild(iframe)
+      try {
+        const ForeignU8 = (iframe.contentWindow as unknown as { Uint8Array: typeof Uint8Array }).Uint8Array
+        foreignKey = new ForeignU8(groupKey)
+      } finally {
+        iframe.remove()
+      }
+    }
+    assert.ok(foreignKey && !(foreignKey instanceof Uint8Array), 'fixture must be a foreign-realm Uint8Array')
+    assert.equal(commitment(foreignKey), commitment(groupKey))
+    assert.deepStrictEqual(keyForGroup(foreignKey, 'a'), keyForGroup(groupKey, 'a'))
+    assert.deepStrictEqual(keyForEnvelope(foreignKey, meta), keyForEnvelope(groupKey, meta))
+    assert.deepStrictEqual(writeTarget(grantDescriptor(ref, 'groupKey'), foreignKey).key, groupKey)
   })
 })

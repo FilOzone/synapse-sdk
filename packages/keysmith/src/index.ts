@@ -6,6 +6,8 @@ export type {
   ClaimChain,
   ClaimSigner,
   GrantTarget,
+  InspectDeliveryOptions,
+  InspectedDelivery,
   PieceLabels,
   ReadRequest,
   VerifiedClaim,
@@ -17,6 +19,7 @@ export {
   delegateClaim,
   encodeDelivery,
   encodePresentation,
+  inspectDelivery,
   keyCommitmentOf,
   MAX_CHAIN_LENGTH,
   MAX_REQUEST_LIFETIME,
@@ -58,6 +61,8 @@ export {
   readPieceMetadata,
   writeTarget,
 } from './derive.ts'
+export type { KeysmithErrorCode, KeysmithErrorOptions } from './errors.ts'
+export { KeysmithError } from './errors.ts'
 export type {
   DerivedGroupKey,
   DeriveGroupKeyOptions,

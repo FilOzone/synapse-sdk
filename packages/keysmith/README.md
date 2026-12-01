@@ -503,6 +503,37 @@ grant". So an application can keep reading what it already holds, but cannot
 fetch from a gating provider, or share onward, on an old claim. Show `expired` to
 the user rather than ignoring it: they will need a new grant before fetching.
 
+##### Inspecting before fetching a piece's labels
+
+When a group grant was narrowed to a single piece, `openDelivery` needs the piece's
+envelope labels (`{ piece }`) to check that the parent group reaches the piece. A
+reader opening a share link before downloading the piece can check everything else
+first with `inspectDelivery`:
+
+```ts
+const inspected = await Keysmith.inspectDelivery(myAccount.address, delivery)
+// inspected.owner: verified claim chain lookup hint for finding providers
+// inspected.expired: whether the claim has expired
+// inspected.uncheckedLinks: link indexes that still need the piece's labels
+
+// After fetching the piece and reading its envelope labels, verify piece coverage and unwrap:
+const { key, grant, claim } = await Keysmith.openDelivery(myPrivateKey, delivery, { piece: labels })
+
+// Decrypt the piece with the unwrapped key and grant so FEE authenticates the envelope labels:
+await encrypted.pipeThrough(fee.decrypt(Keysmith.keyResolver(key, grant))).pipeTo(sink)
+```
+
+`inspectDelivery` decodes the delivery strictly and verifies every signature,
+`maxDepth`, every narrowing step decidable without labels, the final bearer, and
+that the wrapped grant names the final claim. It does not unwrap or return any key,
+and does not return a `VerifiedClaim`.
+
+ℹ️ NOTE: `inspected.owner` is a verified claim chain lookup hint (for discovering
+storage providers before downloading), **not proof that the delivery applies to a
+specific piece** until `openDelivery` completes with the piece's envelope labels
+(checking deferred narrowing, owner, group key id, and coverage) and authenticated
+decryption succeeds on the envelope.
+
 #### Sub-delegating a narrower node
 
 An application holding a suitably delegated session key can create onward grants:
@@ -520,8 +551,9 @@ child's key from it, so an honest delegate cannot hand on a key that is not real
 its own. (A dishonest one can still wrap whatever it likes: the recipient's checks are
 only as good as the delegate who signed its link.)
 
-A link to a single piece (`node: 'piece:<salt>'`) also needs the piece's labels as
-`piece`, to check the parent reaches it, and can carry its CID as `pieceCid`.
+A link narrowing to a single piece (`node: 'piece:<salt>'`) also needs the piece's labels as
+`piece`, to check the parent reaches it, and can carry its CID as `pieceCid` (re-delegating
+an existing `piece:<salt>` link for the same salt needs no labels).
 
 #### Asserting, as the final bearer
 
@@ -586,7 +618,10 @@ const { key } = await Keysmith.openDelivery(T, delivery)
 ```
 
 T also signs the recipient's requests to gating providers, so a share link fetches as well as
-decrypts.
+decrypts. When the delivery narrows a group grant to one piece, call
+`inspectDelivery(privateKeyToAccount(T).address, delivery)` first to get the verified
+`owner` lookup hint and `chain` for fetching the envelope, then call
+`openDelivery(T, delivery, { piece: labels })` once you have the piece's labels.
 
 ### Claims on the wire
 
@@ -764,6 +799,7 @@ a new dataset's metadata too.
 | `rootClaim(wallet, { owner, groupKeyId, chainId, groupKey, node, bearer, maxDepth, expires, piece?, pieceCid?, now? })` | The owner-signed root of a claim chain → `{ chain, nodeKey }`; refuses an `expires` already past |
 | `delegateClaim(signer, chain, { parentKey, node, bearer, maxDepth, piece?, pieceCid?, now? })` | A narrower link, signed by the chain's final bearer, with its key derived from `parentKey` → `{ chain, nodeKey }`; refuses an expired chain |
 | `encodeDelivery(chain, grant)` / `decodeDelivery(bytes)` | A claim chain and its grant, as one blob for the new bearer |
+| `inspectDelivery(bearer, bytes, { now? })` | Verify a delivery's signatures, bearer, depth, non-piece narrowing and grant binding without unwrapping the key → `{ chain, owner, expired, uncheckedLinks }`; `owner` is a lookup hint (call `openDelivery(..., { piece })` for deferred chain/label checks and `keyResolver` for authenticated FEE decryption) |
 | `openDelivery(privateKey, bytes, { now?, piece? })` | Verify a delivery and unwrap its key, checked against the owner-signed commitment; opens an expired one, reporting `expired` |
 | `signRequest(signer, chain, { pieceCid, expires, now? })` | A request for one piece, by the final bearer; any provider holding it may serve it. Refuses an expired chain, or an `expires` more than `MAX_REQUEST_LIFETIME` ahead or already past |
 | `authorizationHeader(signer, chain, { pieceCid, expiresIn?, now? })` | `FOC-Grant <base64url presentation>`, the `Authorization` header for one gated request. Refuses as `signRequest` does |
@@ -773,6 +809,30 @@ a new dataset's metadata too.
 | `reaches(node, labels)` | Whether a node covers a piece, from its envelope labels |
 | `pickGrant(grants, target, { chainId, now?, owner? })` | The narrowest live grant (anything with a `claim`, such as `openDelivery`'s result) reaching a piece or a group, for one owner. `owner` is required for a piece without `foc/own`: grant owners are public, so pin it |
 | `keyCommitmentOf(key)` | The 16-byte key commitment a link carries |
+| `KeysmithError` | Structured `Error` subclass thrown by Keysmith with a stable `.code` (`KeysmithErrorCode`), optional `.value`, optional `.linkIndex`, and `.cause` |
+
+## Errors
+
+Every Keysmith-originated failure throws a `KeysmithError` (subclass of `Error`, `name: 'KeysmithError'`) with a stable `code: KeysmithErrorCode` so callers can branch on `err.code` instead of matching message text. Errors thrown by caller-provided signers (for example, a user rejecting a wallet prompt) propagate unchanged.
+
+Refused user-supplied values are not interpolated into `err.message`. When non-secret (never set for private keys, passwords, or caller-supplied recipient/owner/bearer arguments), the refused value is exposed on non-enumerable `err.value` so `console.error`, `util.inspect`, and `JSON.stringify` do not leak private group names or accidentally pasted secrets into logs. When a claim chain link fails validation, `err.linkIndex` holds its zero-based index. Underlying errors (such as CBOR decode or WebCrypto failures, excluding private-key validation) are preserved on `err.cause`.
+
+| Code | Meaning |
+| --- | --- |
+| `bad-group` | Group name is empty, padded with whitespace, contains `/`, or is not well-formed Unicode |
+| `commitment-mismatch` | Derived, parent, unwrapped, or group key root key does not match its recorded or claimed commitment |
+| `expired` | Claim chain or read request has expired (`openDelivery` still opens expired deliveries and reports `expired: true`) |
+| `format-1` | Legacy keysmith 0.1.0 (format 1) grant, envelope label, commitment, delivery, presentation, or claim link |
+| `invalid-signature` | Signature is malformed, wrong length, outside secp256k1 bounds, non-canonical (`s`/`v`), or unrecoverable |
+| `malformed` | Invalid input, non-canonical CBOR or grant node, unsupported version (other than 1) or algorithm, unknown fields, mismatched delivery grant/claim descriptor, bad lengths/types, or stale option names |
+| `needs-piece-labels` | Deriving a piece key or checking a group-to-piece claim link requires the piece's envelope labels |
+| `non-deterministic-signer` | `deriveGroupKey` signed the same message twice and received different signatures (RFC 6979 required) |
+| `not-covered` | Valid key, grant, or claim does not cover the requested piece, group, owner, group key, network, or write operation |
+| `piece-mismatch` | Supplied piece labels do not match the requested or signed piece salt, a piece key is used on another piece, or a request names another piece CID |
+| `unwrap-failed` | Grant AES-GCM unwrap failed (addressed to another key or altered) |
+| `widens` | Claim link widens its parent's node or exceeds its parent's `maxDepth` (sets `linkIndex`) |
+| `wrong-bearer` | Delivery is addressed to a different bearer than the bearer inspecting or opening it |
+| `wrong-signer` | Valid signature was produced by the wrong account (not the owner, previous bearer, or final bearer) |
 
 ## Be aware
 

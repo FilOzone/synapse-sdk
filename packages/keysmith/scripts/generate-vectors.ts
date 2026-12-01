@@ -37,6 +37,7 @@ import {
   pieceMetadata,
   readPieceMetadata,
 } from '../src/derive.ts'
+import { KeysmithError, type KeysmithErrorCode } from '../src/errors.ts'
 import type { GroupKeyRef } from '../src/types.ts'
 import { decodeGrant, encodeGrant, publicKeyOf, wrapTo } from '../src/wrap.ts'
 
@@ -461,7 +462,7 @@ async function claimVectors() {
     P2,
     L2,
     'link',
-    /widens group:admin to groupKey/
+    /widens link 1's node/
   )
   const forgedLink = await signed(
     WHO.C,
@@ -513,7 +514,20 @@ async function claimVectors() {
     const signer = i === 0 ? WHO.owner : WHO[ring[i - 1] as Who]
     nine.links.push(await signed(signer, nine, link('groupKey', bearer, ring.length - 1 - i, groupKey)))
   }
-  add('Too long: a chain of nine links', await present(nine, 'A', P1), P1, L1, 'decode', /array of 1 to 8 links/)
+  // Build the 9-link negative fixture via raw CBOR since encodePresentation rejects chains > 8 links.
+  const eightParts = parts(await present({ ...nine, links: nine.links.slice(0, 8) }, 'A', P1))
+  const ninth = nine.links[8] as Claim
+  eightParts.links.push(
+    new Map<number | string, unknown>([
+      [0, 2],
+      [1, ninth.node],
+      [4, hexToBytes(ninth.bearer)],
+      [5, ninth.maxDepth],
+      [7, hexToBytes(ninth.keyCommitment)],
+      [8, hexToBytes(ninth.signature)],
+    ])
+  )
+  add('Too long: a chain of nine links', cbor(eightParts), P1, L1, 'decode', /array of 1 to 8 links/)
 
   // Example 3, one piece
   add('Example 3: B fetches the one piece it was given', e3Bytes, P3, L3, 'served')
@@ -554,7 +568,7 @@ async function claimVectors() {
     P3,
     L3,
     'link',
-    /widens group:agent-memory to piece/
+    /widens link 0's node/
   )
 
   // Attacks on the root: A re-signs it, so the signature is well formed but not the owner's
@@ -660,17 +674,17 @@ async function claimVectors() {
   refuse(
     'A request with an unknown field 3',
     withParts((p) => p.request.set(3, 0)),
-    /request has an unknown field 3/
+    /request has an unknown field/
   )
   refuse(
     'A link with an unknown field 12',
     withParts((p) => p.links[1]?.set(12, 0)),
-    /Link 1 has an unknown field 12/
+    /Link 1 has an unknown field/
   )
   refuse(
     'A link with a text key',
     withParts((p) => p.links[1]?.set('x', 0)),
-    /Link 1 has an unknown field x/
+    /Link 1 has an unknown field/
   )
   refuse(
     'A later link repeating the root-only field 2 (owner)',
@@ -686,7 +700,7 @@ async function claimVectors() {
   refuse(
     'Format version 3',
     withParts((p) => (p.version = 3)),
-    /Unsupported presentation version: 3/
+    /Unsupported presentation version/
   )
   refuse(
     'A link with v = 1 (keysmith 0.1.0)',
@@ -696,7 +710,7 @@ async function claimVectors() {
   refuse(
     'A link with v = 3',
     withParts((p) => p.links[0]?.set(0, 3)),
-    /Unsupported claim link 0 version: 3/
+    /Unsupported claim link 0 version/
   )
   refuse(
     'chainId of 2^53, beyond the integer range',
@@ -789,7 +803,7 @@ async function claimVectors() {
     'piece',
     /A piece salt is 16 random bytes, from newSalt\(\); got 1/
   )
-  const UNSUPPORTED = /Unsupported piece label version: /
+  const UNSUPPORTED = /Unsupported piece label version/
   add('Labels: foc/v 3 is refused', e1Bytes, P1, { ...L1, 'foc/v': 3 }, 'piece', UNSUPPORTED)
   add('Labels: foc/v as the string "3" is refused', e1Bytes, P1, { ...L1, 'foc/v': '3' }, 'piece', UNSUPPORTED)
   const withKey = parts(e1Bytes)
@@ -812,12 +826,15 @@ async function claimVectors() {
       chainId,
       now,
     })
-    let expect: { result: 'served'; node: string; bearer: Address } | { result: 'refused'; step: Step; reason: string }
+    let expect:
+      | { result: 'served'; node: string; bearer: Address }
+      | { result: 'refused'; step: Step; code: KeysmithErrorCode; reason: string }
     try {
       const claim = await run
       expect = { result: 'served', node: claim.node, bearer: claim.bearer }
     } catch (err) {
-      expect = { result: 'refused', step: c.expect as Step, reason: (err as Error).message }
+      if (!(err instanceof KeysmithError)) throw err
+      expect = { result: 'refused', step: c.expect as Step, code: err.code, reason: err.message }
     }
     if ((expect.result === 'served') !== (c.expect === 'served')) {
       throw new Error(`${c.name}: expected ${c.expect}, got ${JSON.stringify(expect)}`)
