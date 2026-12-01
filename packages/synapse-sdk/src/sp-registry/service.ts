@@ -124,10 +124,13 @@ export class SPRegistryService {
 
   /**
    * Remove provider registration
-   * @returns Transaction response
+   * @param options - Options for provider removal
+   * @param options.providerId - On upgraded registries, remove this provider using its payee wallet.
+   * Omit to use the no-argument call (on upgraded registries, the signer must be both provider and payee).
+   * @returns Transaction hash {@link Hash}
    */
-  async removeProvider(): Promise<Hash> {
-    return SP.removeProvider(this._client)
+  async removeProvider(options: { providerId?: bigint } = {}): Promise<Hash> {
+    return SP.removeProvider(this._client, options)
   }
 
   // ========== Provider Queries ==========

@@ -207,6 +207,27 @@ describe('SPRegistryService', () => {
       assert.exists(hash)
       assert.ok(hash.startsWith('0x'))
     })
+
+    it('should remove a provider by ID when the payee is not a registered worker', async () => {
+      const payee = walletClient.account.address
+      server.use(
+        Mocks.JSONRPC({
+          ...Mocks.presets.basic,
+          serviceRegistry: {
+            ...Mocks.presets.basic.serviceRegistry,
+            removeProvider: (args, _value, from) => {
+              assert.deepEqual(args, [1n, '0x'])
+              assert.equal(from.toLowerCase(), payee.toLowerCase())
+              return []
+            },
+          },
+        })
+      )
+
+      assert.isNull(await service.getProviderIdByAddress({ address: payee }))
+      const hash = await service.removeProvider({ providerId: 1n })
+      assert.match(hash, /^0x[0-9a-f]{64}$/)
+    })
   })
 
   describe('Product Operations', () => {
