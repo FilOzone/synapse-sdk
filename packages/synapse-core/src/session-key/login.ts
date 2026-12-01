@@ -12,7 +12,7 @@ import type {
   WaitForTransactionReceiptErrorType,
   WriteContractErrorType,
 } from 'viem'
-import { isAddressEqual, parseEventLogs, zeroAddress } from 'viem'
+import { parseEventLogs, zeroAddress } from 'viem'
 import { simulateContract, writeContract } from 'viem/actions'
 import type { sessionKeyRegistry as sessionKeyRegistryAbi } from '../abis/index.ts'
 import * as Abis from '../abis/index.ts'
@@ -116,7 +116,7 @@ export namespace loginCall {
  * @throws Errors {@link loginCall.ErrorType}
  */
 export function loginCall(options: loginCall.OptionsType) {
-  if (isAddressEqual(options.address, zeroAddress)) {
+  if (options.address === zeroAddress) {
     throw new ValidationError('Session key address cannot be the zero address')
   }
   const chain = asChain(options.chain)

@@ -56,6 +56,12 @@ describe('login', () => {
     it('should throw for the zero address', () => {
       assert.throws(() => loginCall({ chain: calibration, address: zeroAddress }), zeroAddressError)
     })
+
+    it('should not validate a malformed address', () => {
+      const call = loginCall({ chain: calibration, address: '0x123' })
+
+      assert.equal(call.args[0], '0x123')
+    })
   })
 
   describe('login (with mocked RPC)', () => {
