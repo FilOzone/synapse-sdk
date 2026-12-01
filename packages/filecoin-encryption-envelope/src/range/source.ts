@@ -12,7 +12,7 @@ import type { DecodedEnvelope } from '../cose/decode.ts'
 import { createEnvelopeScanner } from '../cose/envelope-scanner.ts'
 import { describeCborType } from '../cose/headers.ts'
 import { InvalidSourceLengthError, MalformedEnvelopeError } from '../errors.ts'
-import { raceAbort, throwIfAborted, toObservedSignal } from '../internal/abort.ts'
+import { raceAbort } from '../internal/abort.ts'
 import { assertArrayBufferBacked } from '../internal/keys.ts'
 
 /** One immutable encoded FEE object, readable by byte range. */
@@ -145,7 +145,6 @@ export function openExactRange(
   offset: number,
   length: number,
   signal?: AbortSignal,
-  observedSignal: AbortSignal | undefined = toObservedSignal(signal),
   cancelOnError = true
 ): ExactRangeReader {
   let readerPromise: Promise<ReadableStreamDefaultReader<Uint8Array>> | undefined
@@ -159,11 +158,11 @@ export function openExactRange(
       readerPromise = (async () => {
         const stream =
           signal === undefined ? await source.openRange(offset, length) : await source.openRange(offset, length, signal)
-        if (observedSignal?.aborted) {
+        if (signal?.aborted) {
           if (stream instanceof ReadableStream) {
-            void stream.cancel(observedSignal.reason).catch(() => undefined)
+            void stream.cancel(signal.reason).catch(() => undefined)
           }
-          throw observedSignal.reason
+          throw signal.reason
         }
         if (!(stream instanceof ReadableStream)) {
           throw new MalformedEnvelopeError(
@@ -179,20 +178,20 @@ export function openExactRange(
   }
 
   async function read(): Promise<Uint8Array<ArrayBuffer> | undefined> {
-    throwIfAborted(observedSignal)
+    signal?.throwIfAborted()
     if (finished) return undefined
     try {
-      const reader = await raceAbort(getReader(), observedSignal, (reason) => {
+      const reader = await raceAbort(getReader(), signal, (reason) => {
         void cancel(reason)
       })
-      throwIfAborted(observedSignal)
-      return await raceAbort(readValidated(reader), observedSignal, (reason) => {
+      signal?.throwIfAborted()
+      return await raceAbort(readValidated(reader), signal, (reason) => {
         void cancel(reason)
       })
     } catch (cause) {
-      if (observedSignal?.aborted) {
-        void cancel(observedSignal.reason)
-        throw observedSignal.reason
+      if (signal?.aborted) {
+        void cancel(signal.reason)
+        throw signal.reason
       }
       if (cancelOnError) {
         // Release the source (e.g. an HTTP body) without blocking error
@@ -272,23 +271,19 @@ export function openExactRange(
  * span of the wrong length (`InvalidSourceLengthError`), fails immediately --
  * no further span is opened after one.
  */
-export async function readEnvelope(
-  source: RandomAccessSource,
-  signal?: AbortSignal,
-  observedSignal: AbortSignal | undefined = toObservedSignal(signal)
-): Promise<DecodedEnvelope> {
-  throwIfAborted(observedSignal)
+export async function readEnvelope(source: RandomAccessSource, signal?: AbortSignal): Promise<DecodedEnvelope> {
+  signal?.throwIfAborted()
   const scanner = createEnvelopeScanner()
   let offset = 0
   let length = Math.min(4096, source.size, MAX_ENVELOPE_SIZE)
 
   while (offset < source.size) {
-    const range = openExactRange(source, offset, length, signal, observedSignal)
+    const range = openExactRange(source, offset, length, signal)
     for (;;) {
       const block = await range.read()
-      if (observedSignal?.aborted) {
-        void range.cancel(observedSignal.reason)
-        throw observedSignal.reason
+      if (signal?.aborted) {
+        void range.cancel(signal.reason)
+        throw signal.reason
       }
       if (block === undefined) break
       let result: ReturnType<typeof scanner.push>
@@ -301,7 +296,7 @@ export async function readEnvelope(
       if (result !== undefined) {
         // Release the remaining probe span without blocking on a hung source cancel().
         void range.cancel()
-        throwIfAborted(observedSignal)
+        signal?.throwIfAborted()
         return result.decoded
       }
     }

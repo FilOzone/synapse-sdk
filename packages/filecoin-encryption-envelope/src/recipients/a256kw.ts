@@ -10,7 +10,6 @@ import type { RecipientInput } from '../cose/encode.ts'
 import type { CborValue } from '../cose/headers.ts'
 import { describeCborType } from '../cose/headers.ts'
 import { MalformedEnvelopeError, RecipientAttemptLimitError } from '../errors.ts'
-import { throwIfAborted } from '../internal/abort.ts'
 import { bytesEqual } from '../internal/bytes.ts'
 import { assertAes256Key } from '../internal/keys.ts'
 import { aesKwUnwrap, aesKwWrap, importAesKwKey } from '../internal/web-crypto.ts'
@@ -174,12 +173,12 @@ export async function createA256KWUnwrapper(
     async (recipients: readonly RecipientInfo[], signal?: AbortSignal): Promise<Uint8Array | undefined> => {
       let attempts = 0
       for (const recipient of recipients) {
-        throwIfAborted(signal)
+        signal?.throwIfAborted()
         if (recipient.alg !== ALG_A256KW) {
           continue
         }
         for (const candidate of selectCandidates(preparedKeys, recipient.kid)) {
-          throwIfAborted(signal)
+          signal?.throwIfAborted()
           if (attempts === maxAttempts) {
             throw new RecipientAttemptLimitError(`Recipient unwrap attempt limit reached: ${maxAttempts} attempts.`)
           }
@@ -196,7 +195,7 @@ export async function createA256KWUnwrapper(
           }
         }
       }
-      throwIfAborted(signal)
+      signal?.throwIfAborted()
       return undefined
     }
   )

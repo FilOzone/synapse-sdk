@@ -33,7 +33,7 @@ import {
   TruncatedCiphertextError,
   UnsupportedSchemeError,
 } from './errors.ts'
-import { assertOptionalAbortSignal, observeAbort, throwIfAborted } from './internal/abort.ts'
+import { assertOptionalAbortSignal, onAbort } from './internal/abort.ts'
 import { type ChunkFramer, createChunkFramer } from './internal/chunk-framer.ts'
 import { assertAes256Key, assertArrayBufferBacked } from './internal/keys.ts'
 import { aesGcmDecrypt, aesGcmEncrypt, importAesGcmKey, randomBytes } from './internal/web-crypto.ts'
@@ -229,6 +229,11 @@ export interface DecryptOptions {
    * returned pair with the exact `signal.reason`, unblocking pending writes
    * and reads, and aborts the `AbortSignal` passed to a `KeyResolver` or
    * `Unwrapper`.
+   *
+   * While the stream is unsettled, the listener on `signal` keeps the stream
+   * reachable so pending reads and `writer.closed` remain abortable. When
+   * reusing a long-lived signal, consume or explicitly cancel/abort unused
+   * streams (or use an operation-scoped signal).
    */
   signal?: AbortSignal
 }
@@ -293,16 +298,11 @@ function createDecryptStream(
     // Only raced against key recovery; an unread stream must not surface this.
   })
 
-  const abortTarget = {
-    cleanup: undefined as (() => void) | undefined,
-    handleAbort(reason: unknown): void {
-      fail(reason)
-    },
-  }
+  let cleanupAbort: (() => void) | undefined
 
   function cleanupSignal(): void {
-    abortTarget.cleanup?.()
-    abortTarget.cleanup = undefined
+    cleanupAbort?.()
+    cleanupAbort = undefined
   }
 
   function abortResolverSignal(reason: unknown): void {
@@ -501,8 +501,7 @@ function createDecryptStream(
       start(controller) {
         readableController = controller
         if (signal !== undefined) {
-          const { cleanup } = observeAbort(signal, abortTarget)
-          abortTarget.cleanup = cleanup
+          cleanupAbort = onAbort(signal, (reason) => fail(reason))
         }
       },
       async pull(controller) {
@@ -591,11 +590,10 @@ function createDecryptStream(
  *
  * Ownership: FEE borrows the returned key bytes only long enough to import
  * them into a non-extractable `CryptoKey` and never zeroes or mutates the
- * caller's buffer. The caller owns the returned bytes and may zero them once
- * the stream settles. If `signal.aborted` becomes `true` before resolution
- * completes, FEE skips validation and import for any late return and never
- * zeroes it — a resolver that produces key bytes after abort should zero them
- * itself instead of returning them.
+ * caller's buffer. The caller owns every key it returns — including one FEE
+ * discards after cancellation (when `signal.aborted` becomes `true` before
+ * import and FEE skips validation and import) — and should zero it once the
+ * stream settles.
  */
 export type KeyResolver = (info: EnvelopeInfo, signal: AbortSignal) => Promise<Uint8Array> | Uint8Array
 
@@ -620,11 +618,9 @@ export type KeyResolver = (info: EnvelopeInfo, signal: AbortSignal) => Promise<U
  *
  * FEE borrows the key bytes (whether passed directly or returned by a
  * `KeyResolver`) only long enough to import them into a non-extractable
- * `CryptoKey` and never zeroes the caller's buffer. Callers own the returned
- * bytes and may zero them once the stream settles. If the stream aborts while
- * the resolver is pending, FEE skips validation and import for any late
- * return; a resolver producing key bytes after `signal.aborted` should zero
- * its own bytes instead of returning them.
+ * `CryptoKey` and never zeroes the caller's buffer. The caller owns every key
+ * it returns — including one FEE discards after cancellation — and should zero
+ * it once the stream settles.
  *
  * Resolver failures are wrapped in `KeyResolutionError` unless the stream
  * aborted; an invalid resolved key is rejected as an invalid CEK. When
@@ -643,7 +639,7 @@ export function decrypt(
   if (typeof key === 'function') {
     const signal = readDecryptOptions(options)
     return createDecryptStream(async (decoded, resolverSignal) => {
-      throwIfAborted(resolverSignal)
+      resolverSignal.throwIfAborted()
       // Built outside the try: only the resolver's own failures are KeyResolutionError.
       const info = toEnvelopeInfo(decoded)
       let resolved: Uint8Array

@@ -51,11 +51,11 @@ export interface RecipientInfo {
  *
  * Ownership: for a custom unwrapper, FEE borrows the returned key bytes only
  * long enough to import them into a non-extractable `CryptoKey` and never
- * zeroes or mutates the caller's buffer. If `signal?.aborted` becomes `true`
- * before recovery settles, FEE skips validation and import for any late return
- * and never zeroes it — an unwrapper producing key bytes after abort should
- * zero them itself instead of returning them. When the built-in unwrapper from
- * `createA256KWUnwrapper` is passed directly, FEE zeroes its own temporary
- * unwrapped buffer after import or on abort/failure.
+ * zeroes or mutates the caller's buffer. The caller owns every key it returns,
+ * including one FEE discards after cancellation (when `signal?.aborted`
+ * becomes `true` before recovery settles and FEE skips validation and import),
+ * and should zero it once the operation settles. When the built-in unwrapper
+ * from `createA256KWUnwrapper` is passed directly, FEE zeroes its own
+ * temporary unwrapped buffer after import or on abort/failure.
  */
 export type Unwrapper = (recipients: readonly RecipientInfo[], signal?: AbortSignal) => Promise<Uint8Array | undefined>

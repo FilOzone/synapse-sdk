@@ -73,7 +73,11 @@ ciphertext bytes than declared fails with `errors.TruncatedCiphertextError`
 and receiving more fails with `errors.ExcessCiphertextError` (both extend
 `errors.InvalidCiphertextLengthError`). Because the header is unauthenticated
 until a chunk tag verifies, these errors report a mismatch with the declared
-length rather than proof of a transport failure or which side was altered.
+length rather than proof of a transport failure or which side was altered. In
+streaming decryption `TruncatedCiphertextError` means the input stream ended
+early; in range decryption (`decryptRange` / `decryptRangeWith`) it means the
+reported `source.size` itself is shorter than declared (a short stored object
+rather than a transient read cutoff).
 
 For a browser `File` and a file handle supplied by the application:
 
@@ -207,10 +211,10 @@ argument aborts if the stream is cancelled, aborted (including via
 
 The library borrows the returned key bytes only long enough to import them into
 a non-extractable `CryptoKey` and never zeroes the caller's buffer. Your
-application owns the returned bytes and may zero them once the stream settles.
-If a resolver produces key bytes after `signal.aborted` is `true`, the library
-skips validation and import and never zeroes the buffer, so the resolver should
-zero its own bytes instead of returning them.
+application owns every key it returns — including one the library discards
+after cancellation (when `signal.aborted` becomes `true` before import and the
+library skips validation and import) — and should zero it once the stream
+settles.
 
 For a range read, call `parse(source)`, validate its metadata, derive the CEK,
 then pass that key and `info.params` to `decryptRange()`.
@@ -229,6 +233,12 @@ then pass that key and `info.params` to `decryptRange()`.
   plaintext block may be reused once its `write()` resolves. For a range read,
   the CEK is borrowed until the `decryptRange()` promise settles, and the source
   until the result stream closes or errors.
+- When passing `options.signal` to `decrypt()`, `decryptWith()`,
+  `decryptRange()`, or `decryptRangeWith()`, the listener on `signal` retains
+  the stream (and, for range reads, its `source`) until the stream settles or
+  `signal` aborts so pending reads and `writer.closed` remain abortable. When
+  reusing a long-lived `AbortSignal`, consume or explicitly cancel unused
+  streams (or use an operation-scoped signal).
 - Application metadata is visible without a key. Its values are authenticated
   only after a content tag verifies. Content tags do not authenticate the
   recipient list or establish sender identity.

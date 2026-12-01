@@ -6,7 +6,6 @@
  * `./keys.ts` for that).
  */
 import { AuthenticationError, CryptoOperationError } from '../errors.ts'
-import { throwIfAborted } from './abort.ts'
 
 /** Web Crypto reports an AEAD tag or AES-KW integrity failure as a DOMException named OperationError. */
 function isOperationError(cause: unknown): boolean {
@@ -133,7 +132,7 @@ export async function aesKwUnwrap(
     throw new CryptoOperationError('AES-256 key unwrap failed before integrity could be checked.', { cause })
   }
 
-  throwIfAborted(signal)
+  signal?.throwIfAborted()
 
   let raw: Uint8Array
   try {

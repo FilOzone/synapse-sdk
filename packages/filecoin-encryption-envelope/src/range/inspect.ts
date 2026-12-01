@@ -20,7 +20,7 @@ import { ALG_AES_256_GCM } from '../constants.ts'
 import type { DecodedEnvelope } from '../cose/decode.ts'
 import { type AppMetadata, describeCborType } from '../cose/headers.ts'
 import { MalformedEnvelopeError } from '../errors.ts'
-import { assertOptionalAbortSignal, throwIfAborted } from '../internal/abort.ts'
+import { assertOptionalAbortSignal } from '../internal/abort.ts'
 import { toRecipientInfo } from '../recipients/info.ts'
 import type { RecipientInfo } from '../recipients/types.ts'
 import { type RandomAccessSource, readEnvelope, toRandomAccessSource } from './source.ts'
@@ -134,8 +134,8 @@ function readParseOptions(options: ParseOptions | undefined): AbortSignal | unde
  */
 export async function parse(source: Uint8Array | RandomAccessSource, options?: ParseOptions): Promise<EnvelopeInfo> {
   const signal = readParseOptions(options)
-  throwIfAborted(signal)
+  signal?.throwIfAborted()
   const decoded = await readEnvelope(toRandomAccessSource(source), signal)
-  throwIfAborted(signal)
+  signal?.throwIfAborted()
   return toEnvelopeInfo(decoded)
 }

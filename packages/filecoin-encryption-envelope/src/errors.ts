@@ -68,7 +68,11 @@ export class InvalidCiphertextLengthError extends EnvelopeError {
  * requires.
  *
  * Describes a mismatch between the observed byte count and the unauthenticated
- * header value, not proof of a transport failure or which side was altered.
+ * header value, not proof of a transport failure or which side was altered. In
+ * streaming decryption this means the input stream ended early; in range
+ * planning (`planRange` / `decryptRange`) it means the reported `source.size`
+ * itself is shorter than declared (a short stored object rather than a
+ * transient read cutoff).
  */
 export class TruncatedCiphertextError extends InvalidCiphertextLengthError {
   override name = 'TruncatedCiphertextError'

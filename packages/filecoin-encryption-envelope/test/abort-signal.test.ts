@@ -64,8 +64,6 @@ async function encryptChunked(plaintext: Uint8Array, extra: Partial<ChunkedEncry
   return pipeBytes(encrypt({ cek: new Uint8Array(FIXED_CEK), chunkSize: CHUNK_SIZE, ...extra }), plaintext)
 }
 
-const trackedSignals = new WeakMap<AbortSignal, Set<EventListenerOrEventListenerObject>>()
-
 function instrumentSignal(signal: AbortSignal, active: Set<EventListenerOrEventListenerObject>): void {
   const originalAdd = signal.addEventListener.bind(signal)
   const originalRemove = signal.removeEventListener.bind(signal)
@@ -94,9 +92,8 @@ function instrumentSignal(signal: AbortSignal, active: Set<EventListenerOrEventL
 }
 
 /**
- * Wrap an AbortController's signal (and any `AbortSignal.any(...)` dependents
- * created from it) so tests can count active `'abort'` listeners and prove
- * none leak after operations settle.
+ * Wrap an AbortController's signal so tests can count active `'abort'`
+ * listeners and prove none leak after operations settle.
  */
 function trackedAbortController(): {
   controller: AbortController
@@ -106,7 +103,6 @@ function trackedAbortController(): {
   const controller = new AbortController()
   const { signal } = controller
   const active = new Set<EventListenerOrEventListenerObject>()
-  trackedSignals.set(signal, active)
   instrumentSignal(signal, active)
 
   return { controller, signal, activeAbortListeners: () => active.size }
@@ -128,26 +124,6 @@ async function countImportKeyCalls<T>(fn: (getCount: () => number) => Promise<T>
 }
 
 describe('AbortSignal support', () => {
-  const originalAbortSignalAny = AbortSignal.any
-  before(() => {
-    if (typeof originalAbortSignalAny === 'function') {
-      AbortSignal.any = ((signals: Iterable<AbortSignal>) => {
-        const list = Array.from(signals)
-        const dependent = originalAbortSignalAny.call(AbortSignal, list)
-        for (const sourceSignal of list) {
-          const active = trackedSignals.get(sourceSignal)
-          if (active !== undefined) {
-            trackedSignals.set(dependent, active)
-            instrumentSignal(dependent, active)
-          }
-        }
-        return dependent
-      }) as typeof AbortSignal.any
-    }
-  })
-  after(() => {
-    AbortSignal.any = originalAbortSignalAny
-  })
   describe('options validation', () => {
     it('rejects non-object options on all four entry points', async () => {
       const encoded = await encryptChunked(deterministicPlaintext(100), { recipients: [recipient(KEK_A, KID_A)] })
@@ -1438,73 +1414,6 @@ describe('AbortSignal support', () => {
       assert.ok(seenSignal instanceof AbortSignal)
       assert.strictEqual(seenSignal.aborted, true)
       assert.ok(seenSignal.reason instanceof TruncatedCiphertextError)
-    })
-
-    it('ignores synthetic abort events on live signals and still observes real aborts after stopImmediatePropagation()', async () => {
-      const plaintext = deterministicPlaintext(200)
-      const encoded = await encryptChunked(plaintext, { recipients: [recipient(KEK_A, KID_A)] })
-      const unwrapper = await createA256KWUnwrapper([{ kek: KEK_A, kid: KID_A }])
-
-      // 1. Synthetic Event('abort') must NOT abort decrypt / decryptWith / decryptRange / parse.
-      const liveController = new AbortController()
-      const { writable, readable } = decrypt(new Uint8Array(FIXED_CEK), { signal: liveController.signal })
-      liveController.signal.dispatchEvent(new Event('abort'))
-      assert.strictEqual(liveController.signal.aborted, false)
-      assert.deepStrictEqual(await pipeBytes({ writable, readable }, encoded), plaintext)
-
-      const rangeRes = await decryptRange(
-        encoded,
-        new Uint8Array(FIXED_CEK),
-        { offset: 0 },
-        {
-          signal: liveController.signal,
-        }
-      )
-      liveController.signal.dispatchEvent(new Event('abort'))
-      assert.deepStrictEqual(concatBytes(...(await readAllChunks(rangeRes.stream))), plaintext)
-
-      const info = await parse(encoded, { signal: liveController.signal })
-      assert.strictEqual(info.scheme, 'chunked')
-
-      // 2. An earlier listener calling stopImmediatePropagation() must NOT block real abort(null).
-      const blockedController = new AbortController()
-      blockedController.signal.addEventListener('abort', (event) => {
-        event.stopImmediatePropagation()
-      })
-      const resolverEntered = deferred<void>()
-      const blockedPair = decrypt(
-        (_info, _sig) => {
-          resolverEntered.resolve()
-          return new Promise<Uint8Array>(() => {
-            // Stays pending until aborted.
-          })
-        },
-        { signal: blockedController.signal }
-      )
-      const writer = blockedPair.writable.getWriter()
-      await writer.write(encoded.subarray(0, decodeEnvelope(encoded).envelopeLength))
-      const pendingRead = blockedPair.readable.getReader().read()
-      await resolverEntered.promise
-
-      blockedController.abort(null)
-      await assert.rejects(pendingRead, (err) => err === null)
-      await assert.rejects(writer.closed, (err) => err === null)
-
-      // Also verify decryptWith with stopImmediatePropagation().
-      const blockedWithController = new AbortController()
-      blockedWithController.signal.addEventListener('abort', (event) => {
-        event.stopImmediatePropagation()
-      })
-      const blockedRange = await decryptRangeWith(
-        encoded,
-        unwrapper,
-        { offset: 0 },
-        {
-          signal: blockedWithController.signal,
-        }
-      )
-      blockedWithController.abort(null)
-      await assert.rejects(blockedRange.stream.getReader().read(), (err) => err === null)
     })
 
     it('preserves exact signal.reason on both sides even if a resolver abort listener calls writer.abort() or reader.cancel()', async () => {

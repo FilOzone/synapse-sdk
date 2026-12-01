@@ -333,7 +333,10 @@ detached ciphertext length for the same object version. Reject a negative, non-i
 or offset, and any mismatch. A shorter ciphertext than `C` raises `TruncatedCiphertextError` and a
 longer one raises `ExcessCiphertextError` (both subclasses of `InvalidCiphertextLengthError`); as
 `P` is unauthenticated until a chunk tag verifies, these report a mismatch with the declared length
-rather than proof of a transport failure. The mapping is unambiguous:
+rather than proof of a transport failure. In streaming decryption `TruncatedCiphertextError` means
+the input stream ended early; in range planning (`planRange` / `decryptRange`) it means the reported
+`source.size` itself is shorter than declared (a short stored object rather than a transient read
+cutoff). The mapping is unambiguous:
 `P + 16 × max(1, ceil(P / S))` is strictly increasing in `P`, so one ciphertext length admits
 exactly one valid `P`.
 
@@ -467,9 +470,9 @@ function decryptWith(
 // via options.signal), or fails (never on successful EOF). That info is
 // unauthenticated: check it (an allowed scope, say) before fetching a key. FEE
 // borrows the returned bytes only long enough to import them into a
-// non-extractable CryptoKey and never zeroes the caller's buffer; callers own
-// the bytes and may zero them once the stream settles. A resolver producing key
-// bytes after signal.aborted should zero them itself instead of returning them.
+// non-extractable CryptoKey and never zeroes the caller's buffer; the caller
+// owns every key it returns — including one FEE discards after cancellation —
+// and should zero it once the stream settles.
 // A resolver failure becomes KeyResolutionError unless the signal aborted; an
 // invalid key, InvalidKeyError.
 type KeyResolver = (info: EnvelopeInfo, signal: AbortSignal) => Promise<Uint8Array> | Uint8Array
@@ -624,15 +627,19 @@ may be read as late as its first read. A source block may be reused once its `wr
 returned by a `KeyResolver` or custom `Unwrapper` is caller-owned and borrowed the same way as a
 directly passed one: the library borrows the bytes only long enough to import them into a
 non-extractable `CryptoKey`, never zeroes the buffer, and skips validation and import if the stream
-or signal aborted before recovery settled. Callers may zero the returned bytes once the operation
-settles, and a callback that produces a key after `signal.aborted` becomes `true` should zero its own
-bytes instead of returning them. When the built-in unwrapper from `recipients.createA256KWUnwrapper`
+or signal aborted before recovery settled. The caller owns every key it returns — including one the
+library discards after cancellation — and should zero it once the operation settles. When the
+built-in unwrapper from `recipients.createA256KWUnwrapper`
 is passed directly to `decryptWith`, `decryptRangeWith`, or `aesGcm.decryptWith`, the library zeroes
 its own temporary unwrapped key buffer after importing it (and on any abort or validation discard
 path), and skips raw export if aborted before export.
 
 Range reads split the two: the CEK is borrowed until the `decryptRange` promise settles, since the key
 is imported before it resolves, and the source is borrowed until the result stream closes or errors.
+When `options.signal` is supplied to `decrypt`, `decryptWith`, `decryptRange`, or `decryptRangeWith`,
+its abort listener retains the stream (and, for range reads, its `source`) until the stream settles
+or `signal` aborts; callers sharing a long-lived `AbortSignal` should consume or explicitly cancel
+unused streams (or use an operation-scoped signal).
 
 ### Random-access source contract
 

@@ -1,7 +1,6 @@
 import { TAG_ENCRYPT0 } from '../cose/constants.ts'
 import type { DecodedEnvelope } from '../cose/decode.ts'
 import { NoUsableRecipientError, RecipientUnwrapError } from '../errors.ts'
-import { throwIfAborted } from '../internal/abort.ts'
 import { assertAes256Key } from '../internal/keys.ts'
 import { importAesGcmKey } from '../internal/web-crypto.ts'
 import { toRecipientInfo } from './info.ts'
@@ -36,7 +35,7 @@ async function recoverCek(
   ownedByPackage: boolean,
   signal?: AbortSignal
 ): Promise<Uint8Array<ArrayBuffer>> {
-  throwIfAborted(signal)
+  signal?.throwIfAborted()
   if (decoded.tag === TAG_ENCRYPT0) {
     throw new NoUsableRecipientError(
       'No usable recipient: this envelope is COSE_Encrypt0 and carries no recipients; supply the CEK directly instead.'
@@ -89,7 +88,7 @@ export async function recoverCekKey(
   const ownedByPackage = builtInUnwrappers.has(unwrapper)
   const cek = await recoverCek(decoded, unwrapper, ownedByPackage, signal)
   try {
-    throwIfAborted(signal)
+    signal?.throwIfAborted()
     return await importAesGcmKey(cek, 'decrypt', false)
   } finally {
     if (ownedByPackage) {

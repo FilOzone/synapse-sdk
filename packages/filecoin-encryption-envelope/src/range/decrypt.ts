@@ -8,15 +8,7 @@ import type { DecodedEnvelope } from '../cose/decode.ts'
 import { encStructure } from '../cose/enc-structure.ts'
 import { describeCborType } from '../cose/headers.ts'
 import { InvalidSourceLengthError, MalformedEnvelopeError, UnsupportedSchemeError } from '../errors.ts'
-import {
-  assertOptionalAbortSignal,
-  createPrivateAbortController,
-  deriveExternalSignal,
-  observeAbort,
-  raceAbort,
-  throwIfAborted,
-  toObservedSignal,
-} from '../internal/abort.ts'
+import { assertOptionalAbortSignal, onAbort, raceAbort } from '../internal/abort.ts'
 import { assertAes256Key } from '../internal/keys.ts'
 import { aesGcmDecrypt, importAesGcmKey } from '../internal/web-crypto.ts'
 import { deriveChunkNonce } from '../nonce.ts'
@@ -56,6 +48,11 @@ export interface RangeDecryptOptions {
   /**
    * Optional cancellation signal covering setup (envelope read, key recovery/import)
    * and the lifetime of the returned `RangeResult.stream`.
+   *
+   * While `stream` is unsettled, the listener on `signal` keeps the stream (and
+   * its `source`) reachable so pending reads remain abortable. When reusing a
+   * long-lived signal, consume or explicitly cancel unused streams (or use an
+   * operation-scoped signal).
    */
   signal?: AbortSignal
 }
@@ -151,9 +148,8 @@ function createRangeStream(
   signal?: AbortSignal
 ): ReadableStream<Uint8Array> {
   const stride = chunkSize + TAG_SIZE
-  const streamAbortController = createPrivateAbortController()
+  const streamAbortController = new AbortController()
   const streamSignal = streamAbortController.signal
-  const adapterSignal = deriveExternalSignal(streamSignal)
   let index = plan.firstChunk
   let remainingToEmit = plan.rangeLength
 
@@ -187,23 +183,18 @@ function createRangeStream(
     },
   }
 
-  function throwIfStopped(): void {
-    throwIfAborted(streamSignal)
-  }
-
   return new ReadableStream<Uint8Array>(
     {
       start(controller) {
         state.streamController = controller
         if (signal !== undefined) {
-          const { cleanup } = observeAbort(signal, state)
-          state.cleanupAbort = cleanup
+          state.cleanupAbort = onAbort(signal, (reason) => state.handleAbort(reason))
         }
       },
       async pull(controller) {
         let reader: ExactRangeReader | undefined
         try {
-          throwIfStopped()
+          streamSignal.throwIfAborted()
 
           if (state.opened === undefined) {
             // `cancelOnError: false` lets this stream's catch error the output
@@ -213,7 +204,6 @@ function createRangeStream(
               source,
               plan.ciphertextSpan.offset,
               plan.ciphertextSpan.length,
-              adapterSignal,
               streamSignal,
               false
             )
@@ -224,7 +214,7 @@ function createRangeStream(
           const isLastPiece = index === plan.lastChunk
           const pieceLength = isLastPiece ? plan.lastChunkCipherLength : stride
           const piece = await state.opened.pieces.readPiece(pieceLength)
-          throwIfStopped()
+          streamSignal.throwIfAborted()
 
           // The size-derived layout decides finality, never "last piece of this span".
           const isFinalChunk = index === plan.chunkCount - 1
@@ -232,13 +222,13 @@ function createRangeStream(
           // Decrypt before reading again: `piece` may be a view into a block
           // the source could reuse or overwrite on the next read.
           let plaintext = await raceAbort(aesGcmDecrypt(keyed.cekKey, nonce, keyed.additionalData, piece), streamSignal)
-          throwIfStopped()
+          streamSignal.throwIfAborted()
 
           if (isLastPiece) {
             // Confirms the source has nothing left beyond the planned span,
             // before this final piece's plaintext is ever released.
             const extra = await reader.read()
-            throwIfStopped()
+            streamSignal.throwIfAborted()
             if (extra !== undefined) {
               throw new InvalidSourceLengthError('Invalid range source: produced extra bytes beyond the planned span.')
             }
@@ -297,15 +287,13 @@ async function createRangeResult(
   getCekKey: (decoded: DecodedEnvelope, signal: AbortSignal | undefined) => Promise<CryptoKey>
 ): Promise<RangeResult> {
   const { params, signal } = readRangeOptions(options)
-  const observedSignal = toObservedSignal(signal)
-  throwIfAborted(observedSignal)
+  signal?.throwIfAborted()
   const randomAccessSource = toRandomAccessSource(source)
 
   // With params, the envelope is never read: `paramsState` hands back the
   // one this package already decoded when it created them.
-  const decoded =
-    params === undefined ? await readEnvelope(randomAccessSource, signal, observedSignal) : paramsState(params).decoded
-  throwIfAborted(observedSignal)
+  const decoded = params === undefined ? await readEnvelope(randomAccessSource, signal) : paramsState(params).decoded
+  signal?.throwIfAborted()
   if (decoded.protectedHeader.alg !== ALG_CHUNKED_AES_256_GCM_STREAM) {
     throw new UnsupportedSchemeError(
       `Unsupported content algorithm ${decoded.protectedHeader.alg}: range decryption requires alg ${ALG_CHUNKED_AES_256_GCM_STREAM}.`
@@ -321,21 +309,15 @@ async function createRangeResult(
     range
   )
 
-  throwIfAborted(observedSignal)
-  const cekKey = await raceAbort(getCekKey(decoded, signal), observedSignal)
-  throwIfAborted(observedSignal)
+  signal?.throwIfAborted()
+  const cekKey = await raceAbort(getCekKey(decoded, signal), signal)
+  signal?.throwIfAborted()
   const additionalData = encStructure(decoded.tag, decoded.protectedHeader.bytes)
   // Copied: retained for every chunk over the life of the stream.
   const baseNonce = new Uint8Array(decoded.protectedHeader.iv)
 
   return {
-    stream: createRangeStream(
-      randomAccessSource,
-      plan,
-      chunkSize,
-      { cekKey, additionalData, baseNonce },
-      observedSignal
-    ),
+    stream: createRangeStream(randomAccessSource, plan, chunkSize, { cekKey, additionalData, baseNonce }, signal),
     rangeLength: plan.rangeLength,
     totalPlaintextLength: plan.totalPlaintextLength,
     // A copy: the stream opens `plan.ciphertextSpan` later, so a caller

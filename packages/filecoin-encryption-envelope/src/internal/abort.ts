@@ -1,185 +1,76 @@
 /**
  * Internal `AbortSignal` helpers shared by streaming and range decryption.
- *
- * Uses a private dependent signal (`AbortSignal.any([signal])`) so synthetic
- * `dispatchEvent(new Event('abort'))` calls on a live caller signal cannot
- * trigger false aborts, earlier listeners calling `stopImmediatePropagation()`
- * cannot swallow real aborts, and cross-realm `AbortSignal` instances (such as
- * from same-origin iframes) work natively.
  */
 import { describeCborType } from '../cose/headers.ts'
 import { MalformedEnvelopeError } from '../errors.ts'
 
-const abortSignalAbortedGetter =
-  typeof AbortSignal === 'undefined'
-    ? undefined
-    : Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')?.get
-
-function isAbortSignal(value: unknown): value is AbortSignal {
-  if (typeof AbortSignal === 'undefined') return false
-  if (typeof value !== 'object' || value === null) return false
-  if (abortSignalAbortedGetter === undefined) {
-    return value instanceof AbortSignal
-  }
-  try {
-    abortSignalAbortedGetter.call(value)
-    return true
-  } catch {
-    return false
-  }
-}
-
 /** Validate an optional caller-supplied `AbortSignal` (including cross-realm signals). */
 export function assertOptionalAbortSignal(value: unknown): asserts value is AbortSignal | undefined {
-  if (value !== undefined && !isAbortSignal(value)) {
+  if (value === undefined) return
+  try {
+    AbortSignal.any([value as AbortSignal])
+  } catch {
     throw new MalformedEnvelopeError(`Invalid options.signal: expected an AbortSignal, got ${describeCborType(value)}.`)
   }
 }
 
-const observedSignals = new WeakSet<AbortSignal>()
-
 /**
- * Create an internal `AbortController` whose `signal` is never handed directly
- * to external code, so `toObservedSignal` can observe it in O(1) without
- * allocating a new `AbortSignal.any` wrapper on every operation.
- */
-export function createPrivateAbortController(): AbortController {
-  const controller = new AbortController()
-  observedSignals.add(controller.signal)
-  return controller
-}
-
-/**
- * Derive an external-facing dependent signal that mirrors `signal` without
- * allowing external listeners or synthetic events to affect `signal` itself.
- */
-export function deriveExternalSignal(signal: AbortSignal): AbortSignal {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
-    return AbortSignal.any([signal])
-  }
-  return signal
-}
-
-/**
- * Derive a private dependent `AbortSignal` that follows `signal`'s real abort
- * state without being affected by synthetic `'abort'` events or
- * `stopImmediatePropagation()` on `signal`.
+ * Invoke `callback` once with `signal.reason` if `signal` is already aborted
+ * or when it aborts; returns a cleanup function that removes the listener.
  *
- * Idempotent for signals already created by this module.
+ * Retains `callback` strongly until `cleanup()` is called so callers holding
+ * only a pending stream promise (`reader.read()`, `writer.closed`, etc.) still
+ * receive cancellation.
  */
-export function toObservedSignal(signal: AbortSignal | undefined): AbortSignal | undefined {
-  if (signal === undefined) return undefined
-  if (observedSignals.has(signal)) return signal
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
-    const dependent = AbortSignal.any([signal])
-    observedSignals.add(dependent)
-    return dependent
-  }
-  return signal
-}
-
-/** Throw the exact `signal.reason` if `signal` is already aborted. */
-export function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) {
-    throw signal.reason
-  }
-}
-
-/** Target notified when an observed `AbortSignal` aborts. */
-export interface AbortObserverTarget {
-  handleAbort(reason: unknown): void
-}
-
-/**
- * Observe `signal` through a private dependent signal until `cleanup()` is
- * called on settlement.
- *
- * Retains `target` strongly while active so callers that hold only a pending
- * stream promise (`reader.read()`, `writer.closed`, etc.) without keeping the
- * stream or handle alive still receive cancellation with the exact reason.
- */
-export function observeAbort(
-  signal: AbortSignal,
-  target: AbortObserverTarget
-): { observed: AbortSignal; cleanup: () => void } {
-  const observed = toObservedSignal(signal) ?? signal
-  if (observed.aborted) {
-    target.handleAbort(observed.reason)
-    return {
-      observed,
-      cleanup: () => {
-        // Already aborted before attaching a listener.
-      },
+export function onAbort(signal: AbortSignal, callback: (reason: unknown) => void): () => void {
+  if (signal.aborted) {
+    callback(signal.reason)
+    return () => {
+      // Already aborted before attaching a listener.
     }
   }
-
-  let cleaned = false
-
+  const cleanup = () => signal.removeEventListener('abort', listener)
   const listener = () => {
-    if (!observed.aborted) return
     cleanup()
-    target.handleAbort(observed.reason)
+    callback(signal.reason)
   }
-
-  const cleanup = () => {
-    if (cleaned) return
-    cleaned = true
-    observed.removeEventListener('abort', listener)
-  }
-
-  observed.addEventListener('abort', listener)
-
-  return { observed, cleanup }
+  signal.addEventListener('abort', listener, { once: true })
+  return cleanup
 }
 
 /**
- * Race `promise` against `signal` aborting.
- *
- * Rejects promptly with the exact `signal.reason` if `signal` is already
- * aborted or aborts before `promise` settles, even if `promise` ignores the
- * signal or never settles. Always removes its `'abort'` listener once either
- * side settles, and attaches a handler to `promise` so a late rejection never
- * becomes an unhandled rejection.
+ * Race `promise` against `signal` aborting, rejecting with `signal.reason`.
+ * Removes its listener on settlement and suppresses late rejections from `promise`.
  */
 export function raceAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
-  onAbort?: (reason: unknown) => void
+  onAbortCallback?: (reason: unknown) => void
 ): Promise<T> {
-  const observed = toObservedSignal(signal)
-  if (observed === undefined) {
-    return promise
-  }
-  if (observed.aborted) {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
     promise.catch(() => undefined)
-    onAbort?.(observed.reason)
-    return Promise.reject(observed.reason)
+    onAbortCallback?.(signal.reason)
+    return Promise.reject(signal.reason)
   }
 
   return new Promise<T>((resolve, reject) => {
-    const cleanup = () => {
-      observed.removeEventListener('abort', handleAbort)
-    }
-    const handleAbort = () => {
-      if (!observed.aborted) return
-      cleanup()
-      onAbort?.(observed.reason)
-      reject(observed.reason)
-    }
-
-    observed.addEventListener('abort', handleAbort)
+    const cleanup = onAbort(signal, (reason) => {
+      onAbortCallback?.(reason)
+      reject(reason)
+    })
     promise.then(
       (value) => {
         cleanup()
-        if (observed.aborted) {
-          reject(observed.reason)
+        if (signal.aborted) {
+          reject(signal.reason)
           return
         }
         resolve(value)
       },
       (cause) => {
         cleanup()
-        reject(observed.aborted ? observed.reason : cause)
+        reject(signal.aborted ? signal.reason : cause)
       }
     )
   })
