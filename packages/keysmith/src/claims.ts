@@ -597,7 +597,8 @@ function checkStep(
   parent: Pick<Claim, 'node' | 'maxDepth'>,
   child: Pick<Claim, 'node' | 'maxDepth'>,
   piece: PieceLabels | undefined,
-  index: number
+  index: number,
+  unchecked?: number[]
 ): void {
   if (parent.maxDepth < 1 || child.maxDepth > parent.maxDepth - 1) {
     throw new KeysmithError('widens', `Link ${index} exceeds link ${index - 1}'s maxDepth`, {
@@ -610,7 +611,19 @@ function checkStep(
   let narrower: boolean
   if (from.kind === 'groupKey') narrower = true
   else if (to.kind === 'piece') {
-    if (!piece) {
+    if (from.kind === 'piece' && from.salt !== to.salt) narrower = false
+    else if (piece) {
+      if (pieceNodeOf(piece) !== `piece:${to.salt}`) {
+        throw new KeysmithError('piece-mismatch', `The piece labels given do not match link ${index}'s piece node`, {
+          linkIndex: index,
+          value: own(rawLabels(piece), 'foc/salt'),
+        })
+      }
+      narrower = reaches(parent.node, piece)
+    } else if (unchecked) {
+      unchecked.push(index)
+      return
+    } else {
       throw new KeysmithError(
         'needs-piece-labels',
         `Link ${index} names a piece: checking it needs the piece's labels`,
@@ -619,13 +632,6 @@ function checkStep(
         }
       )
     }
-    if (pieceNodeOf(piece) !== `piece:${to.salt}`) {
-      throw new KeysmithError('piece-mismatch', `The piece labels given do not match link ${index}'s piece node`, {
-        linkIndex: index,
-        value: own(rawLabels(piece), 'foc/salt'),
-      })
-    }
-    narrower = reaches(parent.node, piece)
   } else narrower = from.kind === 'group' && to.kind === 'group' && within(from.path, to.path)
   if (!narrower) {
     throw new KeysmithError('widens', `Link ${index} widens link ${index - 1}'s node`, {
@@ -667,8 +673,12 @@ export async function verifyChain(
   return verifyLinks(chain, options.piece)
 }
 
-/** Every check of a chain except its expiry. */
-async function verifyLinks(chain: ClaimChain, piece: PieceLabels | undefined): Promise<VerifiedClaim> {
+/**
+ * Every check of a chain except its expiry. When `unchecked` is provided, piece
+ * links that cannot be checked without envelope labels are recorded there so
+ * subsequent signatures, depth limits, and decidable narrowing still run.
+ */
+async function checkLinks(chain: ClaimChain, piece: PieceLabels | undefined, unchecked?: number[]): Promise<Claim> {
   const { links } = chain
   if (links.length < 1 || links.length > MAX_CHAIN_LENGTH) {
     throw new KeysmithError('malformed', `A chain has 1 to ${MAX_CHAIN_LENGTH} links`)
@@ -688,9 +698,14 @@ async function verifyLinks(chain: ClaimChain, piece: PieceLabels | undefined): P
     if ((await recoverIssuer(chain, link, i)) !== parent.bearer) {
       throw new KeysmithError('wrong-signer', `Link ${i} is not signed by link ${i - 1}'s bearer`, { linkIndex: i })
     }
-    checkStep(parent, link, piece, i)
+    checkStep(parent, link, piece, i, unchecked)
   }
-  const last = links.at(-1) as Claim
+  return links.at(-1) as Claim
+}
+
+/** Every check of a chain except its expiry. */
+async function verifyLinks(chain: ClaimChain, piece: PieceLabels | undefined): Promise<VerifiedClaim> {
+  const last = await checkLinks(chain, piece)
   return {
     owner: chain.owner,
     groupKeyId: chain.groupKeyId,
@@ -767,6 +782,79 @@ export async function verifyPresentation(
     })
   }
   return claim
+}
+
+/** Options for {@link inspectDelivery}. */
+export interface InspectDeliveryOptions {
+  /** Unix seconds used to compute `expired`; defaults to now. */
+  now?: number
+}
+
+/**
+ * Verified chain metadata from {@link inspectDelivery}, before any piece's
+ * envelope labels are available and without unwrapping the key.
+ */
+export interface InspectedDelivery {
+  chain: ClaimChain
+  /**
+   * The root signer's address from the verified claim chain.
+   *
+   * This is a verified claim chain lookup hint (for finding storage providers
+   * before downloading), not proof that the delivery applies to a specific
+   * piece until {@link openDelivery} completes with the piece's labels.
+   */
+  owner: Address
+  /** Whether the claim chain has expired (`chain.expires <= now`). */
+  expired: boolean
+  /**
+   * Indexes in `chain.links` whose narrowing to a piece could not be checked
+   * without the piece's labels. Empty when every step was decided. Pass the
+   * piece's labels to {@link openDelivery} to complete verification.
+   */
+  uncheckedLinks: readonly number[]
+}
+
+/**
+ * Inspect a delivery for `bearer` before the piece's envelope labels are
+ * available: decode strictly, verify every signature, `maxDepth`, every
+ * narrowing step decidable without labels, the final bearer, and that the
+ * wrapped grant names the final claim, without unwrapping any key or returning
+ * a {@link VerifiedClaim}.
+ *
+ * When a link narrows to a piece and needs the piece's labels to verify, its
+ * index is recorded in `uncheckedLinks` and checking continues across all
+ * remaining links. The returned `owner` is a verified claim chain lookup hint
+ * (for locating providers before download), not proof that the delivery
+ * applies to a specific piece until {@link openDelivery} completes with the
+ * piece's labels.
+ *
+ * As with {@link openDelivery}, an expired delivery still inspects and reports
+ * `expired: true`.
+ *
+ * @throws With the reason the delivery is refused.
+ */
+export async function inspectDelivery(
+  bearer: Address,
+  bytes: Uint8Array,
+  options: InspectDeliveryOptions = {}
+): Promise<InspectedDelivery> {
+  if (typeof bearer !== 'string' || !isAddress(bearer, { strict: false })) {
+    throw new KeysmithError('malformed', 'inspectDelivery bearer must be an address')
+  }
+  const expectedBearer = getAddress(bearer)
+  const { chain, grant } = decodeDelivery(bytes)
+  const uncheckedLinks: number[] = []
+  const last = await checkLinks(chain, undefined, uncheckedLinks)
+  if (last.bearer !== expectedBearer) {
+    throw new KeysmithError('wrong-bearer', 'This delivery is for another bearer')
+  }
+  assertGrantNamesClaim(grant, { owner: chain.owner, groupKeyId: chain.groupKeyId, node: last.node })
+  return {
+    chain,
+    owner: chain.owner,
+    expired: chain.expires <= (options.now ?? Math.floor(Date.now() / 1000)),
+    uncheckedLinks,
+  }
 }
 
 /**

@@ -5,15 +5,19 @@ import { bytesToHex, hexToBytes } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import {
   authorizationHeader,
+  type ClaimChain,
   decodeDelivery,
   decodePresentation,
   delegateClaim,
   encodeDelivery,
   encodePresentation,
+  inspectDelivery,
+  keyCommitmentOf,
   MAX_REQUEST_LIFETIME,
   openDelivery,
   type PieceLabels,
   pickGrant,
+  READ_GRANT_TYPES,
   reaches,
   rootClaim,
   signRequest,
@@ -23,6 +27,7 @@ import {
 } from '../src/claims.ts'
 import {
   commitment,
+  DOMAIN,
   deriveGroupKey,
   grantDescriptor,
   keyForEnvelope,
@@ -227,6 +232,10 @@ describe('claims', () => {
     assert.deepStrictEqual([...grant.subarray(0, 3)], [0xa7, 0x00, 0x02])
     assert.throws(() => decodeDelivery(wrap(double)), /Not a grant: the bytes are not canonical CBOR/)
     await assert.rejects(openDelivery(aKey, wrap(double), { now }), /Not a grant: the bytes are not canonical CBOR/)
+    await assert.rejects(
+      inspectDelivery(a.address, wrap(double), { now }),
+      /Not a grant: the bytes are not canonical CBOR/
+    )
     const fields = [...(decode(grant, { useMaps: true }) as Map<number, unknown>)].reverse()
     const reordered = new Uint8Array([0xa7, ...fields.flatMap(([k, v]) => [...encode(k), ...encode(v)])])
     assert.throws(() => decodeDelivery(wrap(reordered)), /Not a grant: the bytes are not canonical CBOR/)
@@ -1440,5 +1449,370 @@ describe('claims', () => {
       assert.deepStrictEqual(ok.value.key, aliceKey)
       assert.equal(findZeroed(ok.zeroed, aliceKey), undefined, 'successfully returned key must not be zeroed')
     })
+  })
+
+  it('inspects a group-to-piece delivery before download, then opens it once labels arrive', async () => {
+    const { chain, groupKey, key: team } = await root('group:team', 1)
+    const salt = newSalt()
+    const piece = labels('team/notes', salt)
+    const pieceNode = `piece:${salt}` as const
+    const delegated = await delegateClaim(a, chain, {
+      node: pieceNode,
+      parentKey: team,
+      bearer: b.address,
+      maxDepth: 0,
+      piece,
+      pieceCid: PIECE,
+    })
+    const grant = await wrapTo(publicKeyOf(bKey), delegated.nodeKey, grantDescriptor(ref, pieceNode))
+    const delivery = encodeDelivery(delegated.chain, grant)
+
+    // Before fetching the envelope, inspectDelivery verifies signatures, bearer, depth, and grant binding
+    const inspected = await inspectDelivery(b.address, delivery, { now })
+    assert.deepStrictEqual(inspected.chain, delegated.chain)
+    assert.equal(inspected.owner, owner.address)
+    assert.equal(inspected.expired, false)
+    assert.deepStrictEqual(inspected.uncheckedLinks, [1])
+    assert.equal('key' in inspected, false)
+    assert.equal('claim' in inspected, false)
+    assert.equal('grant' in inspected, false)
+
+    // Accepts a lowercased bearer address and reports expiry without throwing
+    const lower = await inspectDelivery(b.address.toLowerCase() as Address, delivery, { now: expires })
+    assert.equal(lower.owner, owner.address)
+    assert.equal(lower.expired, true)
+    assert.deepStrictEqual(lower.uncheckedLinks, [1])
+
+    // openDelivery still refuses without labels or with mismatched group / salt
+    await assert.rejects(
+      openDelivery(bKey, delivery, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'needs-piece-labels' &&
+        err.linkIndex === 1 &&
+        /needs the piece's labels/.test(err.message)
+    )
+    await assert.rejects(
+      openDelivery(bKey, delivery, { now, piece: labels('other', salt) }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'widens' &&
+        err.linkIndex === 1 &&
+        err.value === pieceNode &&
+        /Link 1 widens link 0's node/.test(err.message) &&
+        !err.message.includes(pieceNode)
+    )
+    const otherSalt = newSalt()
+    await assert.rejects(
+      openDelivery(bKey, delivery, { now, piece: labels('team/notes', otherSalt) }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'piece-mismatch' &&
+        err.linkIndex === 1 &&
+        err.value === otherSalt &&
+        /do not match link 1's piece node/.test(err.message)
+    )
+
+    // With matching labels, openDelivery completes verification and unwraps the piece key
+    const opened = await openDelivery(bKey, delivery, { now, piece })
+    assert.deepEqual(opened.key, keyForEnvelope(groupKey, { 'foc/v': 2, ...piece }))
+    assert.equal(opened.claim.owner, owner.address)
+    assert.equal(opened.claim.node, pieceNode)
+    assert.equal(opened.expired, false)
+  })
+
+  it('inspects plain non-deferred deliveries with an empty uncheckedLinks list', async () => {
+    const { chain: groupKeyChain, groupKey } = await root('groupKey', 1)
+    const gkDelivery = encodeDelivery(
+      groupKeyChain,
+      await wrapTo(publicKeyOf(aKey), groupKey, grantDescriptor(ref, 'groupKey'))
+    )
+    const gkInspected = await inspectDelivery(a.address, gkDelivery, { now })
+    assert.equal(gkInspected.owner, owner.address)
+    assert.equal(gkInspected.expired, false)
+    assert.deepStrictEqual(gkInspected.uncheckedLinks, [])
+
+    // group -> narrower group
+    const { chain: teamChain, key: teamKey } = await root('group:team', 1)
+    const sub = await delegateClaim(a, teamChain, {
+      node: 'group:team/alice',
+      parentKey: teamKey,
+      bearer: b.address,
+      maxDepth: 0,
+    })
+    const subDelivery = encodeDelivery(
+      sub.chain,
+      await wrapTo(publicKeyOf(bKey), sub.nodeKey, grantDescriptor(ref, 'group:team/alice'))
+    )
+    assert.deepStrictEqual((await inspectDelivery(b.address, subDelivery, { now })).uncheckedLinks, [])
+
+    // groupKey -> piece (decidable without labels)
+    const piece = labels('team/notes', newSalt())
+    const pieceNode = `piece:${piece['foc/salt']}` as const
+    const fromRoot = await delegateClaim(a, groupKeyChain, {
+      node: pieceNode,
+      parentKey: groupKey,
+      bearer: b.address,
+      maxDepth: 0,
+      piece,
+    })
+    const fromRootDelivery = encodeDelivery(
+      fromRoot.chain,
+      await wrapTo(publicKeyOf(bKey), fromRoot.nodeKey, grantDescriptor(ref, pieceNode))
+    )
+    assert.deepStrictEqual((await inspectDelivery(b.address, fromRootDelivery, { now })).uncheckedLinks, [])
+
+    // 1-link piece root (no narrowing step)
+    const pieceRoot = await rootClaim(owner, {
+      ...ref,
+      chainId,
+      groupKey,
+      node: pieceNode,
+      bearer: a.address,
+      maxDepth: 0,
+      expires,
+      piece,
+    })
+    const pieceRootDelivery = encodeDelivery(
+      pieceRoot.chain,
+      await wrapTo(publicKeyOf(aKey), pieceRoot.nodeKey, grantDescriptor(ref, pieceNode))
+    )
+    assert.deepStrictEqual((await inspectDelivery(a.address, pieceRootDelivery, { now })).uncheckedLinks, [])
+  })
+
+  it('rejects bad signatures (including after a deferred link), wrong bearer, bad depth, widening, and mismatched grants', async () => {
+    const cKey = generatePrivateKey()
+    const c = privateKeyToAccount(cKey)
+    const signRawLink = async (
+      signer: typeof a,
+      chain: ClaimChain,
+      link: { node: string; bearer: Address; maxDepth: number; keyCommitment: Hex }
+    ) => {
+      // Ensure low-s signature using rootClaim/delegateClaim's EIP-712 payload
+      const raw = await signer.signTypedData({
+        domain: DOMAIN,
+        types: READ_GRANT_TYPES,
+        primaryType: 'ReadGrant',
+        message: {
+          v: 2,
+          node: link.node,
+          owner: chain.owner,
+          groupKeyId: chain.groupKeyId,
+          bearer: link.bearer,
+          maxDepth: link.maxDepth,
+          chainId: chain.chainId,
+          keyCommitment: link.keyCommitment,
+          groupKeyCommitment: chain.groupKeyCommitment,
+          expires: BigInt(chain.expires),
+        },
+      })
+      const bytes = hexToBytes(raw)
+      const n = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n
+      let v = (bytes[64] as number) < 27 ? (bytes[64] as number) + 27 : (bytes[64] as number)
+      let s = BigInt(bytesToHex(bytes.subarray(32, 64)))
+      if (s > n >> 1n) {
+        s = n - s
+        v = v === 27 ? 28 : 27
+      }
+      const signature =
+        `${bytesToHex(bytes.subarray(0, 32))}${s.toString(16).padStart(64, '0')}${v.toString(16)}` as Hex
+      return { ...link, signature }
+    }
+
+    const { chain: team2, key: teamKey } = await root('group:team', 2)
+    const salt = newSalt()
+    const piece = labels('team/notes', salt)
+    const pieceNode = `piece:${salt}` as const
+    const hop1 = await delegateClaim(a, team2, {
+      node: pieceNode,
+      parentKey: teamKey,
+      bearer: b.address,
+      maxDepth: 1,
+      piece,
+    })
+    const hop2 = await delegateClaim(b, hop1.chain, {
+      node: pieceNode,
+      parentKey: hop1.nodeKey,
+      bearer: c.address,
+      maxDepth: 0,
+      piece,
+    })
+    const cGrant = await wrapTo(publicKeyOf(cKey), hop2.nodeKey, grantDescriptor(ref, pieceNode))
+    const validThreeHop = encodeDelivery(hop2.chain, cGrant)
+
+    // Valid 3-hop chain (group:team -> piece -> piece): both piece links are unchecked, then openDelivery succeeds
+    const inspected = await inspectDelivery(c.address, validThreeHop, { now })
+    assert.equal(inspected.owner, owner.address)
+    assert.deepStrictEqual(inspected.uncheckedLinks, [1, 2])
+    assert.deepEqual((await openDelivery(cKey, validThreeHop, { now, piece })).key, hop2.nodeKey)
+
+    // Malformed / format-1 delivery bytes
+    await assert.rejects(
+      inspectDelivery(c.address, new Uint8Array([0xff]), { now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.cause instanceof Error
+    )
+    await assert.rejects(
+      inspectDelivery(c.address, encode([1, [], new Uint8Array()]), { now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'format-1'
+    )
+
+    // Invalid bearer argument (including accidentally passing a private key — must not echo it or attach it on value)
+    await assert.rejects(
+      inspectDelivery('0xnope' as Address, validThreeHop, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === undefined &&
+        /bearer must be an address/.test(err.message) &&
+        !err.message.includes('0xnope')
+    )
+    await assert.rejects(
+      inspectDelivery(cKey, validThreeHop, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'malformed' &&
+        err.value === undefined &&
+        /bearer must be an address/.test(err.message) &&
+        !err.message.includes(cKey)
+    )
+
+    // Wrong bearer
+    await assert.rejects(
+      inspectDelivery(stranger.address, validThreeHop, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'wrong-bearer' && /another bearer/.test(err.message)
+    )
+    await assert.rejects(
+      inspectDelivery(b.address, validThreeHop, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError && err.code === 'wrong-bearer' && /another bearer/.test(err.message)
+    )
+
+    // Bad signature AFTER a deferred link (link 2 signed by stranger instead of b)
+    const badSigLink2 = await signRawLink(stranger, hop1.chain, {
+      node: pieceNode,
+      bearer: c.address,
+      maxDepth: 0,
+      keyCommitment: keyCommitmentOf(hop2.nodeKey),
+    })
+    const badSigAfterDeferred = encodeDelivery({ ...hop1.chain, links: [...hop1.chain.links, badSigLink2] }, cGrant)
+    await assert.rejects(
+      inspectDelivery(c.address, badSigAfterDeferred, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'wrong-signer' &&
+        err.linkIndex === 2 &&
+        /Link 2 is not signed by link 1's bearer/.test(err.message)
+    )
+
+    // Invalid maxDepth AFTER a deferred link (link 2 has maxDepth 1 when link 1 has maxDepth 1)
+    const deepLink2 = await signRawLink(b, hop1.chain, {
+      node: pieceNode,
+      bearer: c.address,
+      maxDepth: 1,
+      keyCommitment: keyCommitmentOf(hop2.nodeKey),
+    })
+    const deepAfterDeferred = encodeDelivery({ ...hop1.chain, links: [...hop1.chain.links, deepLink2] }, cGrant)
+    await assert.rejects(
+      inspectDelivery(c.address, deepAfterDeferred, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'widens' &&
+        err.linkIndex === 2 &&
+        /Link 2 exceeds link 1's maxDepth/.test(err.message)
+    )
+
+    // Invalid maxDepth ON a deferred link (root has maxDepth 0, link 1 narrows to piece)
+    const { chain: team0 } = await root('group:team', 0)
+    const deepDeferredLink = await signRawLink(a, team0, {
+      node: pieceNode,
+      bearer: b.address,
+      maxDepth: 0,
+      keyCommitment: keyCommitmentOf(hop1.nodeKey),
+    })
+    const deepDeferredDelivery = encodeDelivery(
+      { ...team0, links: [...team0.links, deepDeferredLink] },
+      await wrapTo(publicKeyOf(bKey), hop1.nodeKey, grantDescriptor(ref, pieceNode))
+    )
+    await assert.rejects(
+      inspectDelivery(b.address, deepDeferredDelivery, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'widens' &&
+        err.linkIndex === 1 &&
+        /Link 1 exceeds link 0's maxDepth/.test(err.message)
+    )
+
+    // Invalid widening AFTER a deferred link: piece -> group, piece -> groupKey, piece:A -> piece:B
+    for (const wider of ['group:team/notes', 'groupKey', `piece:${newSalt()}`] as const) {
+      const widerLink2 = await signRawLink(b, hop1.chain, {
+        node: wider,
+        bearer: c.address,
+        maxDepth: 0,
+        keyCommitment: keyCommitmentOf(hop2.nodeKey),
+      })
+      const widerGrant = await wrapTo(publicKeyOf(cKey), hop2.nodeKey, grantDescriptor(ref, wider))
+      const widerDelivery = encodeDelivery({ ...hop1.chain, links: [...hop1.chain.links, widerLink2] }, widerGrant)
+      await assert.rejects(
+        inspectDelivery(c.address, widerDelivery, { now }),
+        (err: unknown) =>
+          err instanceof KeysmithError &&
+          err.code === 'widens' &&
+          err.linkIndex === 2 &&
+          err.value === wider &&
+          /Link 2 widens link 1's node/.test(err.message) &&
+          !err.message.includes(wider)
+      )
+    }
+
+    // Invalid widening without piece links (group:team -> group:other)
+    const widenedGroupLink = await signRawLink(a, team2, {
+      node: 'group:other',
+      bearer: b.address,
+      maxDepth: 0,
+      keyCommitment: keyCommitmentOf(teamKey),
+    })
+    const widenedGroupDelivery = encodeDelivery(
+      { ...team2, links: [...team2.links, widenedGroupLink] },
+      await wrapTo(publicKeyOf(bKey), teamKey, grantDescriptor(ref, 'group:other'))
+    )
+    await assert.rejects(
+      inspectDelivery(b.address, widenedGroupDelivery, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'widens' &&
+        err.linkIndex === 1 &&
+        err.value === 'group:other' &&
+        /Link 1 widens link 0's node/.test(err.message) &&
+        !err.message.includes('group:other')
+    )
+
+    // Grant does not match the final claim (crafted bypassing encodeDelivery's check)
+    const [, rawLinks] = decode(validThreeHop, { useMaps: true }) as [number, unknown]
+    const mismatchedGrant = await wrapTo(publicKeyOf(cKey), hop2.nodeKey, grantDescriptor(ref, 'group:team'))
+    await assert.rejects(
+      inspectDelivery(c.address, encode([2, rawLinks, encodeGrant(mismatchedGrant)]), { now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && /another node/.test(err.message)
+    )
+    const otherOwnerGrant = await wrapTo(
+      publicKeyOf(cKey),
+      hop2.nodeKey,
+      grantDescriptor({ owner: stranger.address, groupKeyId: keyId }, pieceNode)
+    )
+    await assert.rejects(
+      inspectDelivery(c.address, encode([2, rawLinks, encodeGrant(otherOwnerGrant)]), { now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && /another node/.test(err.message)
+    )
+
+    // Bad root signature (tampered expiry)
+    const tamperedRoot = encodeDelivery({ ...hop2.chain, expires: expires + 86400 }, cGrant)
+    await assert.rejects(
+      inspectDelivery(c.address, tamperedRoot, { now }),
+      (err: unknown) =>
+        err instanceof KeysmithError &&
+        err.code === 'wrong-signer' &&
+        err.linkIndex === 0 &&
+        /not signed by the owner/.test(err.message)
+    )
   })
 })

@@ -503,6 +503,32 @@ grant". So an application can keep reading what it already holds, but cannot
 fetch from a gating provider, or share onward, on an old claim. Show `expired` to
 the user rather than ignoring it: they will need a new grant before fetching.
 
+##### Inspecting before fetching a piece's labels
+
+When a group grant was narrowed to a single piece, `openDelivery` needs the piece's
+envelope labels (`{ piece }`) to check that the parent group reaches the piece. A
+reader opening a share link before downloading the piece can check everything else
+first with `inspectDelivery`:
+
+```ts
+const inspected = await Keysmith.inspectDelivery(myAccount.address, delivery)
+// inspected.owner: verified claim chain lookup hint for finding providers
+// inspected.expired: whether the claim has expired
+// inspected.uncheckedLinks: link indexes that still need the piece's labels
+
+// After fetching the piece and reading its envelope labels, finish verification and unwrap:
+const { key, claim } = await Keysmith.openDelivery(myPrivateKey, delivery, { piece: labels })
+```
+
+`inspectDelivery` decodes the delivery strictly and verifies every signature,
+`maxDepth`, every narrowing step decidable without labels, the final bearer, and
+that the wrapped grant names the final claim. It does not unwrap or return any key,
+and does not return a `VerifiedClaim`.
+
+ℹ️ NOTE: `inspected.owner` is a verified claim chain lookup hint (for discovering
+storage providers before downloading), **not proof that the delivery applies to a
+specific piece** until `openDelivery` completes with the piece's envelope labels.
+
 #### Sub-delegating a narrower node
 
 An application holding a suitably delegated session key can create onward grants:
@@ -586,7 +612,10 @@ const { key } = await Keysmith.openDelivery(T, delivery)
 ```
 
 T also signs the recipient's requests to gating providers, so a share link fetches as well as
-decrypts.
+decrypts. When the delivery narrows a group grant to one piece, call
+`inspectDelivery(privateKeyToAccount(T).address, delivery)` first to get the verified
+`owner` lookup hint and `chain` for fetching the envelope, then call
+`openDelivery(T, delivery, { piece: labels })` once you have the piece's labels.
 
 ### Claims on the wire
 
@@ -764,6 +793,7 @@ a new dataset's metadata too.
 | `rootClaim(wallet, { owner, groupKeyId, chainId, groupKey, node, bearer, maxDepth, expires, piece?, pieceCid?, now? })` | The owner-signed root of a claim chain → `{ chain, nodeKey }`; refuses an `expires` already past |
 | `delegateClaim(signer, chain, { parentKey, node, bearer, maxDepth, piece?, pieceCid?, now? })` | A narrower link, signed by the chain's final bearer, with its key derived from `parentKey` → `{ chain, nodeKey }`; refuses an expired chain |
 | `encodeDelivery(chain, grant)` / `decodeDelivery(bytes)` | A claim chain and its grant, as one blob for the new bearer |
+| `inspectDelivery(bearer, bytes, { now? })` | Verify a delivery's signatures, bearer, depth, non-piece narrowing and grant binding without unwrapping the key → `{ chain, owner, expired, uncheckedLinks }`; `owner` is a lookup hint until `openDelivery` completes with the piece's labels |
 | `openDelivery(privateKey, bytes, { now?, piece? })` | Verify a delivery and unwrap its key, checked against the owner-signed commitment; opens an expired one, reporting `expired` |
 | `signRequest(signer, chain, { pieceCid, expires, now? })` | A request for one piece, by the final bearer; any provider holding it may serve it. Refuses an expired chain, or an `expires` more than `MAX_REQUEST_LIFETIME` ahead or already past |
 | `authorizationHeader(signer, chain, { pieceCid, expiresIn?, now? })` | `FOC-Grant <base64url presentation>`, the `Authorization` header for one gated request. Refuses as `signRequest` does |
