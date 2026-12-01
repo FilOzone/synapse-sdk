@@ -191,7 +191,7 @@ export class PieceBatchingService {
         dataSet,
         wait: this.options.wait,
         serviceURL: context.provider.pdp.serviceURL,
-        payee: context.provider.serviceProvider,
+        payee: context.provider.payee,
         payer: this.synapse.client.account.address,
         metadata: context.dataSetMetadata,
         cdn: context.withCDN,

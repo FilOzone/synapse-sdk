@@ -56,7 +56,7 @@ export type CreateDataSetAndAddPiecesCommit = {
   clientDataSetId: string
   /** Add pieces signature nonce as a decimal string. */
   nonce: string
-  /** The address that receives payments (service provider). */
+  /** The provider's registered payment address. */
   payee: Address
   /** The address that pays for the storage. */
   payer: Address
@@ -219,7 +219,7 @@ export async function prepareAddPieces(
 
 export namespace prepareCreateDataSetAndAddPieces {
   export type OptionsType = {
-    /** The address that will receive payments (service provider). */
+    /** The provider's registered payment address. */
     payee: Address
     /** The pieces to add to the new data set. */
     pieces: PieceInput[]
@@ -249,6 +249,7 @@ export namespace prepareCreateDataSetAndAddPieces {
  * ```ts
  * import * as SP from '@filoz/synapse-core/sp'
  * import * as Piece from '@filoz/synapse-core/piece'
+ * import { getPDPProvider } from '@filoz/synapse-core/sp-registry'
  * import { calibration } from '@filoz/synapse-core/chains'
  * import { createWalletClient, http } from 'viem'
  * import { privateKeyToAccount } from 'viem/accounts'
@@ -258,11 +259,13 @@ export namespace prepareCreateDataSetAndAddPieces {
  *   chain: calibration,
  *   transport: http(),
  * })
- * const serviceURL = 'https://pdp.example.com'
+ * const provider = await getPDPProvider(client, { providerId: 1n })
+ * if (!provider) throw new Error('Provider not found')
+ * const serviceURL = provider.pdp.serviceURL
  * const pieceCid = Piece.from('bafkzcibcaabffs4jcd4iheeo5wisbmurjb7l4xgpmzgyzrenebvjjhsbwgx4smy')
  *
  * const commit = await SP.prepareCreateDataSetAndAddPieces(client, {
- *   payee: '0x1234567890123456789012345678901234567890', // the provider's service address
+ *   payee: provider.payee,
  *   metadata: { project: 'photos' },
  *   pieces: [{ pieceCid }],
  * })

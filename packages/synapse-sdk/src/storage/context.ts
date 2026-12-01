@@ -637,7 +637,7 @@ export class StorageContext {
     }
 
     return SP.prepareCreateDataSetAndAddPieces(signer, {
-      payee: this._provider.serviceProvider,
+      payee: this._provider.payee,
       payer: this._synapse.client.account.address,
       metadata: this._dataSetMetadata,
       cdn: this._withCDN,
@@ -760,7 +760,7 @@ export class StorageContext {
           }
         : {
             ...sharedOptions,
-            payee: this._provider.serviceProvider,
+            payee: this._provider.payee,
             payer: this._synapse.client.account.address,
             cdn: this._withCDN,
             metadata: this._dataSetMetadata,
@@ -869,7 +869,7 @@ export class StorageContext {
         options.commit == null
           ? await SP.createDataSetAndAddPieces(client, {
               cdn: this._withCDN,
-              payee: this._provider.serviceProvider,
+              payee: this._provider.payee,
               payer: this._synapse.client.account.address,
               recordKeeper: this._chain.contracts.fwss.address,
               pieces: options.pieces.map((p) => ({ pieceCid: p.pieceCid, metadata: p.pieceMetadata })),
