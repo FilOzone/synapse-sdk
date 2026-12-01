@@ -244,7 +244,7 @@ export function encodeGrant<G extends Grant>(grant: G): Uint8Array {
  * before unwrapping, or to pass to {@link holdingOf}.
  *
  * @throws If the bytes are not one canonical CBOR map holding a version 2
- * grant, with every field the right type and size and no unknown numbered field.
+ * grant, with every field the right type and size, a canonical node, and no unknown numbered field.
  */
 export function decodeGrant(bytes: Uint8Array): DecodedGrant {
   let map: unknown
@@ -270,6 +270,20 @@ export function decodeGrant(bytes: Uint8Array): DecodedGrant {
     }
   }
   assertFormatVersion(map.get(FIELD.v), 'grant')
+  const node = text(map.get(FIELD.node), 'A grant node')
+  let isCanonical = false
+  let canonicalCause: unknown
+  try {
+    isCanonical = canonicalNode(node) === node
+  } catch (cause) {
+    canonicalCause = cause
+  }
+  if (!isCanonical) {
+    throw new KeysmithError('malformed', 'Not a grant: its node is not canonical', {
+      value: node,
+      ...(canonicalCause === undefined ? {} : { cause: canonicalCause }),
+    })
+  }
   const field = (key: number, name: string, length: number): Hex => {
     const value = map.get(key)
     if (!(value instanceof Uint8Array) || value.length !== length) {
@@ -280,7 +294,7 @@ export function decodeGrant(bytes: Uint8Array): DecodedGrant {
   return {
     ...info,
     v: 2,
-    node: text(map.get(FIELD.node), 'A grant node'),
+    node,
     owner: field(FIELD.owner, 'owner', 20),
     groupKeyId: field(FIELD.groupKeyId, 'groupKeyId', 16),
     alg: ALG,

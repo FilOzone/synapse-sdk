@@ -271,6 +271,44 @@ describe('wrapTo / unwrapWith', () => {
     assert.deepStrictEqual(await unwrapWith(recipient, bytes), await groupKeyOf(), 'the canonical bytes still open')
   })
 
+  it('refuses a grant whose node is not canonical at decode time, without echoing it', async () => {
+    const groupKey = await groupKeyOf()
+    const recipient = generatePrivateKey()
+    const cafeKey = keyForGroup(groupKey, 'caf\u00e9')
+    const grant = await wrapTo(publicKeyOf(recipient), cafeKey, grantDescriptor(ref, 'group:caf\u00e9'))
+    const bytes = encodeGrant(grant)
+    const fields = decode(bytes, { useMaps: true }) as Map<number | string, unknown>
+    const withNode = (node: string) => {
+      const m = new Map(fields)
+      m.set(1, node)
+      return encode(m)
+    }
+    const refused = [
+      ['invalid piece salt', 'piece:not-a-salt'],
+      ['non-NFC group path', 'group:cafe\u0301'],
+      ['uppercase piece salt', `piece:${newSalt().toUpperCase().replace('0X', '0x')}`],
+      ['unrecognised node', 'keyspace'],
+    ] as const
+    for (const [name, badNode] of refused) {
+      const input = withNode(badNode)
+      const isNonCanonical = (err: unknown) => {
+        assert.ok(err instanceof KeysmithError, name)
+        assert.equal(err.code, 'malformed', name)
+        assert.equal(err.value, badNode, name)
+        assert.match(err.message, /Not a grant: its node is not canonical/, name)
+        assert.ok(!err.message.includes(badNode), `${name}: error must not echo the bad node`)
+        return true
+      }
+      assert.throws(() => decodeGrant(input), isNonCanonical, name)
+      await assert.rejects(unwrapWith(recipient, input), isNonCanonical, name)
+    }
+
+    const decoded = decodeGrant(bytes)
+    assert.deepStrictEqual(decoded, grant)
+    assert.deepStrictEqual(await unwrapWith(recipient, decoded), cafeKey)
+    await assert.rejects(unwrapWith(generatePrivateKey(), decoded), /does not open with this key/)
+  })
+
   it('says plainly when a well-formed grant does not open', async () => {
     const recipient = generatePrivateKey()
     const grant = await wrapTo(publicKeyOf(recipient), await groupKeyOf(), descriptor)
