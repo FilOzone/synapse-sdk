@@ -1376,7 +1376,6 @@ InvalidSignature(address expected, address actual)
     const mockPieceCidStr = 'bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy'
     const mockUuid = '12345678-1234-1234-1234-123456789012'
 
-    // Create valid test data (minimum 127 bytes)
     function createTestData(size: number): Uint8Array {
       return new Uint8Array(size).fill(0x42)
     }
@@ -1424,6 +1423,7 @@ InvalidSignature(address expected, address actual)
       } catch (error) {
         assert.instanceOf(error, InvalidUploadSizeError)
         assert.include(error.message, 'Invalid upload size')
+        assert.include(error.message, 'Empty data cannot be uploaded')
       }
     })
 
