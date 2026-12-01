@@ -16,6 +16,8 @@ import {
 import type { MetadataObject } from '../src/utils/metadata.ts'
 
 const pieceCid = Piece.from('bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy')
+// Empty piece (0 bytes): below MIN_UPLOAD_SIZE because PDP cannot prove a piece with no data.
+const emptyPieceCid = Piece.from('bafkzcibcp4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy')
 const validSizePieceCid = Piece.from('bafkzcibcaabffs4jcd4iheeo5wisbmurjb7l4xgpmzgyzrenebvjjhsbwgx4smy')
 const maxMetadata = { aaa: 'x'.repeat(96), bbb: 'y'.repeat(96), ccc: 'z'.repeat(96) }
 const tooLongValue = { name: 'x'.repeat(97) }
@@ -203,7 +205,7 @@ describe('assertPieceValid', () => {
   })
 
   it('should reject an out-of-range PieceCID size', () => {
-    assert.throws(() => assertPieceValid({ pieceCid }), InvalidUploadSizeError)
+    assert.throws(() => assertPieceValid({ pieceCid: emptyPieceCid }), InvalidUploadSizeError)
   })
 
   it('should reject invalid metadata', () => {

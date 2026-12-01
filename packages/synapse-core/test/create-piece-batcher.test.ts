@@ -42,7 +42,8 @@ const client = createWalletClient({
 
 const pieceCidA = Piece.from('bafkzcibcaabffs4jcd4iheeo5wisbmurjb7l4xgpmzgyzrenebvjjhsbwgx4smy')
 const pieceCidB = Piece.from('bafkzcibeqcad6efnpwn62p5vvs5x3nh3j7xkzfgb3xtitcdm2hulmty3xx4tl3wace')
-const tooSmallPieceCid = Piece.from('bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy')
+// Empty piece (0 bytes): below MIN_UPLOAD_SIZE because PDP cannot prove a piece with no data.
+const tooSmallPieceCid = Piece.from('bafkzcibcp4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy')
 
 const mockTxHash = '0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890' as const
 const mockTxHash2 = '0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef' as const
