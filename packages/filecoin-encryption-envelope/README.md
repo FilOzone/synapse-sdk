@@ -179,23 +179,38 @@ validate any scope or identifier before using it for a key lookup.
 
 ```ts
 // allowedScope and keyStore are supplied by your application.
-const resolver: fee.KeyResolver = async (info) => {
+const resolver: fee.KeyResolver = async (info, signal) => {
   const scope = info.appMetadata?.scope
   const salt = info.appMetadata?.salt
   if (scope !== allowedScope || typeof salt !== 'string' || !/^[0-9a-f]{32}$/.test(salt)) {
     throw new Error('Envelope metadata is not allowed for this key lookup')
   }
   // keyStore is your application or key-management library.
-  return keyStore.deriveCek({ scope, salt })
+  const cek = await keyStore.deriveCek({ scope, salt, signal })
+  if (signal.aborted) {
+    cek.fill(0)
+    throw signal.reason
+  }
+  return cek
 }
 
 await encryptedSource.pipeThrough(fee.decrypt(resolver)).pipeTo(plaintextSink)
 ```
 
 The resolver runs at most once, before any chunk is decrypted. Its checks control
-which key may be requested; they do not authenticate the metadata. For a range
-read, call `parse(source)`, validate its metadata, derive the CEK, then pass
-that key and `info.params` to `decryptRange()`.
+which key may be requested; they do not authenticate the metadata. The `signal`
+argument aborts if the stream is cancelled, aborted (including via
+`options.signal`), or fails, and does not abort on successful completion.
+
+The library borrows the returned key bytes only long enough to import them into
+a non-extractable `CryptoKey` and never zeroes the caller's buffer. Your
+application owns the returned bytes and may zero them once the stream settles.
+If a resolver produces key bytes after `signal.aborted` is `true`, the library
+skips validation and import and never zeroes the buffer, so the resolver should
+zero its own bytes instead of returning them.
+
+For a range read, call `parse(source)`, validate its metadata, derive the CEK,
+then pass that key and `info.params` to `decryptRange()`.
 
 ## Security and limits
 
@@ -203,10 +218,13 @@ that key and `info.params` to `decryptRange()`.
   zero. The library validates their shape but cannot tell whether they are
   secret, unpredictable, or fresh.
 - Streaming options, including keys and metadata, are borrowed until the stream
-  closes or errors. Do not modify or clear them while it is running. A plaintext
-  block may be reused once its `write()` resolves. For a range read, the CEK is
-  borrowed until the `decryptRange()` promise settles, and the source until the
-  result stream closes or errors.
+  closes or errors. The library borrows raw key bytes only long enough to
+  import them into a non-extractable `CryptoKey` and never zeroes caller-owned
+  buffers; do not modify or clear them while the stream is running, and zero
+  them once the stream settles if desired. A plaintext block may be reused once
+  its `write()` resolves. For a range read, the CEK is borrowed until the
+  `decryptRange()` promise settles, and the source until the result stream
+  closes or errors.
 - Application metadata is visible without a key. Its values are authenticated
   only after a content tag verifies. Content tags do not authenticate the
   recipient list or establish sender identity.

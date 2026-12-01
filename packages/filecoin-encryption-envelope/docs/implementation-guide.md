@@ -463,11 +463,16 @@ function decryptWith(
 // Derives or fetches the CEK from the decoded envelope, e.g. from a salt and
 // scope in appMetadata. Called at most once, after the envelope decodes and
 // before any chunk is decrypted, with the same EnvelopeInfo parse() returns
-// (and the caller's AbortSignal when provided). That info is unauthenticated:
-// check it (an allowed scope, say) before fetching a key. A returned key is
-// borrowed until the stream settles. A resolver failure becomes
-// KeyResolutionError unless the signal aborted; an invalid key, InvalidKeyError.
-type KeyResolver = (info: EnvelopeInfo, signal?: AbortSignal) => Promise<Uint8Array> | Uint8Array
+// and an AbortSignal that aborts if the stream is cancelled, aborted (including
+// via options.signal), or fails (never on successful EOF). That info is
+// unauthenticated: check it (an allowed scope, say) before fetching a key. FEE
+// borrows the returned bytes only long enough to import them into a
+// non-extractable CryptoKey and never zeroes the caller's buffer; callers own
+// the bytes and may zero them once the stream settles. A resolver producing key
+// bytes after signal.aborted should zero them itself instead of returning them.
+// A resolver failure becomes KeyResolutionError unless the signal aborted; an
+// invalid key, InvalidKeyError.
+type KeyResolver = (info: EnvelopeInfo, signal: AbortSignal) => Promise<Uint8Array> | Uint8Array
 
 // ── whole-object AES-GCM (scheme 1), exported as fee.aesGcm ─────────────────
 namespace aesGcm {
@@ -601,8 +606,10 @@ the unwrapper; it is not an unsupported content scheme.
 
 Operations borrow caller inputs while they may still read them. Callers MUST NOT modify plaintext,
 encoded bytes, keys, recipient objects, or metadata until the returned promise settles. The library
-does not modify caller-owned inputs or retain key bytes after the operation settles; callers may
-clear their keys afterward. Values retained
+does not modify or zero caller-owned inputs and does not retain key bytes after the operation
+settles; raw keys are borrowed only long enough to import them into a non-extractable `CryptoKey`
+(unless recipient wrapping requires extractability), and callers own the buffers and may zero them
+afterward. Values retained
 beyond a call or passed to an unwrapper are copied where needed. Byte inputs passed to Web Crypto
 MUST be backed by an ordinary `ArrayBuffer`; a `SharedArrayBuffer`-backed view is rejected with the
 relevant input error.
@@ -610,7 +617,11 @@ relevant input error.
 Streaming operations follow the same rule, with the stream in place of the promise: option buffers
 (CEK, recipient KEKs and kids, metadata) stay borrowed until the returned stream closes or errors, and
 may be read as late as its first read. A source block may be reused once its `write()` resolves. A key
-returned by a `KeyResolver` is borrowed the same way as a directly passed one.
+returned by a `KeyResolver` is caller-owned and borrowed the same way as a directly passed one: the
+library borrows the bytes only long enough to import them into a non-extractable `CryptoKey`, never
+zeroes the buffer, and skips validation and import if the stream aborted before the resolver settled.
+Callers may zero the returned bytes once the stream settles, and a resolver that produces a key after
+`signal.aborted` becomes `true` should zero its own bytes instead of returning them.
 
 Range reads split the two: the CEK is borrowed until the `decryptRange` promise settles, since the key
 is imported before it resolves, and the source is borrowed until the result stream closes or errors.

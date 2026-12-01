@@ -826,7 +826,7 @@ describe('AbortSignal support', () => {
       assert.strictEqual(activeAbortListeners(), 0)
     })
 
-    it('aborts decrypt while KeyResolver is pending, forwards signal, unblocks write, and discards late key without import', async () => {
+    it('aborts decrypt while KeyResolver is pending, aborts resolver signal with reason, unblocks write, and discards late key without import', async () => {
       const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 3))
       const resolverEntered = deferred<void>()
       const resolverGate = deferred<Uint8Array>()
@@ -848,20 +848,59 @@ describe('AbortSignal support', () => {
         pendingWrite.catch(() => undefined)
         const pendingRead = reader.read()
         await resolverEntered.promise
-        assert.strictEqual(seenSignal, signal)
+        assert.ok(seenSignal instanceof AbortSignal)
+        assert.strictEqual(seenSignal.aborted, false)
 
         const reason = new Error('abort while KeyResolver pending')
         controller.abort(reason)
 
         await assert.rejects(pendingRead, (err) => err === reason)
         await assert.rejects(pendingWrite, (err) => err === reason)
+        assert.strictEqual(seenSignal.aborted, true)
+        assert.strictEqual(seenSignal.reason, reason)
         assert.strictEqual(activeAbortListeners(), 0)
 
-        // Resolver ignores signal and resolves late: key must not be imported.
-        resolverGate.resolve(new Uint8Array(FIXED_CEK))
+        // Resolver ignores signal and resolves late: key must not be imported or zeroed.
+        const lateKey = new Uint8Array(FIXED_CEK)
+        const lateKeySnapshot = new Uint8Array(lateKey)
+        resolverGate.resolve(lateKey)
         await flushTasks()
         assert.strictEqual(getImportCalls(), 0)
+        assert.deepStrictEqual(lateKey, lateKeySnapshot)
       })
+    })
+
+    it('aborts the KeyResolver signal on reader cancel even when options.signal stays unaborted, cleaning up listeners', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 2))
+      const resolverEntered = deferred<void>()
+      let seenSignal: AbortSignal | undefined
+
+      const resolver: KeyResolver = (_info, sig) => {
+        seenSignal = sig
+        resolverEntered.resolve()
+        return new Promise<Uint8Array>(() => {
+          // Stays pending until cancel.
+        })
+      }
+
+      const { signal, activeAbortListeners } = trackedAbortController()
+      const { writable, readable } = decrypt(resolver, { signal })
+      const writer = writable.getWriter()
+      await writer.write(encoded.subarray(0, decodeEnvelope(encoded).envelopeLength))
+
+      const reader = readable.getReader()
+      const pendingRead = reader.read()
+      await resolverEntered.promise
+
+      const cancelReason = new Error('cancel with unaborted options.signal')
+      await reader.cancel(cancelReason)
+      await pendingRead
+
+      assert.ok(seenSignal instanceof AbortSignal)
+      assert.strictEqual(seenSignal.aborted, true)
+      assert.strictEqual(seenSignal.reason, cancelReason)
+      assert.strictEqual(signal.aborted, false)
+      assert.strictEqual(activeAbortListeners(), 0)
     })
 
     it('does not wrap KeyResolver rejection in KeyResolutionError when signal aborted', async () => {
@@ -870,7 +909,7 @@ describe('AbortSignal support', () => {
       const reason = new Error('abort inside KeyResolver')
       const resolver: KeyResolver = (_info, sig) => {
         controller.abort(reason)
-        throw sig?.reason ?? new Error('unexpected')
+        throw sig.reason
       }
 
       await assert.rejects(pipeBytes(decrypt(resolver, { signal }), encoded), (err) => err === reason)
@@ -1004,7 +1043,7 @@ describe('AbortSignal support', () => {
   })
 
   describe('non-abort behavior, backward compatibility, and listener cleanup', () => {
-    it('does not pass a trailing undefined signal argument when no signal option is supplied', async () => {
+    it('omits trailing undefined signal for openRange/unwrapper and always passes an AbortSignal to KeyResolver', async () => {
       const plaintext = deterministicPlaintext(200)
       const encoded = await encryptChunked(plaintext, { recipients: [recipient(KEK_A, KID_A)] })
       const realUnwrapper = await createA256KWUnwrapper([{ kek: KEK_A, kid: KID_A }])
@@ -1022,12 +1061,16 @@ describe('AbortSignal support', () => {
       assert.strictEqual(openRangeArgCount, 2)
 
       let resolverArgCount = -1
+      let resolverSignal: AbortSignal | undefined
       const resolver: KeyResolver = (...args) => {
         resolverArgCount = args.length
+        resolverSignal = args[1]
         return new Uint8Array(FIXED_CEK)
       }
       assert.deepStrictEqual(await pipeBytes(decrypt(resolver), encoded), plaintext)
-      assert.strictEqual(resolverArgCount, 1)
+      assert.strictEqual(resolverArgCount, 2)
+      assert.ok(resolverSignal instanceof AbortSignal)
+      assert.strictEqual(resolverSignal.aborted, false)
 
       let unwrapperArgCount = -1
       const unwrapper: Unwrapper = async (...args) => {

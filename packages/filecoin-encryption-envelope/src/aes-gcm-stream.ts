@@ -228,7 +228,8 @@ export interface DecryptOptions {
   /**
    * Optional cancellation signal. Aborting it errors both sides of the
    * returned pair with the exact `signal.reason`, unblocking pending writes
-   * and reads, and forwards the signal to a `KeyResolver` or `Unwrapper`.
+   * and reads, aborts the `AbortSignal` passed to a `KeyResolver`, and
+   * forwards the signal to an `Unwrapper`.
    */
   signal?: AbortSignal
 }
@@ -254,10 +255,11 @@ function readDecryptOptions(options: DecryptOptions | undefined): AbortSignal | 
  * propagate across the pair so pending reads or writes do not remain blocked.
  */
 function createDecryptStream(
-  getCekKey: (decoded: DecodedEnvelope) => Promise<CryptoKey>,
+  getCekKey: (decoded: DecodedEnvelope, resolverSignal: AbortSignal) => Promise<CryptoKey>,
   signal?: AbortSignal
 ): ReadableWritablePair<Uint8Array, Uint8Array> {
   const scanner = createEnvelopeScanner()
+  const resolverAbortController = new AbortController()
 
   let receivedTotal = 0
   // Only known once the envelope completes and declares plaintext_length.
@@ -316,6 +318,9 @@ function createDecryptStream(
       rejectHandoff?.(reason)
     }
     rejectFailure?.(reason)
+    if (!resolverAbortController.signal.aborted) {
+      resolverAbortController.abort(reason)
+    }
     input?.framer.cancel(reason)
   }
 
@@ -483,7 +488,9 @@ function createDecryptStream(
             }
             framer.throwIfFailed()
             // Caller code can take forever; a stream failure still ends this read.
-            const cekKey = await Promise.race([getCekKey(decoded), failure])
+            // `failure` is first so a re-entrant abort inside `getCekKey` still
+            // preserves the original stream error.
+            const cekKey = await Promise.race([failure, getCekKey(decoded, resolverAbortController.signal)])
             if (failed) {
               throw failReason
             }
@@ -566,10 +573,22 @@ function createDecryptStream(
 
 /**
  * Derives or fetches the CEK for a chunked object, given its `EnvelopeInfo`
- * (and optional `AbortSignal` when supplied to `decrypt`). Called once, after
- * the envelope decodes.
+ * and an `AbortSignal`.
+ *
+ * Called at most once, after the envelope decodes and before any ciphertext is
+ * decrypted. `signal` aborts if the stream is cancelled, aborted (including
+ * via `options.signal`), or fails, and stays un-aborted on successful
+ * completion.
+ *
+ * Ownership: FEE borrows the returned key bytes only long enough to import
+ * them into a non-extractable `CryptoKey` and never zeroes or mutates the
+ * caller's buffer. The caller owns the returned bytes and may zero them once
+ * the stream settles. If `signal.aborted` becomes `true` before resolution
+ * completes, FEE skips validation and import for any late return and never
+ * zeroes it — a resolver that produces key bytes after abort should zero them
+ * itself instead of returning them.
  */
-export type KeyResolver = (info: EnvelopeInfo, signal?: AbortSignal) => Promise<Uint8Array> | Uint8Array
+export type KeyResolver = (info: EnvelopeInfo, signal: AbortSignal) => Promise<Uint8Array> | Uint8Array
 
 /**
  * Creates a streaming decryptor for a scheme-2 object using either a direct
@@ -580,19 +599,29 @@ export type KeyResolver = (info: EnvelopeInfo, signal?: AbortSignal) => Promise<
  *
  * A `KeyResolver` is called at most once, after the envelope is decoded and
  * before any ciphertext is decrypted. It receives the same `EnvelopeInfo`
- * reported by `parse`, plus `options.signal` when provided. The resolver is
- * not called if the stream fails or `options.signal` aborts before that point,
- * or if the readable side is never consumed.
+ * reported by `parse` and an `AbortSignal` that aborts if the stream is
+ * cancelled, aborted (including via `options.signal`), or fails (but not on
+ * successful EOF). The resolver is not called if the stream fails or
+ * `options.signal` aborts before that point, or if the readable side is never
+ * consumed.
  *
  * `EnvelopeInfo` is derived from unauthenticated envelope data, so a resolver
  * must treat it as untrusted input when deciding which key to derive or fetch.
  * Plaintext remains protected by the AEAD authentication performed afterward.
  *
- * Resolver failures are wrapped in `KeyResolutionError` unless `options.signal`
+ * FEE borrows the key bytes (whether passed directly or returned by a
+ * `KeyResolver`) only long enough to import them into a non-extractable
+ * `CryptoKey` and never zeroes the caller's buffer. Callers own the returned
+ * bytes and may zero them once the stream settles. If the stream aborts while
+ * the resolver is pending, FEE skips validation and import for any late
+ * return; a resolver producing key bytes after `signal.aborted` should zero
+ * its own bytes instead of returning them.
+ *
+ * Resolver failures are wrapped in `KeyResolutionError` unless the stream
  * aborted; an invalid resolved key is rejected as an invalid CEK. When
  * `options.signal` aborts, both sides of the returned pair error with the exact
  * `signal.reason`, pending writes are unblocked, and any late key result is
- * discarded without importing it.
+ * discarded without validating or importing it.
  *
  * Input blocks may be reused once their corresponding `write()` resolves.
  * If decryption later fails, any plaintext already emitted belongs to an
@@ -604,28 +633,30 @@ export function decrypt(
 ): ReadableWritablePair<Uint8Array, Uint8Array> {
   if (typeof key === 'function') {
     const signal = readDecryptOptions(options)
-    return createDecryptStream(async (decoded) => {
-      throwIfAborted(signal)
+    return createDecryptStream(async (decoded, resolverSignal) => {
+      throwIfAborted(resolverSignal)
       // Built outside the try: only the resolver's own failures are KeyResolutionError.
       const info = toEnvelopeInfo(decoded)
       let resolved: Uint8Array
       try {
-        resolved = signal === undefined ? await key(info) : await key(info, signal)
+        resolved = await key(info, resolverSignal)
       } catch (cause) {
-        if (signal?.aborted) {
-          throw signal.reason
+        if (resolverSignal.aborted) {
+          throw resolverSignal.reason
         }
         throw new KeyResolutionError('Key resolution failed.', { cause })
       }
-      throwIfAborted(signal)
+      if (resolverSignal.aborted) {
+        throw resolverSignal.reason
+      }
       assertAes256Key(resolved, 'resolved CEK')
       return importAesGcmKey(resolved, 'decrypt', false)
     }, signal)
   }
   assertAes256Key(key, 'CEK')
   const signal = readDecryptOptions(options)
-  return createDecryptStream(async () => {
-    throwIfAborted(signal)
+  return createDecryptStream(async (_decoded, resolverSignal) => {
+    throwIfAborted(resolverSignal)
     return importAesGcmKey(key, 'decrypt', false)
   }, signal)
 }
@@ -649,9 +680,9 @@ export function decryptWith(
     throw new MalformedEnvelopeError(`Invalid unwrapper: expected a function, got ${describeCborType(unwrapper)}.`)
   }
   const signal = readDecryptOptions(options)
-  return createDecryptStream(async (decoded) => {
+  return createDecryptStream(async (decoded, resolverSignal) => {
     const cek = await recoverCek(decoded, unwrapper, signal)
-    throwIfAborted(signal)
+    throwIfAborted(resolverSignal)
     return importAesGcmKey(cek, 'decrypt', false)
   }, signal)
 }
