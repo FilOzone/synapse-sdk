@@ -2012,66 +2012,268 @@ describe('AbortSignal support', () => {
       }
     })
 
-    ;(typeof (globalThis as { gc?: () => void }).gc === 'function' ? it : it.skip)(
-      'allows GC of abandoned unread and stalled streams sharing a long-lived AbortSignal',
-      async () => {
-        const gc = (globalThis as { gc?: () => void }).gc
-        if (gc === undefined) return
-        const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 2))
-        const info = await parse(encoded)
-        assert.strictEqual(info.scheme, 'chunked')
-        if (info.scheme !== 'chunked') return
-        const { params } = info
+    it('keeps pending stream promises abortable even when only the promise is retained across GC', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE * 2))
+      const info = await parse(encoded)
+      assert.strictEqual(info.scheme, 'chunked')
+      if (info.scheme !== 'chunked') return
+      const { params } = info
 
-        const { signal } = trackedAbortController()
-        async function spawnAbandoned(): Promise<Array<WeakRef<ReadableStream<Uint8Array>>>> {
-          const refs: Array<WeakRef<ReadableStream<Uint8Array>>> = []
-          for (let i = 0; i < 20; i++) {
-            const unreadRange = await decryptRange(
-              encoded,
-              new Uint8Array(FIXED_CEK),
-              { offset: 0 },
-              { params, signal }
-            )
-            refs.push(new WeakRef(unreadRange.stream))
+      const { controller, signal } = trackedAbortController()
+      const reason = new Error('abort retained promises')
 
-            const stalledSource: RandomAccessSource = {
-              size: encoded.length,
-              async openRange() {
-                return new ReadableStream<Uint8Array>({
-                  pull() {
-                    return new Promise(() => {
-                      // Simulates a stalled transport stream.
-                    })
-                  },
-                })
-              },
-            }
-            const stalledRange = await decryptRange(
-              stalledSource,
-              new Uint8Array(FIXED_CEK),
-              { offset: 0 },
-              { params, signal }
-            )
-            void stalledRange.stream.getReader().read()
-            refs.push(new WeakRef(stalledRange.stream))
+      async function spawnRetainedPromises() {
+        const pairForRead = decrypt(new Uint8Array(FIXED_CEK), { signal })
+        const pendingRead = pairForRead.readable.getReader().read()
 
-            const pair = decrypt(new Uint8Array(FIXED_CEK), { signal })
-            refs.push(new WeakRef(pair.readable))
-          }
-          return refs
+        const pairForClosed = decrypt(new Uint8Array(FIXED_CEK), { signal })
+        const pendingClosed = pairForClosed.writable.getWriter().closed
+
+        const stalledSource: RandomAccessSource = {
+          size: encoded.length,
+          openRange() {
+            return new Promise(() => {
+              // Stalled transport openRange().
+            })
+          },
         }
+        const rangeResult = await decryptRange(
+          stalledSource,
+          new Uint8Array(FIXED_CEK),
+          { offset: 0 },
+          { params, signal }
+        )
+        const pendingRangeRead = rangeResult.stream.getReader().read()
 
-        const refs = await spawnAbandoned()
-        await flushTasks()
+        return { pendingRead, pendingClosed, pendingRangeRead }
+      }
+
+      const { pendingRead, pendingClosed, pendingRangeRead } = await spawnRetainedPromises()
+      await flushTasks()
+
+      const gc = (globalThis as { gc?: () => void }).gc
+      if (typeof gc === 'function') {
         for (let i = 0; i < 10; i++) {
           gc()
           await new Promise((resolve) => setTimeout(resolve, 10))
         }
-        const alive = refs.filter((ref) => ref.deref() !== undefined).length
-        assert.strictEqual(alive, 0)
       }
-    )
+
+      controller.abort(reason)
+      await assert.rejects(pendingRead, (err) => err === reason)
+      await assert.rejects(pendingClosed, (err) => err === reason)
+      await assert.rejects(pendingRangeRead, (err) => err === reason)
+    })
+
+    it('latches TruncatedCiphertextError on writable before notifying resolver abort listeners on short EOF', async () => {
+      const plaintext = deterministicPlaintext(CHUNK_SIZE)
+      const encoded = await encryptChunked(plaintext, { contentLength: plaintext.length })
+      const truncated = encoded.subarray(0, encoded.length - 10)
+      const cleanupError = new Error('re-entrant writer cleanup')
+
+      let resolverAbortSeen = false
+      const resolverReady = deferred<void>()
+      let writerRef: WritableStreamDefaultWriter<Uint8Array> | undefined
+
+      const pair = decrypt((_info, resolverSignal) => {
+        resolverSignal.addEventListener('abort', () => {
+          resolverAbortSeen = true
+          // Synchronously call writer.abort with a different reason during short-EOF teardown.
+          void writerRef?.abort(cleanupError).catch(() => undefined)
+        })
+        resolverReady.resolve()
+        return new Promise(() => {
+          // Stays pending until short EOF aborts the resolver.
+        })
+      })
+
+      const writer = pair.writable.getWriter()
+      writerRef = writer
+      const reader = pair.readable.getReader()
+      const closedPromise = writer.closed.catch((err) => err)
+      const readPromise = reader.read().catch((err) => err)
+
+      await writer.write(truncated)
+      await resolverReady.promise
+
+      let closeErr: unknown
+      try {
+        await writer.close()
+      } catch (err) {
+        closeErr = err
+      }
+
+      assert.strictEqual(resolverAbortSeen, true)
+      assert.ok(closeErr instanceof TruncatedCiphertextError)
+      const closedErr = await closedPromise
+      const readErr = await readPromise
+      assert.strictEqual(closedErr, closeErr)
+      assert.strictEqual(readErr, closeErr)
+    })
+
+    it('latches ExcessCiphertextError on writable before notifying resolver abort listeners on overrun write', async () => {
+      const plaintext = deterministicPlaintext(CHUNK_SIZE)
+      const encoded = await encryptChunked(plaintext, { contentLength: plaintext.length })
+      const { envelopeLength } = decodeEnvelope(encoded)
+      const cleanupError = new Error('re-entrant writer cleanup on excess')
+
+      let resolverAbortSeen = false
+      const resolverReady = deferred<void>()
+      let writerRef: WritableStreamDefaultWriter<Uint8Array> | undefined
+
+      const pair = decrypt((_info, resolverSignal) => {
+        resolverSignal.addEventListener('abort', () => {
+          resolverAbortSeen = true
+          void writerRef?.abort(cleanupError).catch(() => undefined)
+        })
+        resolverReady.resolve()
+        return new Promise(() => {
+          // Stays pending until overrun write aborts the resolver.
+        })
+      })
+
+      const writer = pair.writable.getWriter()
+      writerRef = writer
+      const reader = pair.readable.getReader()
+      const closedPromise = writer.closed.catch((err) => err)
+      const readPromise = reader.read().catch((err) => err)
+
+      // Deliver envelope first so the resolver starts running.
+      await writer.write(encoded.subarray(0, envelopeLength))
+      await resolverReady.promise
+
+      // Write more ciphertext bytes than declared.
+      let writeErr: unknown
+      try {
+        await writer.write(concatBytes(encoded.subarray(envelopeLength), Uint8Array.of(0x00)))
+      } catch (err) {
+        writeErr = err
+      }
+
+      assert.strictEqual(resolverAbortSeen, true)
+      assert.ok(writeErr instanceof ExcessCiphertextError)
+      const closedErr = await closedPromise
+      const readErr = await readPromise
+      assert.strictEqual(closedErr, writeErr)
+      assert.strictEqual(readErr, writeErr)
+    })
+
+    it('parse() rechecks signal after readEnvelope when probe stream cancel() aborts the signal', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(CHUNK_SIZE))
+      const { envelopeLength } = decodeEnvelope(encoded)
+      const { controller, signal } = trackedAbortController()
+      const reason = new Error('aborted during probe cancel')
+      const cancelGate = deferred<void>()
+      let cancelCalled = false
+
+      const source: RandomAccessSource = {
+        size: encoded.length,
+        async openRange(offset, length) {
+          let sent = false
+          return new ReadableStream<Uint8Array>({
+            pull(streamController) {
+              if (sent) {
+                return new Promise(() => {
+                  // Keep the probe stream open with unread remaining bytes so readEnvelope cancels it.
+                })
+              }
+              sent = true
+              // Deliver just the complete envelope bytes while keeping the span open.
+              streamController.enqueue(encoded.subarray(offset, Math.min(offset + length, envelopeLength)))
+            },
+            cancel() {
+              cancelCalled = true
+              controller.abort(reason)
+              return cancelGate.promise
+            },
+          })
+        },
+      }
+
+      try {
+        await assert.rejects(parse(source, { signal }), (err) => err === reason)
+        assert.strictEqual(cancelCalled, true)
+      } finally {
+        cancelGate.resolve()
+        await flushTasks()
+      }
+    })
+
+    it('createA256KWUnwrapper rejects with signal.reason after last wrong-key attempt or post-export abort and zeroes discarded CEK', async () => {
+      const encoded = await encryptChunked(deterministicPlaintext(128), { recipients: [recipient(KEK_A, KID_A)] })
+      const info = await parse(encoded)
+
+      // Case 1: empty recipients with pre-aborted signal rejects instead of returning undefined.
+      const unwrapperA = await createA256KWUnwrapper([{ kek: KEK_A, kid: KID_A }])
+      const preAborted = new AbortController()
+      const preReason = new Error('pre-aborted empty recipients')
+      preAborted.abort(preReason)
+      await assert.rejects(unwrapperA([], preAborted.signal), (err) => err === preReason)
+
+      // Case 2: abort during the last wrong-key attempt rejects instead of resolving undefined.
+      const wrongUnwrapper = await createA256KWUnwrapper([{ kek: KEK_B }])
+      const originalUnwrapKey = globalThis.crypto.subtle.unwrapKey.bind(globalThis.crypto.subtle)
+      const originalExportKey = globalThis.crypto.subtle.exportKey.bind(globalThis.crypto.subtle)
+      const subtleProto = Object.getPrototypeOf(globalThis.crypto.subtle) as SubtleCrypto
+      const unwrapDesc = Object.getOwnPropertyDescriptor(subtleProto, 'unwrapKey')
+      const exportDesc = Object.getOwnPropertyDescriptor(subtleProto, 'exportKey')
+      try {
+        const wrongController = new AbortController()
+        const wrongReason = new Error('aborted during last wrong-key unwrap')
+        Object.defineProperty(globalThis.crypto.subtle, 'unwrapKey', {
+          configurable: true,
+          value: async (...args: Parameters<SubtleCrypto['unwrapKey']>) => {
+            wrongController.abort(wrongReason)
+            return originalUnwrapKey(...args)
+          },
+        })
+        await assert.rejects(wrongUnwrapper(info.recipients, wrongController.signal), (err) => err === wrongReason)
+
+        // Restore unwrapKey for Case 3.
+        if (unwrapDesc) {
+          Object.defineProperty(globalThis.crypto.subtle, 'unwrapKey', unwrapDesc)
+        } else {
+          delete (globalThis.crypto.subtle as { unwrapKey?: unknown }).unwrapKey
+        }
+
+        // Case 3: abort right after exportKey resolves (microtask between aesKwUnwrap and unwrapper)
+        // zeroes the exported CEK buffer and rejects with exact signal.reason.
+        const postExportController = new AbortController()
+        const postExportReason = new Error('aborted after exportKey')
+        let exportedBuf: ArrayBuffer | undefined
+        Object.defineProperty(globalThis.crypto.subtle, 'exportKey', {
+          configurable: true,
+          value: async (...args: Parameters<SubtleCrypto['exportKey']>) => {
+            const buf = (await originalExportKey(...args)) as ArrayBuffer
+            exportedBuf = buf
+            // Schedule abort on the microtask right after aesKwUnwrap checks signal.aborted.
+            queueMicrotask(() => {
+              queueMicrotask(() => {
+                postExportController.abort(postExportReason)
+              })
+            })
+            return buf
+          },
+        })
+        await assert.rejects(
+          unwrapperA(info.recipients, postExportController.signal),
+          (err) => err === postExportReason
+        )
+        assert.ok(exportedBuf !== undefined)
+        assert.deepStrictEqual(new Uint8Array(exportedBuf), new Uint8Array(KEY_SIZE))
+      } finally {
+        if (unwrapDesc) {
+          Object.defineProperty(globalThis.crypto.subtle, 'unwrapKey', unwrapDesc)
+        } else {
+          delete (globalThis.crypto.subtle as { unwrapKey?: unknown }).unwrapKey
+        }
+        if (exportDesc) {
+          Object.defineProperty(globalThis.crypto.subtle, 'exportKey', exportDesc)
+        } else {
+          delete (globalThis.crypto.subtle as { exportKey?: unknown }).exportKey
+        }
+      }
+    })
 
     ;(typeof document === 'undefined' ? it.skip : it)(
       'accepts cross-realm AbortSignal from a same-origin iframe across all entry points',

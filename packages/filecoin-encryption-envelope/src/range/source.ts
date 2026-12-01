@@ -301,6 +301,7 @@ export async function readEnvelope(
       if (result !== undefined) {
         // Release the remaining probe span without blocking on a hung source cancel().
         void range.cancel()
+        throwIfAborted(observedSignal)
         return result.decoded
       }
     }

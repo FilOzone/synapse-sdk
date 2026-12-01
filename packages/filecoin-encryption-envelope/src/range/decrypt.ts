@@ -157,9 +157,6 @@ function createRangeStream(
   let index = plan.firstChunk
   let remainingToEmit = plan.rangeLength
 
-  // Held strongly by the stream's pull/cancel closures and weakly by the abort
-  // observer, so dropping an unused or stalled stream frees it even with a
-  // long-lived caller signal.
   const state = {
     opened: undefined as { reader: ExactRangeReader; pieces: ReturnType<typeof createPieceReader> } | undefined,
     streamController: undefined as ReadableStreamDefaultController<Uint8Array> | undefined,

@@ -136,5 +136,6 @@ export async function parse(source: Uint8Array | RandomAccessSource, options?: P
   const signal = readParseOptions(options)
   throwIfAborted(signal)
   const decoded = await readEnvelope(toRandomAccessSource(source), signal)
+  throwIfAborted(signal)
   return toEnvelopeInfo(decoded)
 }

@@ -85,31 +85,18 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
   }
 }
 
-interface WeakAbortRegistration {
-  observed: AbortSignal
-  listener: () => void
-}
-
-const weakAbortCleanupRegistry =
-  typeof FinalizationRegistry === 'undefined'
-    ? undefined
-    : new FinalizationRegistry<WeakAbortRegistration>(({ observed, listener }) => {
-        observed.removeEventListener('abort', listener)
-      })
-
-/** Target notified weakly when an observed `AbortSignal` aborts. */
+/** Target notified when an observed `AbortSignal` aborts. */
 export interface AbortObserverTarget {
   handleAbort(reason: unknown): void
 }
 
 /**
- * Observe `signal` without strongly retaining `target`.
+ * Observe `signal` through a private dependent signal until `cleanup()` is
+ * called on settlement.
  *
- * The listener keeps only a `WeakRef` to `target` so a long-lived or shared
- * `AbortSignal` cannot pin abandoned streams (and their `CryptoKey`s or
- * sources) in memory. If `target` is collected before settling, a
- * `FinalizationRegistry` removes the listener from the private dependent
- * signal. Calling `cleanup()` removes it immediately on normal settlement.
+ * Retains `target` strongly while active so callers that hold only a pending
+ * stream promise (`reader.read()`, `writer.closed`, etc.) without keeping the
+ * stream or handle alive still receive cancellation with the exact reason.
  */
 export function observeAbort(
   signal: AbortSignal,
@@ -126,25 +113,21 @@ export function observeAbort(
     }
   }
 
-  const weakTarget = new WeakRef(target)
-  const unregisterToken = {}
   let cleaned = false
 
   const listener = () => {
     if (!observed.aborted) return
     cleanup()
-    weakTarget.deref()?.handleAbort(observed.reason)
+    target.handleAbort(observed.reason)
   }
 
   const cleanup = () => {
     if (cleaned) return
     cleaned = true
     observed.removeEventListener('abort', listener)
-    weakAbortCleanupRegistry?.unregister(unregisterToken)
   }
 
   observed.addEventListener('abort', listener)
-  weakAbortCleanupRegistry?.register(target, { observed, listener }, unregisterToken)
 
   return { observed, cleanup }
 }

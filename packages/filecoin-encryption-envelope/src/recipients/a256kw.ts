@@ -187,11 +187,16 @@ export async function createA256KWUnwrapper(
           // Trusts its input: `recipients` comes from the decoder via
           // `decryptWith`, already structurally validated.
           const cek = await aesKwUnwrap(recipient.wrappedKey as Uint8Array<ArrayBuffer>, candidate.kekKey, signal)
+          if (signal?.aborted) {
+            cek?.fill(0)
+            throw signal.reason
+          }
           if (cek !== undefined) {
             return cek
           }
         }
       }
+      throwIfAborted(signal)
       return undefined
     }
   )

@@ -293,9 +293,6 @@ function createDecryptStream(
     // Only raced against key recovery; an unread stream must not surface this.
   })
 
-  // Held strongly by both streams via `cleanupSignal` and only weakly by the
-  // abort observer, so dropping both streams lets GC collect them and remove
-  // the abort listener even when `signal` is long-lived.
   const abortTarget = {
     cleanup: undefined as (() => void) | undefined,
     handleAbort(reason: unknown): void {
@@ -340,9 +337,8 @@ function createDecryptStream(
   }
 
   /**
-   * Used when the writable side is already failing on its own (the abort
-   * signal, or a write()/close() throw, which auto-errors the stream it
-   * throws from) -- must NOT also call `outerController.error()` here, or
+   * Used when the writable side is already transitioning via native abort
+   * (`controller.signal`) -- must NOT call `outerController.error()` here, or
    * it reenters that same stream's own abort machinery mid-abort. Still errors
    * the readable BEFORE notifying the resolver signal so re-entrant cleanup
    * calling `reader.cancel()` cannot turn a failed read into a clean EOF.
@@ -450,9 +446,9 @@ function createDecryptStream(
 
         await input.writer.write(block)
       } catch (cause) {
-        // The throw below auto-errors this writable; failInput just needs
-        // to reject a still-pending envelope handoff and stop the framer.
-        failInput(cause)
+        // Latch the error on both controllers BEFORE notifying resolver/unwrapper
+        // abort listeners so re-entrant `writer.abort(other)` cannot mask `cause`.
+        fail(cause)
         throw cause
       }
     },
@@ -462,12 +458,12 @@ function createDecryptStream(
       }
       if (input === undefined) {
         // Always throws: input would already be set otherwise. Routed
-        // through `failInput` too, so a read still waiting on the envelope
-        // handoff rejects instead of hanging forever.
+        // through `fail` so both controllers latch `cause` and a read still
+        // waiting on the envelope handoff rejects instead of hanging forever.
         try {
           scanner.finish()
         } catch (cause) {
-          failInput(cause)
+          fail(cause)
           throw cause
         }
         return
@@ -481,7 +477,7 @@ function createDecryptStream(
         const cause = new TruncatedCiphertextError(
           `Invalid encoded object: received ${receivedCiphertext} ciphertext bytes, but the declared plaintext_length (${expectedLength.plaintext}) implies ${expectedLength.ciphertext} bytes.`
         )
-        failInput(cause)
+        fail(cause)
         throw cause
       }
       await input.writer.close()
