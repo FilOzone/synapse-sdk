@@ -134,10 +134,11 @@ response before handing it over.
 function httpSource(versionedUrl: string, size: number): fee.RandomAccessSource {
   return {
     size,
-    async openRange(offset, length) {
+    async openRange(offset, length, signal) {
       const end = offset + length - 1
       const response = await fetch(versionedUrl, {
         headers: { Range: `bytes=${offset}-${end}` },
+        signal,
       })
       if (
         response.status !== 206 ||
@@ -160,7 +161,7 @@ const result = await fee.decryptRange(
   source,
   cek,
   { offset: 100_000, length: 50_000 },
-  { params: info.params }
+  { params: info.params, signal }
 )
 await result.stream.pipeTo(rangeSink)
 ```

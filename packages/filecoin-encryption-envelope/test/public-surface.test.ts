@@ -70,13 +70,14 @@ describe('public surface (src/index.ts)', () => {
     const range = { offset: MIN_CHUNK_SIZE - 10, length: 20 } // crosses the first chunk boundary
     const expected = plaintext.subarray(range.offset, range.offset + range.length)
 
-    const direct = await fee.decryptRange(object, cek, range, { params: info.params })
+    const directOptions: fee.RangeDecryptOptions = { params: info.params, signal: new AbortController().signal }
+    const direct = await fee.decryptRange(object, cek, range, directOptions)
     const directBytes: Uint8Array[] = []
     for await (const chunk of direct.stream) directBytes.push(chunk)
     assert.deepStrictEqual(concatBytes(...directBytes), expected)
 
     const unwrapper = await fee.recipients.createA256KWUnwrapper([{ kek }])
-    const viaRecipient = await fee.decryptRangeWith(object, unwrapper, range)
+    const viaRecipient = await fee.decryptRangeWith(object, unwrapper, range, { signal: new AbortController().signal })
     const recipientBytes: Uint8Array[] = []
     for await (const chunk of viaRecipient.stream) recipientBytes.push(chunk)
     assert.deepStrictEqual(concatBytes(...recipientBytes), expected)
@@ -109,10 +110,11 @@ describe('public surface (src/index.ts)', () => {
         controller.close()
       },
     })
+    const options: fee.DecryptOptions = { signal: new AbortController().signal }
     const chunks: Uint8Array[] = []
     for await (const chunk of source
       .pipeThrough(fee.encrypt({ cek, chunkSize: MIN_CHUNK_SIZE }))
-      .pipeThrough(fee.decrypt(cek))) {
+      .pipeThrough(fee.decrypt(cek, options))) {
       chunks.push(chunk)
     }
     assert.deepStrictEqual(concatBytes(...chunks), plaintext)
@@ -129,10 +131,11 @@ describe('public surface (src/index.ts)', () => {
       },
     })
     const unwrapper = await fee.recipients.createA256KWUnwrapper([{ kek }])
+    const options: fee.DecryptOptions = { signal: new AbortController().signal }
     const chunks: Uint8Array[] = []
     for await (const chunk of source
       .pipeThrough(fee.encrypt({ cek, chunkSize: MIN_CHUNK_SIZE, recipients: [{ alg: ALG_A256KW, kek }] }))
-      .pipeThrough(fee.decryptWith(unwrapper))) {
+      .pipeThrough(fee.decryptWith(unwrapper, options))) {
       chunks.push(chunk)
     }
     assert.deepStrictEqual(concatBytes(...chunks), plaintext)

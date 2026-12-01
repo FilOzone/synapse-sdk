@@ -10,6 +10,7 @@ import type { RecipientInput } from '../cose/encode.ts'
 import type { CborValue } from '../cose/headers.ts'
 import { describeCborType } from '../cose/headers.ts'
 import { MalformedEnvelopeError, RecipientAttemptLimitError } from '../errors.ts'
+import { throwIfAborted } from '../internal/abort.ts'
 import { bytesEqual } from '../internal/bytes.ts'
 import { assertAes256Key } from '../internal/keys.ts'
 import { aesKwUnwrap, aesKwWrap, importAesKwKey } from '../internal/web-crypto.ts'
@@ -168,13 +169,15 @@ export async function createA256KWUnwrapper(
     preparedKeys.push(key.kid === undefined ? { kekKey } : { kekKey, kid: key.kid })
   }
 
-  return async (recipients: readonly RecipientInfo[]): Promise<Uint8Array | undefined> => {
+  return async (recipients: readonly RecipientInfo[], signal?: AbortSignal): Promise<Uint8Array | undefined> => {
     let attempts = 0
     for (const recipient of recipients) {
+      throwIfAborted(signal)
       if (recipient.alg !== ALG_A256KW) {
         continue
       }
       for (const candidate of selectCandidates(preparedKeys, recipient.kid)) {
+        throwIfAborted(signal)
         if (attempts === maxAttempts) {
           throw new RecipientAttemptLimitError(`Recipient unwrap attempt limit reached: ${maxAttempts} attempts.`)
         }
@@ -182,6 +185,7 @@ export async function createA256KWUnwrapper(
         // Trusts its input: `recipients` comes from the decoder via
         // `decryptWith`, already structurally validated.
         const cek = await aesKwUnwrap(recipient.wrappedKey as Uint8Array<ArrayBuffer>, candidate.kekKey)
+        throwIfAborted(signal)
         if (cek !== undefined) {
           return cek
         }

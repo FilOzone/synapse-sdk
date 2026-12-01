@@ -412,7 +412,8 @@ namespace recipients {
   }
 
   type Unwrapper = (
-    recipients: readonly RecipientInfo[]
+    recipients: readonly RecipientInfo[],
+    signal?: AbortSignal
   ) => Promise<Uint8Array | undefined>
 
   interface A256KWKey {
@@ -446,16 +447,27 @@ interface ChunkedEncryptOptions {
 
 // ── chunked decryption, exported at the root as fee.decrypt / fee.decryptWith
 // Use as encrypted.pipeThrough(fee.decrypt(cek)).
-function decrypt(key: Uint8Array | KeyResolver): ReadableWritablePair<Uint8Array, Uint8Array>
-function decryptWith(unwrapper: recipients.Unwrapper): ReadableWritablePair<Uint8Array, Uint8Array>
+interface DecryptOptions {
+  signal?: AbortSignal
+}
+
+function decrypt(
+  key: Uint8Array | KeyResolver,
+  options?: DecryptOptions
+): ReadableWritablePair<Uint8Array, Uint8Array>
+function decryptWith(
+  unwrapper: recipients.Unwrapper,
+  options?: DecryptOptions
+): ReadableWritablePair<Uint8Array, Uint8Array>
 
 // Derives or fetches the CEK from the decoded envelope, e.g. from a salt and
 // scope in appMetadata. Called at most once, after the envelope decodes and
-// before any chunk is decrypted, with the same EnvelopeInfo parse() returns.
-// That info is unauthenticated: check it (an allowed scope, say) before
-// fetching a key. A returned key is borrowed until the stream settles. A
-// resolver failure becomes KeyResolutionError; an invalid key, InvalidKeyError.
-type KeyResolver = (info: EnvelopeInfo) => Promise<Uint8Array> | Uint8Array
+// before any chunk is decrypted, with the same EnvelopeInfo parse() returns
+// (and the caller's AbortSignal when provided). That info is unauthenticated:
+// check it (an allowed scope, say) before fetching a key. A returned key is
+// borrowed until the stream settles. A resolver failure becomes
+// KeyResolutionError unless the signal aborted; an invalid key, InvalidKeyError.
+type KeyResolver = (info: EnvelopeInfo, signal?: AbortSignal) => Promise<Uint8Array> | Uint8Array
 
 // ── whole-object AES-GCM (scheme 1), exported as fee.aesGcm ─────────────────
 namespace aesGcm {
@@ -491,11 +503,16 @@ type EnvelopeInfo =
   | (EnvelopeInfoBase & { scheme: 'chunked'; params: ChunkedEnvelopeParams })
 
 // ── range decryption, exported at the root ──────────────────────────────────
+interface RangeDecryptOptions {
+  params?: ChunkedEnvelopeParams
+  signal?: AbortSignal
+}
+
 function decryptRange(
   source: RandomAccessSource | Uint8Array,
   cek: Uint8Array,
   range: ByteRange,
-  options?: { params?: ChunkedEnvelopeParams }
+  options?: RangeDecryptOptions
 ): Promise<RangeResult>
 
 // Same, recovering the CEK through an unwrapper (tag 96 only), like decryptWith.
@@ -503,7 +520,7 @@ function decryptRangeWith(
   source: RandomAccessSource | Uint8Array,
   unwrapper: recipients.Unwrapper,
   range: ByteRange,
-  options?: { params?: ChunkedEnvelopeParams }
+  options?: RangeDecryptOptions
 ): Promise<RangeResult>
 
 interface ByteRange {
@@ -531,7 +548,7 @@ interface RandomAccessSource {
   readonly size: number
 
   /** Open the half-open byte range [offset, offset + length). */
-  openRange(offset: number, length: number): Promise<ReadableStream<Uint8Array>>
+  openRange(offset: number, length: number, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>>
 }
 
 // ── cached chunked-envelope parameters ──────────────────────────────────────
@@ -624,8 +641,12 @@ A response with extra bytes after the requested length is rejected before the la
 is released. Errors from the source's own stream propagate unchanged, and a failure while reading an
 opened range cancels that stream. An `openRange` that fails before returning a stream has nothing to
 cancel. Cancelling a range read never waits on a pending `openRange`; a stream that arrives
-after cancellation is cancelled too. Stopping a hung open itself is left to the adapter, for example
-with a fetch timeout.
+after cancellation is cancelled too. When `options.signal` is passed to `decryptRange` or
+`decryptRangeWith`, the signal is forwarded to `openRange` and any `Unwrapper`, aborts setup or
+errors an active result stream with the exact `signal.reason`, cancels active or late-arriving
+source streams, and discards late key results without importing them. Adapters that ignore the
+third `signal` argument remain supported; stopping a hung transport request itself is still up to
+the adapter.
 
 The source contract provides consistent layout input; it does not authenticate the source. The
 library still treats `size` and returned bytes as untrusted, validates all derived offsets, and

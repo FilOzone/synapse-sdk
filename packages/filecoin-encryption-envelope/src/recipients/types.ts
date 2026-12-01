@@ -45,7 +45,8 @@ export interface RecipientInfo {
  * Recover a CEK from an ordered, structurally validated recipient list.
  *
  * Return `undefined` when none of the recipients can be handled. Throwing
- * aborts key recovery; `decryptWith` reports it as `RecipientUnwrapError`
- * with the original error as its cause.
+ * aborts key recovery; `decryptWith` and `decryptRangeWith` report it as
+ * `RecipientUnwrapError` with the original error as its cause, unless the
+ * caller's `signal` aborted.
  */
-export type Unwrapper = (recipients: readonly RecipientInfo[]) => Promise<Uint8Array | undefined>
+export type Unwrapper = (recipients: readonly RecipientInfo[], signal?: AbortSignal) => Promise<Uint8Array | undefined>
