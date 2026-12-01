@@ -10,5 +10,6 @@ export {
   MAX_CHUNK_SIZE,
   MAX_ENCODED_OBJECT_SIZE,
   MIN_CHUNK_SIZE,
+  TAG_SIZE,
 } from './constants.ts'
-export { ALG_A256KW, ENVELOPE_TYPE } from './cose/constants.ts'
+export { ALG_A256KW, ENVELOPE_TYPE, MAX_ENVELOPE_SIZE } from './cose/constants.ts'

@@ -205,6 +205,26 @@ that key and `info.params` to `decryptRange()`.
 - A failed stream may already have emitted bytes. Discard them all. Successful
   decryption of an entire object requires reading through the final chunk.
 
-The chunked scheme permits an encoded object of at most 64 GiB. Scheme 1
-permits at most 64 MiB of plaintext. For the wire profile, range rules, and
-other limits, see the [implementation guide](https://github.com/FilOzone/synapse-sdk/blob/master/packages/filecoin-encryption-envelope/docs/implementation-guide.md).
+The chunked scheme permits an encoded object of at most 64 GiB
+(`fee.constants.MAX_ENCODED_OBJECT_SIZE`), covering both the COSE envelope and
+the detached ciphertext. Scheme 1 permits at most 64 MiB of plaintext
+(`fee.constants.MAX_AES_GCM_PLAINTEXT_SIZE`).
+
+To preflight-check whether a plaintext length fits before reading or encrypting,
+call `ciphertextLengthForPlaintext(plaintextLength, chunkSize)`. It returns the
+detached ciphertext length in bytes — including one 16-byte
+(`fee.constants.TAG_SIZE`) authentication tag per chunk, and one tag even for
+empty input (`0`) — and throws `InvalidPlaintextLengthError` if the detached
+ciphertext alone exceeds `MAX_ENCODED_OBJECT_SIZE`. For a full-object check, add
+the actual encoded envelope length, or `fee.constants.MAX_ENVELOPE_SIZE` (1 MiB)
+as a conservative upper bound when the envelope length is not known yet:
+
+```ts
+const ciphertextLength = fee.ciphertextLengthForPlaintext(
+  plaintextLength,
+  fee.constants.DEFAULT_CHUNK_SIZE
+)
+const fits = ciphertextLength + fee.constants.MAX_ENVELOPE_SIZE <= fee.constants.MAX_ENCODED_OBJECT_SIZE
+```
+
+For the wire profile, range rules, and other limits, see the [implementation guide](https://github.com/FilOzone/synapse-sdk/blob/master/packages/filecoin-encryption-envelope/docs/implementation-guide.md).
