@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.2.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.1.0...synapse-sdk-v3.2.0) (2026-12-03)
+
+
+### Features
+
+* **synapse-sdk:** pass a payee signature through SPRegistryService.removeProvider ([d614381](https://github.com/FilOzone/synapse-sdk/commit/d6143819956eb98d8c136bd33cceb1ca915261e4))
+
+
+### Bug Fixes
+
+* **synapse-sdk:** expose provider removal by ID ([0901bc7](https://github.com/FilOzone/synapse-sdk/commit/0901bc7bb392112904b9251f775b4e0c038351ff))
+
+
+### Chores
+
+* **deps:** bump multiformats from 14.0.5 to 14.0.7 ([#1184](https://github.com/FilOzone/synapse-sdk/issues/1184)) ([780e40f](https://github.com/FilOzone/synapse-sdk/commit/780e40fd6aaeba29407d03a2c23b6a9343188c9d))
+
 ## [3.1.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.0.1...synapse-sdk-v3.1.0) (2026-12-01)
 
 

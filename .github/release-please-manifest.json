@@ -1,5 +1,5 @@
 {
-  "packages/synapse-sdk": "3.1.0",
+  "packages/synapse-sdk": "3.2.0",
   "packages/synapse-core": "0.13.0",
   "packages/synapse-react": "0.6.2",
   "packages/filecoin-encryption-envelope": "0.1.2",
