@@ -20,6 +20,9 @@ import {
 } from '../utils/streams.ts'
 import { findPiece } from './find-piece.ts'
 
+/** PUT statuses a provider can use to reject a body of the wrong size (Bad Request, Content Too Large). */
+const SIZE_REJECTION_STATUSES = new Set([400, 413])
+
 /**
  * Data accepted by {@link uploadPieceStreaming}.
  *
@@ -127,7 +130,12 @@ export async function uploadPieceStreaming(
 
   // Add size tracking and progress reporting
   let bytesUploaded = 0
+  let sizeError: InvalidUploadSizeError | undefined
+  let trackingController: TransformStreamDefaultController<Uint8Array> | undefined
   const trackingStream = new TransformStream<unknown, Uint8Array>({
+    start(controller) {
+      trackingController = controller
+    },
     transform(chunk, controller) {
       let bytes: Uint8Array | undefined
 
@@ -143,7 +151,8 @@ export async function uploadPieceStreaming(
       bytesUploaded += bytes.length
 
       if (bytesUploaded > SIZE_CONSTANTS.MAX_UPLOAD_SIZE) {
-        controller.error(new InvalidUploadSizeError(bytesUploaded))
+        sizeError = new InvalidUploadSizeError(bytesUploaded)
+        controller.error(sizeError)
         return
       }
 
@@ -156,7 +165,8 @@ export async function uploadPieceStreaming(
     },
     flush(controller) {
       if (bytesUploaded < SIZE_CONSTANTS.MIN_UPLOAD_SIZE) {
-        controller.error(new InvalidUploadSizeError(bytesUploaded))
+        sizeError = new InvalidUploadSizeError(bytesUploaded)
+        controller.error(sizeError)
         return
       }
     },
@@ -208,19 +218,34 @@ export async function uploadPieceStreaming(
   })
 
   if (uploadResponse.error) {
-    if (HttpError.is(uploadResponse.error)) {
-      throw await UploadPieceError.fromHttpError(uploadResponse.error)
+    const error = uploadResponse.error
+    try {
+      if (HttpError.is(error)) {
+        // Read the provider's explanation first: the cleanup below also ends the response.
+        const httpError = await UploadPieceError.fromHttpError(error)
+        // The provider may be rejecting a body that already failed the local size check.
+        if (sizeError && SIZE_REJECTION_STATUSES.has(error.response.status)) throw sizeError
+        throw httpError
+      }
+      if (NetworkError.is(error)) {
+        const cause = (error.cause as Error)?.cause as Error | undefined
+        // The stream can error while fetch reports an unrelated transport failure.
+        if (sizeError && (cause == null || cause === sizeError)) throw sizeError
+
+        // undici reports redirect: 'error' as a network error caused by 'unexpected redirect'
+        // (pinned by the redirect tests in upload-streaming.node.ts). Browsers raise a generic
+        // TypeError instead, so they get the plain NetworkError.
+        if (cause?.message === 'unexpected redirect') {
+          throw new UploadRedirectError(uploadURL.href, error)
+        }
+      }
+      throw error
+    } finally {
+      // fetch does not cancel a body it stopped reading (such as on a refused connection), so
+      // error the pipe, which cancels the source (closes a file stream's handle). Aborting the
+      // pipe instead would wait forever on a chunk that nothing reads. No-op once the body is read.
+      trackingController?.error(error)
     }
-    // undici reports redirect: 'error' as a network error caused by 'unexpected redirect'
-    // (pinned by the redirect tests in upload-streaming.node.ts). Browsers raise a generic
-    // TypeError instead, so they get the plain NetworkError.
-    if (
-      NetworkError.is(uploadResponse.error) &&
-      ((uploadResponse.error.cause as Error)?.cause as Error)?.message === 'unexpected redirect'
-    ) {
-      throw new UploadRedirectError(uploadURL.href, uploadResponse.error)
-    }
-    throw uploadResponse.error
   }
 
   if (uploadResponse.result.status !== 204) {
