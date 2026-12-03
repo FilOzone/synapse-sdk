@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert } from 'chai'
 import { NetworkError } from 'iso-web/http'
-import { InvalidUploadSizeError } from '../src/errors/pdp.ts'
+import { InvalidUploadSizeError, UploadPieceError } from '../src/errors/pdp.ts'
 import * as Piece from '../src/piece/index.ts'
 import { uploadPieceStreaming } from '../src/sp/upload-streaming.ts'
 import { SIZE_CONSTANTS } from '../src/utils/constants.ts'
@@ -198,6 +198,64 @@ describe('uploadPieceStreaming over HTTP', () => {
       await rejects(() => uploadPieceStreaming({ serviceURL, data }), InvalidUploadSizeError)
     })
     assert.instanceOf(bodyError, InvalidUploadSizeError)
+  })
+
+  it('keeps an unrelated provider error despite an undersized upload stream', async () => {
+    let bodyError: unknown
+    const put = async (req: Request) => {
+      bodyError = await drainBody(req)
+      return new Response('try again later', { status: 503 })
+    }
+    await withStubbedPut(put, async (serviceURL) => {
+      const data = new Blob([new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE - 1)]).stream()
+      await rejects(
+        () => uploadPieceStreaming({ serviceURL, data }),
+        (error) => {
+          assert.instanceOf(error, UploadPieceError)
+          assert.strictEqual(error.status, 503)
+          assert.include(error.message, 'try again later')
+          return true
+        }
+      )
+    })
+    assert.instanceOf(bodyError, InvalidUploadSizeError)
+  })
+
+  it('keeps an early provider rejection message and closes the file stream', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'synapse-upload-'))
+    // Rejects the PUT without reading its body, and sends the explanation after the headers
+    const server = createServer((req, res) => {
+      if (req.method === 'POST') {
+        req.resume()
+        res.writeHead(201, { Location: '/pdp/piece/uploads/0123abcd' }).end()
+        return
+      }
+      res.writeHead(413, { 'Content-Type': 'text/plain' })
+      res.flushHeaders()
+      setTimeout(() => res.end('piece exceeds the provider limit'), 50)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const serviceURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+    try {
+      const path = join(dir, 'piece.bin')
+      await writeFile(path, new Uint8Array(4 * MiB))
+      const stream = createReadStream(path, { highWaterMark: 64 * 1024 })
+      await rejects(
+        () => uploadPieceStreaming({ serviceURL, data: stream, pieceCid }),
+        (error) => {
+          assert.instanceOf(error, UploadPieceError)
+          assert.strictEqual(error.status, 413)
+          assert.include(error.message, 'piece exceeds the provider limit')
+          return true
+        }
+      )
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.isTrue(stream.destroyed)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   it('closes a file stream when the upload connection is refused', async () => {
