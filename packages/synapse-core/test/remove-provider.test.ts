@@ -54,6 +54,26 @@ describe('removeProvider', () => {
 
       assert.equal(call.address, customAddress)
     })
+
+    it('should send an empty signature by default when removing by ID', () => {
+      const call = removeProviderCall({ chain: calibration, providerId: 1n })
+
+      assert.deepEqual(call.args, [1n, '0x'])
+    })
+
+    it('should pass a payee signature through when removing by ID', () => {
+      const signature = `0x${'ab'.repeat(65)}` as const
+      const call = removeProviderCall({ chain: calibration, providerId: 1n, signature })
+
+      assert.deepEqual(call.args, [1n, signature])
+    })
+
+    it('should reject a signature without providerId', () => {
+      assert.throws(
+        () => removeProviderCall({ chain: calibration, signature: `0x${'ab'.repeat(65)}` }),
+        /A removal signature requires providerId/
+      )
+    })
   })
 
   describe('removeProvider (with mocked RPC)', () => {
