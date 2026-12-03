@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.13.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.12.0...synapse-core-v0.13.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **synapse-core:** the regenerated ABIs drop `MAX_ENQUEUED_REMOVALS` and the `CacheMissPaymentAlreadyTerminated` error from the exported ABIs and change the `pdpVerifier` constructor inputs. On upgraded registries, the no-argument `removeProvider()` requires the signer to be both the provider and its payee.
+
+### Features
+
+* **synapse-core:** accept a payee signature when removing a provider by ID ([387a355](https://github.com/FilOzone/synapse-sdk/commit/387a3558bf9dd9d8d5ce06e0b6cea06182da7232))
+* **synapse-core:** update filecoin-services ref to v1.7.0 ([3bcb12e](https://github.com/FilOzone/synapse-sdk/commit/3bcb12e3a960b1806fd404d9cd7f8061d7345f03))
+
+
+### Bug Fixes
+
+* **synapse-core:** preserve streaming upload size errors ([#1175](https://github.com/FilOzone/synapse-sdk/issues/1175)) ([94171e6](https://github.com/FilOzone/synapse-sdk/commit/94171e6a83fccfb518b4d7e4ee9cad3ed24a1a85))
+* **synapse-core:** reject PieceCIDs with invalid tree size ([#1174](https://github.com/FilOzone/synapse-sdk/issues/1174)) ([8f9653c](https://github.com/FilOzone/synapse-sdk/commit/8f9653cedf3b5857562cd49a9eab16ad25786a1f))
+* **synapse-core:** reject zero address in login ([#1192](https://github.com/FilOzone/synapse-sdk/issues/1192)) ([bc2635f](https://github.com/FilOzone/synapse-sdk/commit/bc2635ff10eb08a0dd63b36612f5b356aae7af40))
+* **synapse-core:** support payee deregistration by provider ID ([a978d52](https://github.com/FilOzone/synapse-sdk/commit/a978d52f07ca889a91cc66b1e57f20f4241a791e))
+
+
+### Chores
+
+* **deps:** bump multiformats from 14.0.5 to 14.0.7 ([#1184](https://github.com/FilOzone/synapse-sdk/issues/1184)) ([780e40f](https://github.com/FilOzone/synapse-sdk/commit/780e40fd6aaeba29407d03a2c23b6a9343188c9d))
+* **deps:** bump p-some to 8 and cborg to 7 ([#1164](https://github.com/FilOzone/synapse-sdk/issues/1164)) ([7da7c53](https://github.com/FilOzone/synapse-sdk/commit/7da7c53b75f579154cea728f14809393449d5909))
+
 ## [0.12.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.11.1...synapse-core-v0.12.0) (2026-12-01)
 
 
