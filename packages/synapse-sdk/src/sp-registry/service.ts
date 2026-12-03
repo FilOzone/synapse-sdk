@@ -29,7 +29,16 @@ import { paginate } from '@filoz/synapse-core'
 import type { FilecoinChain } from '@filoz/synapse-core/chains'
 import { asClient, getTransport, toReadClient } from '@filoz/synapse-core/client'
 import * as SP from '@filoz/synapse-core/sp-registry'
-import { type Account, type Address, type Chain, type Client, createClient, type Hash, type Transport } from 'viem'
+import {
+  type Account,
+  type Address,
+  type Chain,
+  type Client,
+  createClient,
+  type Hash,
+  type Hex,
+  type Transport,
+} from 'viem'
 import { DEFAULT_CHAIN } from '../utils/constants.ts'
 import type { PDPOffering, ProductType, ProviderRegistrationInfo } from './types.ts'
 
@@ -127,10 +136,15 @@ export class SPRegistryService {
    * @param options - Options for provider removal
    * @param options.providerId - On upgraded registries, remove this provider using its payee wallet.
    * Omit to use the no-argument call (on upgraded registries, the signer must be both provider and payee).
+   * @param options.signature - Optional payee EIP-712 `RemoveProvider` signature, used only with `providerId`.
+   * The payee must still send the transaction.
    * @returns Transaction hash {@link Hash}
    */
-  async removeProvider(options: { providerId?: bigint } = {}): Promise<Hash> {
-    return SP.removeProvider(this._client, options)
+  async removeProvider(options: { providerId?: bigint; signature?: Hex } = {}): Promise<Hash> {
+    return SP.removeProvider(this._client, {
+      providerId: options.providerId,
+      signature: options.signature,
+    })
   }
 
   // ========== Provider Queries ==========
