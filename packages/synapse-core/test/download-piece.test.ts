@@ -289,10 +289,12 @@ describe('Piece download and validation', () => {
       return { chunks, bytes }
     }
 
-    function chunkedResponse(data: Uint8Array, chunkSize: number) {
+    /** Streams `data` in chunks. With `afterFirstChunk`, waits for it before sending the rest. */
+    function chunkedResponse(data: Uint8Array, chunkSize: number, afterFirstChunk?: Promise<void>) {
       let offset = 0
       const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
+        async pull(controller) {
+          if (offset > 0) await afterFirstChunk
           if (offset >= data.length) {
             controller.close()
             return
@@ -308,13 +310,18 @@ describe('Piece download and validation', () => {
 
     it('should stream chunks and close when the PieceCID matches', async () => {
       const pieceCid = await Piece.calculate(testData)
-      server.use(http.get('http://pdp.local/public/:pieceCid', () => chunkedResponse(testData, 128)))
+      // A browser's service worker does not keep chunk boundaries, so chunks queued together can
+      // arrive as one. Holding the rest until the first chunk is read makes it arrive on its own.
+      const firstChunk = Promise.withResolvers<void>()
+      server.use(
+        http.get('http://pdp.local/public/:pieceCid', () => chunkedResponse(testData, 128, firstChunk.promise))
+      )
 
       const stream = await downloadStream({
         url: `http://pdp.local/public/${pieceCid.toString()}`,
         expectedPieceCid: pieceCid,
       })
-      const { chunks, bytes } = await readAll(stream)
+      const { chunks, bytes } = await readAll(stream, () => firstChunk.resolve())
       assert.isAbove(chunks, 1)
       assert.deepEqual(bytes, testData)
     })
