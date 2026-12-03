@@ -128,7 +128,11 @@ export async function uploadPieceStreaming(
   // Add size tracking and progress reporting
   let bytesUploaded = 0
   let sizeError: InvalidUploadSizeError | undefined
+  let trackingController: TransformStreamDefaultController<Uint8Array> | undefined
   const trackingStream = new TransformStream<unknown, Uint8Array>({
+    start(controller) {
+      trackingController = controller
+    },
     transform(chunk, controller) {
       let bytes: Uint8Array | undefined
 
@@ -211,7 +215,17 @@ export async function uploadPieceStreaming(
   })
 
   if (uploadResponse.error) {
+    // fetch does not cancel a body it stopped reading (such as on a refused connection), so
+    // error the pipe, which cancels the source (closes a file stream's handle). Aborting the
+    // pipe instead would wait forever on a chunk that nothing reads. No-op once the body is read.
+    trackingController?.error(uploadResponse.error)
+
     if (HttpError.is(uploadResponse.error)) {
+      // The provider can reject a body that already failed the local size check (413, 400).
+      if (sizeError) {
+        uploadResponse.error.response.body?.cancel().catch(() => undefined)
+        throw sizeError
+      }
       throw await UploadPieceError.fromHttpError(uploadResponse.error)
     }
     if (NetworkError.is(uploadResponse.error)) {

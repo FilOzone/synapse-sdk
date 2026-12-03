@@ -41,6 +41,31 @@ async function withServer(putStatus: number, fn: (serviceURL: string) => Promise
   }
 }
 
+/**
+ * Like {@link withServer}, but `put` answers the PUT in place of fetch. A real failing connection
+ * may never read the body, so a stub is the only way to fail the PUT after the body has errored.
+ */
+async function withStubbedPut(put: (req: Request) => Promise<Response>, fn: (serviceURL: string) => Promise<void>) {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (input, init) => {
+    const req = new Request(input, init)
+    return req.method === 'PUT' ? put(req) : realFetch(req)
+  }
+  try {
+    await withServer(204, fn)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+}
+
+/** Reads a request body to the end and returns the error it failed with, if any. */
+function drainBody(req: Request): Promise<unknown> {
+  return req.arrayBuffer().then(
+    () => undefined,
+    (error) => error
+  )
+}
+
 describe('uploadPieceStreaming over HTTP', () => {
   it('does not buffer the streamed body', async function () {
     this.timeout(60_000)
@@ -142,38 +167,60 @@ describe('uploadPieceStreaming over HTTP', () => {
   })
 
   it('preserves a refused connection despite an undersized upload stream', async () => {
-    // A real refused connection never reads the body, so the size error would never be set.
-    // The PUT is stubbed to drain the body (setting the size error) before it reports
-    // the unrelated transport failure.
-    const realFetch = globalThis.fetch
     let bodyError: unknown
-    globalThis.fetch = async (input, init) => {
-      const req = new Request(input, init)
-      if (req.method !== 'PUT') return realFetch(req)
-      try {
-        await req.arrayBuffer()
-      } catch (error) {
-        bodyError = error
-      }
+    const put = async (req: Request) => {
+      bodyError = await drainBody(req)
       const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
       throw new TypeError('fetch failed', { cause: refused })
     }
-    try {
-      await withServer(204, async (serviceURL) => {
-        const data = new Blob([new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE - 1)]).stream()
-        await rejects(
-          () => uploadPieceStreaming({ serviceURL, data }),
-          (error) => {
-            assert.instanceOf(error, NetworkError)
-            assert.propertyVal((error.cause as Error).cause, 'code', 'ECONNREFUSED')
-            return true
-          }
-        )
-      })
-    } finally {
-      globalThis.fetch = realFetch
-    }
+    await withStubbedPut(put, async (serviceURL) => {
+      const data = new Blob([new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE - 1)]).stream()
+      await rejects(
+        () => uploadPieceStreaming({ serviceURL, data }),
+        (error) => {
+          assert.instanceOf(error, NetworkError)
+          assert.propertyVal((error.cause as Error).cause, 'code', 'ECONNREFUSED')
+          return true
+        }
+      )
+    })
     assert.instanceOf(bodyError, InvalidUploadSizeError)
+  })
+
+  it('preserves the size error when the provider rejects an undersized upload stream', async () => {
+    let bodyError: unknown
+    const put = async (req: Request) => {
+      bodyError = await drainBody(req)
+      return new Response('piece too small', { status: 413 })
+    }
+    await withStubbedPut(put, async (serviceURL) => {
+      const data = new Blob([new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE - 1)]).stream()
+      await rejects(() => uploadPieceStreaming({ serviceURL, data }), InvalidUploadSizeError)
+    })
+    assert.instanceOf(bodyError, InvalidUploadSizeError)
+  })
+
+  it('closes a file stream when the upload connection is refused', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'synapse-upload-'))
+    // Closes after creating the session, so the PUT is refused before fetch reads the body
+    const server = createServer((_req, res) => {
+      server.close()
+      res.writeHead(201, { Connection: 'close', Location: '/pdp/piece/uploads/0123abcd' }).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const serviceURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+    try {
+      const path = join(dir, 'piece.bin')
+      // Many chunks, so backpressure stops the pipe before the file is read to the end
+      await writeFile(path, new Uint8Array(4 * MiB))
+      const stream = createReadStream(path, { highWaterMark: 64 * 1024 })
+      await rejects(() => uploadPieceStreaming({ serviceURL, data: stream, pieceCid }), NetworkError)
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.isTrue(stream.destroyed)
+    } finally {
+      server.close()
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 
   for (const status of [307, 308]) {
