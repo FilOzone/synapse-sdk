@@ -6,9 +6,11 @@ import * as Abis from '../../abis/index.ts'
 import type { AbiToType, JSONRPCOptions } from './types.ts'
 
 type authorizationExpiry = ExtractAbiFunction<typeof Abis.sessionKeyRegistry, 'authorizationExpiry'>
+type login = ExtractAbiFunction<typeof Abis.sessionKeyRegistry, 'login'>
 
 export interface SessionKeyRegistryOptions {
   authorizationExpiry?: (args: AbiToType<authorizationExpiry['inputs']>) => AbiToType<authorizationExpiry['outputs']>
+  login?: (args: AbiToType<login['inputs']>) => AbiToType<login['outputs']>
 }
 
 export function sessionKeyRegistryCallHandler(data: Hex, options: JSONRPCOptions): Hex {
@@ -29,6 +31,15 @@ export function sessionKeyRegistryCallHandler(data: Hex, options: JSONRPCOptions
       return encodeAbiParameters(
         Abis.sessionKeyRegistry.find((abi) => abi.type === 'function' && abi.name === 'authorizationExpiry')!.outputs,
         options.sessionKeyRegistry.authorizationExpiry(args)
+      )
+    }
+    case 'login': {
+      if (!options.sessionKeyRegistry?.login) {
+        throw new Error('Session Key Registry: login is not defined')
+      }
+      return encodeAbiParameters(
+        Abis.sessionKeyRegistry.find((abi) => abi.type === 'function' && abi.name === 'login')!.outputs,
+        options.sessionKeyRegistry.login(args)
       )
     }
     default: {
