@@ -142,25 +142,38 @@ describe('uploadPieceStreaming over HTTP', () => {
   })
 
   it('preserves a refused connection despite an undersized upload stream', async () => {
-    const server = createServer((_req, res) => {
-      server.close()
-      res.writeHead(201, { Connection: 'close', Location: '/pdp/piece/uploads/0123abcd' }).end()
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const serviceURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
-    const data = new Blob([new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE - 1)]).stream()
-    try {
-      await rejects(
-        () => uploadPieceStreaming({ serviceURL, data }),
-        (error) => {
-          assert.instanceOf(error, NetworkError)
-          assert.propertyVal((error.cause as Error).cause, 'code', 'ECONNREFUSED')
-          return true
-        }
-      )
-    } finally {
-      server.close()
+    // A real refused connection never reads the body, so the size error would never be set.
+    // The PUT is stubbed to drain the body (setting the size error) before it reports
+    // the unrelated transport failure.
+    const realFetch = globalThis.fetch
+    let bodyError: unknown
+    globalThis.fetch = async (input, init) => {
+      const req = new Request(input, init)
+      if (req.method !== 'PUT') return realFetch(req)
+      try {
+        await req.arrayBuffer()
+      } catch (error) {
+        bodyError = error
+      }
+      const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+      throw new TypeError('fetch failed', { cause: refused })
     }
+    try {
+      await withServer(204, async (serviceURL) => {
+        const data = new Blob([new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE - 1)]).stream()
+        await rejects(
+          () => uploadPieceStreaming({ serviceURL, data }),
+          (error) => {
+            assert.instanceOf(error, NetworkError)
+            assert.propertyVal((error.cause as Error).cause, 'code', 'ECONNREFUSED')
+            return true
+          }
+        )
+      })
+    } finally {
+      globalThis.fetch = realFetch
+    }
+    assert.instanceOf(bodyError, InvalidUploadSizeError)
   })
 
   for (const status of [307, 308]) {
