@@ -82,8 +82,14 @@ export const SIZE_CONSTANTS = {
    */
   MAX_UPLOAD_SIZE: 68_182_605_824, // 64 GiB * 127/128
 
-  /** Minimum upload size (128 bytes padded); matches what storage providers currently accept. */
-  MIN_UPLOAD_SIZE: 127,
+  /**
+   * Minimum upload size in bytes.
+   *
+   * FRC-0069 defines a PieceCID for any payload, zero-padding inputs shorter than 127 bytes to a
+   * 128 byte piece. PDP rejects the empty piece because a piece with no data can't be challenged,
+   * so the smallest upload is 1 byte.
+   */
+  MIN_UPLOAD_SIZE: 1,
 
   /**
    * Default number of uploads to batch together in a single addPieces transaction

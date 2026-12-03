@@ -455,7 +455,7 @@ describe('Synapse', () => {
       assert.equal(storageInfo.serviceParameters.epochsPerMonth, 86400n)
       assert.equal(storageInfo.serviceParameters.epochsPerDay, 2880n)
       assert.equal(storageInfo.serviceParameters.epochDuration, 30)
-      assert.equal(storageInfo.serviceParameters.minUploadSize, 127)
+      assert.equal(storageInfo.serviceParameters.minUploadSize, 1)
       assert.equal(storageInfo.serviceParameters.maxUploadSize, SIZE_CONSTANTS.MAX_UPLOAD_SIZE)
 
       // Check allowances (including operator approval flag)
