@@ -8,6 +8,7 @@ import { SIZE_CONSTANTS } from '../utils/constants.ts'
 import type { MetadataObject } from '../utils/metadata.ts'
 import {
   type PullPieceInput,
+  type PullSourceUrl,
   type PullToExistingDataSetOptions,
   type PullToNewDataSetOptions,
   waitForPullPieces,
@@ -15,7 +16,7 @@ import {
 
 export type PullBatchInput = {
   pieceCid: PieceCID
-  sourceUrl: string
+  sourceUrl: PullSourceUrl
   metadata?: MetadataObject
   /** Called on each poll of the batched pull request, with this piece's status only. */
   onStatus?: (response: waitForPullPieces.ReturnType) => void

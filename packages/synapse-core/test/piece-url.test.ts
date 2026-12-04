@@ -1,6 +1,12 @@
 import { assert } from 'chai'
 import { calibration, devnet, mainnet } from '../src/chains.ts'
-import { createPieceUrl, createPieceUrlFilBeam, createPieceUrlPDP } from '../src/utils/piece-url.ts'
+import {
+  createPieceUrl,
+  createPieceUrlFilBeam,
+  createPieceUrlPDP,
+  pieceUrlWithGrant,
+  redactPullGrants,
+} from '../src/utils/piece-url.ts'
 
 describe('createPieceUrl', () => {
   const testCid = 'bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy'
@@ -72,6 +78,49 @@ describe('createPieceUrlPDP', () => {
     assert.strictEqual(
       createPieceUrlPDP({ cid, serviceURL: 'https://sp.example.com' }),
       `https://sp.example.com/public/${cid}`
+    )
+  })
+})
+
+describe('restricted pieces', () => {
+  const cid = 'bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy'
+
+  it('builds /download URLs for restricted pieces and /public otherwise', () => {
+    assert.strictEqual(
+      createPieceUrlPDP({ cid, serviceURL: 'https://sp.example.com', read: 'restricted' }),
+      `https://sp.example.com/download/${cid}`
+    )
+    assert.strictEqual(
+      createPieceUrlPDP({ cid, serviceURL: 'https://sp.example.com', read: 'public' }),
+      `https://sp.example.com/public/${cid}`
+    )
+  })
+
+  it('adds a grant as FOC%20Grant userinfo', () => {
+    assert.strictEqual(
+      pieceUrlWithGrant(`https://sp.example.com/download/${cid}`, 'FOC-Grant abc_DEF-123'),
+      `https://FOC%20Grant:abc_DEF-123@sp.example.com/download/${cid}`
+    )
+  })
+
+  it('refuses anything but a FOC-Grant header value, without echoing it', () => {
+    for (const bad of ['s3cr3t', 'Bearer s3cr3t', 'FOC-Grant ', 'FOC-Grant s3cr3t/', 'FOC-Grant s3cr3t s3cr3t']) {
+      let error: unknown
+      try {
+        pieceUrlWithGrant(`https://sp.example.com/download/${cid}`, bad)
+      } catch (caught) {
+        error = caught
+      }
+      assert.instanceOf(error, Error)
+      assert.strictEqual((error as Error).name, 'ValidationError')
+      assert.notInclude((error as Error).message, 's3cr3t')
+    }
+  })
+
+  it('redacts grants from text', () => {
+    assert.strictEqual(
+      redactPullGrants('parse "https://FOC%20Grant:tok@sp.example.com/x" and https://FOC Grant:tok2@y/z'),
+      'parse "https://sp.example.com/x" and https://y/z'
     )
   })
 })

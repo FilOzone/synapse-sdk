@@ -634,6 +634,16 @@ export interface StoreResult {
 export type PullSource = string | ((pieceCid: PieceCID) => string)
 
 /**
+ * Signs a FOC grant for one piece, so a secondary provider can pull a restricted piece from the source provider's
+ * `/download`.
+ *
+ * Return what `@filoz/keysmith`'s `authorizationHeader()` returns for the PieceCID: `FOC-Grant <base64url>`. Each grant
+ * lasts at most `MAX_REQUEST_LIFETIME` (300 seconds), so it is requested when a pull request is sent, once per piece.
+ * Each call is one signature: sign with a session or delegated key, not a wallet.
+ */
+export type GetGrant = (pieceCid: PieceCID) => Promise<string>
+
+/**
  * Options for pulling pieces from a source provider.
  *
  * Pass either `pieces` (optionally with a deprecated pre-signed `extraData`) or a `commit` from
@@ -676,6 +686,11 @@ export type PullOptions = PullBaseOptions &
 export interface PullBaseOptions {
   /** Source provider to pull from (URL or context with getPieceUrl) */
   from: PullSource
+  /**
+   * Pull restricted pieces with a grant for each. A URL `from` then pulls from `/download/{pieceCid}`; a function
+   * `from` must return `/download` URLs.
+   */
+  getGrant?: GetGrant
   /** Optional AbortSignal */
   signal?: AbortSignal
   /** Pull progress callback */

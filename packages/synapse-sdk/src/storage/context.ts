@@ -49,6 +49,7 @@ import {
   getPayerAddress,
   type MetadataObject,
   pieceMetadataObjectToEntry,
+  pieceUrlWithGrant,
   readAllBytes,
   timeUntilEpoch,
 } from '@filoz/synapse-core/utils'
@@ -69,6 +70,7 @@ import type {
   ContextCreateContextsOptions,
   DownloadOptions,
   DownloadStreamOptions,
+  GetGrant,
   PDPProvider,
   PieceCID,
   PieceRecord,
@@ -76,6 +78,7 @@ import type {
   ProviderSelectionResult,
   PullOptions,
   PullResult,
+  PullSource,
   StorageContextCreateOptions,
   StorageServiceOptions,
   StoreOptions,
@@ -92,6 +95,18 @@ import { type BatchedUploadResult, getPieceBatchingService } from './piece-batch
 import { terminateServiceFlow } from './terminate.ts'
 
 const NO_REMAINING_PROVIDERS_ERROR_MESSAGE = 'No approved service providers available'
+
+/**
+ * Where a provider pulls `pieceCid` from. With `getGrant`, a lazy source that signs a fresh grant when the pull request is
+ * sent and puts it in the URL's userinfo; a URL `from` then uses `/download/{pieceCid}` rather than `/public`.
+ */
+export function pullSourceUrl(from: PullSource, pieceCid: PieceCID, getGrant?: GetGrant): SP.PullSourceUrl {
+  const url =
+    typeof from === 'string'
+      ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from, read: getGrant ? 'restricted' : 'public' })
+      : from(pieceCid)
+  return getGrant ? async () => pieceUrlWithGrant(url, await getGrant(pieceCid)) : url
+}
 
 export interface StorageContextOptions {
   /** The Synapse instance */
@@ -721,16 +736,9 @@ export class StorageContext {
       extraData = options.commit.extraData
     }
 
-    const getSourceUrl = (pieceCid: PieceCID): string => {
-      if (typeof from === 'string') {
-        return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from })
-      }
-      return from(pieceCid)
-    }
-
     const pullPiecesInput = pieces.map((pieceCid) => ({
       pieceCid,
-      sourceUrl: getSourceUrl(pieceCid),
+      sourceUrl: pullSourceUrl(from, pieceCid, options.getGrant),
     }))
 
     const handleProgressResponse = onProgress
