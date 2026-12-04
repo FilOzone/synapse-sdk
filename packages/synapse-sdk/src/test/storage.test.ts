@@ -1,7 +1,8 @@
 import type { AccountClient } from '@filoz/synapse-core'
 import { calibration } from '@filoz/synapse-core/chains'
-import { AddPiecesBatchTooLargeError, DownloadPieceError } from '@filoz/synapse-core/errors'
+import { AddPiecesBatchTooLargeError, DownloadPieceError, FinalizeUploadError } from '@filoz/synapse-core/errors'
 import * as Mocks from '@filoz/synapse-core/mocks'
+import type { PieceCID } from '@filoz/synapse-core/piece'
 import * as Piece from '@filoz/synapse-core/piece'
 import { calculate, calculate as calculatePieceCID } from '@filoz/synapse-core/piece'
 import { AbortError, NetworkError } from '@filoz/synapse-core/sp'
@@ -1373,6 +1374,38 @@ describe('StorageService', () => {
       ])
       assert.deepEqual(result.dropped, [{ index: 2, duplicateOf: 0, pieceCid: pieceA }])
     })
+
+    it('pull with getGrant pulls each piece from /download with its own grant', async () => {
+      const service = await makeContext()
+      const pieceA = await calculate(new Uint8Array(127).fill(1))
+      const pieceB = await calculate(new Uint8Array(127).fill(2))
+      const captured: Mocks.pdp.PullRequestCapture[] = []
+      server.use(
+        Mocks.pdp.pullPiecesWithCaptureHandler(
+          Mocks.pdp.createPullResponse('complete', [{ pieceCid: pieceA.toString() }, { pieceCid: pieceB.toString() }]),
+          (req) => captured.push(req),
+          { baseUrl: pdpUrl }
+        )
+      )
+      const signed: string[] = []
+      const getGrant = async (pieceCid: PieceCID) => {
+        signed.push(pieceCid.toString())
+        return `FOC-Grant grant${signed.length}`
+      }
+
+      await service.pull({ pieces: [pieceA, pieceB], from: 'https://source.example.com', getGrant })
+      await service.pull({ pieces: [pieceA], from: 'https://source.example.com' })
+
+      assert.deepEqual(signed, [pieceA.toString(), pieceB.toString()])
+      assert.deepEqual(
+        captured[0]?.pieces.map((piece) => piece.sourceUrl),
+        [
+          `https://FOC%20Grant:grant1@source.example.com/download/${pieceA}`,
+          `https://FOC%20Grant:grant2@source.example.com/download/${pieceB}`,
+        ]
+      )
+      assert.equal(captured[1]?.pieces[0]?.sourceUrl, `https://source.example.com/public/${pieceA}`)
+    })
   })
 
   describe('prepareCommit', () => {
@@ -1909,6 +1942,120 @@ describe('StorageService', () => {
         assert.include(error.message, 'Failed to store piece on service provider')
       }
     })
+
+    const restrictedRpc = (read = 'restricted') =>
+      Mocks.JSONRPC({
+        ...Mocks.presets.basic,
+        warmStorageView: { ...Mocks.presets.basic.warmStorageView, getAllDataSetMetadata: () => [['read'], [read]] },
+      })
+
+    it('stores with read restricted in a restricted data set and gives /download URLs', async () => {
+      const restrictedOptions = { ...pdpOptions, read: 'restricted' } as const
+      server.use(
+        restrictedRpc(' Restricted'),
+        Mocks.PING(),
+        Mocks.pdp.postPieceUploadsHandler(mockUuid, restrictedOptions),
+        Mocks.pdp.uploadPieceStreamingHandler(mockUuid, restrictedOptions),
+        Mocks.pdp.finalizePieceUploadHandler(mockUuid, undefined, restrictedOptions),
+        Mocks.pdp.findAnyPieceHandler(true, pdpOptions)
+      )
+      const service = await createService()
+
+      const { pieceCid } = await service.store(new Uint8Array(127).fill(42))
+
+      assert.equal(service.read, 'restricted')
+      assert.equal(service.getPieceUrl(pieceCid), `https://pdp.example.com/download/${pieceCid}`)
+    })
+
+    it("surfaces the provider's refusal of a restricted piece without an envelope", async () => {
+      server.use(
+        restrictedRpc(),
+        Mocks.PING(),
+        Mocks.pdp.postPieceUploadsHandler(mockUuid, pdpOptions),
+        Mocks.pdp.uploadPieceStreamingHandler(mockUuid, pdpOptions),
+        http.post(`https://pdp.example.com/pdp/piece/uploads/${mockUuid}`, () =>
+          HttpResponse.text('Piece is missing a valid encryption envelope', { status: 400 })
+        )
+      )
+      const service = await createService()
+
+      try {
+        await service.store(new Uint8Array(127).fill(42))
+        assert.fail('Should have thrown')
+      } catch (error: any) {
+        assert.isTrue(FinalizeUploadError.is(error.cause))
+        assert.include(error.cause.message, 'missing a valid encryption envelope')
+      }
+    })
+
+    it('refuses a data set with an unknown read mode before uploading', async () => {
+      server.use(restrictedRpc('private'), Mocks.PING())
+      await rejects(createService(), /must be "public" or "restricted"/)
+    })
+
+    it('refuses withCDN for a restricted data set', () => {
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      assert.throws(
+        () =>
+          new StorageContext({
+            synapse,
+            warmStorageService: new WarmStorageService({ client }),
+            provider: { serviceProvider: Mocks.ADDRESSES.serviceProvider1, pdp: { serviceURL: 'https://x' } } as any,
+            dataSetId: undefined,
+            options: { withCDN: true },
+            dataSetMetadata: { read: 'restricted' },
+          }),
+        /withCDN is not supported for restricted data sets/
+      )
+    })
+  })
+
+  describe('restricted uploads', () => {
+    const context = (id: bigint, read: 'public' | 'restricted') => {
+      const stored: bigint[] = []
+      return {
+        stored,
+        context: {
+          read,
+          provider: { id, pdp: { serviceURL: `https://sp${id}.example.com` } },
+          store: async () => {
+            stored.push(id)
+            throw new Error('should not store')
+          },
+        } as unknown as StorageContext,
+      }
+    }
+
+    for (const pieceBatching of [false, true]) {
+      it(`refuses more than one copy without getGrant before storing (pieceBatching: ${pieceBatching})`, async () => {
+        server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+        const synapse = new Synapse({ client, source: null, ...(pieceBatching ? {} : { pieceBatching: false }) })
+        const a = context(1n, 'restricted')
+        const b = context(2n, 'restricted')
+
+        await rejects(
+          synapse.storage.upload(new Uint8Array(127).fill(1), { contexts: [a.context, b.context] }),
+          /more than one copy need `getGrant`/
+        )
+        assert.deepEqual(a.stored, [])
+      })
+    }
+
+    it('refuses copies with different read modes before storing', async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const a = context(1n, 'restricted')
+      const b = context(2n, 'public')
+
+      await rejects(
+        synapse.storage.upload(new Uint8Array(127).fill(1), {
+          contexts: [a.context, b.context],
+          getGrant: async () => 'FOC-Grant g',
+        }),
+        /same `read` mode/
+      )
+      assert.deepEqual(a.stored, [])
+    })
   })
 
   describe('abort handling', () => {
@@ -2019,6 +2166,71 @@ describe('StorageService', () => {
       assert.equal(calls.commit.length, 1)
       assert.strictEqual(calls.commit[0].commit, prepared)
       assert.notProperty(calls.commit[0], 'pieces')
+    })
+
+    it("upload passes this call's getGrant to the secondary pull, and only to that call", async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const pulls: any[] = []
+      const committed = { txHash: '0xabc', pieceIds: [1n], dataSetId: 9n, isNewDataSet: true }
+      const primary = {
+        provider: { id: 1n, pdp: { serviceURL: 'https://sp1.example.com' } },
+        store: async () => ({ pieceCid, size: 127 }),
+        commit: async () => committed,
+        getPieceUrl: (cid: PieceCID) => `https://sp1.example.com/public/${cid}`,
+      } as unknown as StorageContext
+      const secondary = {
+        provider: { id: 2n, pdp: { serviceURL: 'https://sp2.example.com' } },
+        prepareCommit: async () => ({ kind: 'createDataSetAndAddPieces', extraData: '0x1234' }),
+        pull: async (options: any) => {
+          pulls.push(options)
+          return { status: 'complete', pieces: [{ pieceCid, status: 'complete', index: 0 }] }
+        },
+        commit: async () => committed,
+        getPieceUrl: () => 'https://sp2.example.com/public',
+      } as unknown as StorageContext
+      const storage = synapse.storage as any
+      storage._resolveUploadContexts = async () => ({ contexts: [primary, secondary], explicitProviders: true })
+      const getGrant = async () => 'FOC-Grant g'
+
+      await synapse.storage.upload(new Uint8Array(127).fill(1), { getGrant })
+      await synapse.storage.upload(new Uint8Array(127).fill(1))
+
+      assert.equal(pulls[0].from, 'https://sp1.example.com')
+      assert.strictEqual(pulls[0].getGrant, getGrant)
+      assert.equal(pulls[1].from(pieceCid), `https://sp1.example.com/public/${pieceCid}`)
+      assert.isUndefined(pulls[1].getGrant)
+    })
+
+    it('batched secondaries pull from the primary /download with a fresh grant', async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null })
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const inputs: any[] = []
+      const batching = {
+        pull: (_context: unknown, input: any) => {
+          inputs.push(input)
+          return { parked: Promise.resolve(), committed: new Promise(() => {}) }
+        },
+      }
+      const primary = {
+        provider: { id: 1n, pdp: { serviceURL: 'https://sp1.example.com' } },
+        getPieceUrl: (cid: PieceCID) => `https://sp1.example.com/public/${cid}`,
+      } as unknown as StorageContext
+      const secondary = { provider: { id: 2n } } as unknown as StorageContext
+      const storage = synapse.storage as any
+      const options = { batching, explicitProviders: true, usedProviderIds: new Set([1n, 2n]), failedAttempts: [] }
+
+      await storage._parkBatchedSecondary(primary, secondary, pieceCid, {
+        ...options,
+        getGrant: async () => 'FOC-Grant g1',
+      })
+      await storage._parkBatchedSecondary(primary, secondary, pieceCid, options)
+
+      assert.equal(typeof inputs[0].sourceUrl, 'function')
+      assert.equal(await inputs[0].sourceUrl(), `https://FOC%20Grant:g1@sp1.example.com/download/${pieceCid}`)
+      assert.equal(inputs[1].sourceUrl, `https://sp1.example.com/public/${pieceCid}`)
     })
 
     it('stops the secondary retry loop when the signal aborts', async () => {

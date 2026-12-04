@@ -4,6 +4,7 @@ import { delay, HttpResponse, http } from 'msw'
 import { createWalletClient, http as viemHttp } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import * as Chains from '../src/chains.ts'
+import { ValidationError } from '../src/errors/base.ts'
 import { UploadPieceError } from '../src/errors/pdp.ts'
 import { JSONRPC, PRIVATE_KEYS, presets } from '../src/mocks/jsonrpc/index.ts'
 import { findAnyPieceHandler, postPieceHandler, uploadPieceHandler } from '../src/mocks/pdp.ts'
@@ -191,5 +192,50 @@ describe('upload', () => {
     releaseHanging.resolve()
     await delay(200)
     assert.deepStrictEqual(events, [], 'Sibling upload should have been aborted')
+  })
+
+  it('should upload with read restricted to a restricted data set and return its /download URL', async () => {
+    server.use(
+      JSONRPC({
+        ...presets.basic,
+        warmStorageView: {
+          ...presets.basic.warmStorageView,
+          getAllDataSetMetadata: () => [['read'], [' Restricted ']],
+        },
+      }),
+      postPieceHandler(pieceCid.toString(), mockUuid, { read: 'restricted' }),
+      uploadPieceHandler(mockUuid),
+      findAnyPieceHandler(true),
+      addPiecesHandler()
+    )
+
+    const result = await upload(client, { dataSetId: 1n, data: [file] })
+
+    assert.strictEqual(result.pieces[0].url, `${serviceURL}/download/${pieceCid.toString()}`)
+  })
+
+  it('should refuse an unknown read mode before uploading', async () => {
+    let posted = false
+    server.use(
+      JSONRPC({
+        ...presets.basic,
+        warmStorageView: {
+          ...presets.basic.warmStorageView,
+          getAllDataSetMetadata: () => [['read'], ['private']],
+        },
+      }),
+      http.post(`${serviceURL}/pdp/piece`, () => {
+        posted = true
+        return new HttpResponse(null, { status: 500 })
+      })
+    )
+
+    try {
+      await upload(client, { dataSetId: 1n, data: [file] })
+      assert.fail('Should have thrown')
+    } catch (error) {
+      assert.instanceOf(error, ValidationError)
+    }
+    assert.isFalse(posted)
   })
 })

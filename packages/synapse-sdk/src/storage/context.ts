@@ -48,8 +48,11 @@ import {
   epochToDate,
   getPayerAddress,
   type MetadataObject,
+  type PieceRead,
   pieceMetadataObjectToEntry,
+  pieceUrlWithGrant,
   readAllBytes,
+  readModeFromMetadata,
   timeUntilEpoch,
 } from '@filoz/synapse-core/utils'
 import {
@@ -69,6 +72,7 @@ import type {
   ContextCreateContextsOptions,
   DownloadOptions,
   DownloadStreamOptions,
+  GetGrant,
   PDPProvider,
   PieceCID,
   PieceRecord,
@@ -76,6 +80,7 @@ import type {
   ProviderSelectionResult,
   PullOptions,
   PullResult,
+  PullSource,
   StorageContextCreateOptions,
   StorageServiceOptions,
   StoreOptions,
@@ -92,6 +97,18 @@ import { type BatchedUploadResult, getPieceBatchingService } from './piece-batch
 import { terminateServiceFlow } from './terminate.ts'
 
 const NO_REMAINING_PROVIDERS_ERROR_MESSAGE = 'No approved service providers available'
+
+/**
+ * Where a provider pulls `pieceCid` from. With `getGrant`, a lazy source that signs a fresh grant when the pull request is
+ * sent and puts it in the URL's userinfo; a URL `from` then uses `/download/{pieceCid}` rather than `/public`.
+ */
+export function pullSourceUrl(from: PullSource, pieceCid: PieceCID, getGrant?: GetGrant): SP.PullSourceUrl {
+  const url =
+    typeof from === 'string'
+      ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from, read: getGrant ? 'restricted' : 'public' })
+      : from(pieceCid)
+  return getGrant ? async () => pieceUrlWithGrant(url, await getGrant(pieceCid)) : url
+}
 
 export interface StorageContextOptions {
   /** The Synapse instance */
@@ -120,6 +137,7 @@ export class StorageContext {
   private _dataSetId: bigint | undefined
   private _clientDataSetId: bigint | undefined
   private readonly _dataSetMetadata: Record<string, string>
+  private readonly _read: PieceRead
 
   // Public properties from interface
   public readonly serviceProvider: Address
@@ -239,6 +257,11 @@ export class StorageContext {
     this._withCDN = options.options.withCDN ?? false
     this._warmStorageService = options.warmStorageService
     this._dataSetMetadata = options.dataSetMetadata
+    // Checked here so a bad `read` value or `withCDN` on a restricted data set fails before anything is uploaded.
+    this._read = readModeFromMetadata(options.dataSetMetadata)
+    if (this._read === 'restricted' && this._withCDN) {
+      throw createError('StorageContext', 'constructor', 'withCDN is not supported for restricted data sets')
+    }
     this._dataSetId = options.dataSetId
     this.serviceProvider = options.provider.serviceProvider
     this._pdpEndpoint = options.provider.pdp.serviceURL
@@ -594,6 +617,7 @@ export class StorageContext {
         serviceURL: this._pdpEndpoint,
         data,
         pieceCid: options?.pieceCid,
+        read: this._read,
         signal: options?.signal,
         onProgress: options?.onProgress,
         waitForParked: true,
@@ -721,16 +745,9 @@ export class StorageContext {
       extraData = options.commit.extraData
     }
 
-    const getSourceUrl = (pieceCid: PieceCID): string => {
-      if (typeof from === 'string') {
-        return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from })
-      }
-      return from(pieceCid)
-    }
-
     const pullPiecesInput = pieces.map((pieceCid) => ({
       pieceCid,
-      sourceUrl: getSourceUrl(pieceCid),
+      sourceUrl: pullSourceUrl(from, pieceCid, options.getGrant),
     }))
 
     const handleProgressResponse = onProgress
@@ -908,13 +925,19 @@ export class StorageContext {
   }
 
   /**
-   * Get the retrieval URL for a piece on this provider.
+   * Get the retrieval URL for a piece on this provider: `/download/{cid}` for a restricted data set, which needs a FOC
+   * grant, and `/public/{cid}` otherwise.
    *
    * Used by pull() to construct source URLs when pulling from this context
    * to another provider.
    */
   getPieceUrl(pieceCid: PieceCID): string {
-    return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: this._pdpEndpoint })
+    return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: this._pdpEndpoint, read: this._read })
+  }
+
+  /** How pieces in this data set are read, from its `read` metadata. */
+  get read(): PieceRead {
+    return this._read
   }
 
   // ==========================================================================
@@ -1251,6 +1274,7 @@ export class StorageContext {
       retrievalUrl = createPieceUrlPDP({
         cid: parsedPieceCID.toString(),
         serviceURL: providerInfo.pdp.serviceURL,
+        read: this._read,
       })
     }
 
