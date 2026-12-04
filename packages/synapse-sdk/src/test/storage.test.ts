@@ -1,6 +1,6 @@
 import type { AccountClient } from '@filoz/synapse-core'
 import { calibration } from '@filoz/synapse-core/chains'
-import { AddPiecesBatchTooLargeError, DownloadPieceError } from '@filoz/synapse-core/errors'
+import { AddPiecesBatchTooLargeError, DownloadPieceError, FinalizeUploadError } from '@filoz/synapse-core/errors'
 import * as Mocks from '@filoz/synapse-core/mocks'
 import type { PieceCID } from '@filoz/synapse-core/piece'
 import * as Piece from '@filoz/synapse-core/piece'
@@ -1941,6 +1941,120 @@ describe('StorageService', () => {
       } catch (error: any) {
         assert.include(error.message, 'Failed to store piece on service provider')
       }
+    })
+
+    const restrictedRpc = (read = 'restricted') =>
+      Mocks.JSONRPC({
+        ...Mocks.presets.basic,
+        warmStorageView: { ...Mocks.presets.basic.warmStorageView, getAllDataSetMetadata: () => [['read'], [read]] },
+      })
+
+    it('stores with read restricted in a restricted data set and gives /download URLs', async () => {
+      const restrictedOptions = { ...pdpOptions, read: 'restricted' } as const
+      server.use(
+        restrictedRpc(' Restricted'),
+        Mocks.PING(),
+        Mocks.pdp.postPieceUploadsHandler(mockUuid, restrictedOptions),
+        Mocks.pdp.uploadPieceStreamingHandler(mockUuid, restrictedOptions),
+        Mocks.pdp.finalizePieceUploadHandler(mockUuid, undefined, restrictedOptions),
+        Mocks.pdp.findAnyPieceHandler(true, pdpOptions)
+      )
+      const service = await createService()
+
+      const { pieceCid } = await service.store(new Uint8Array(127).fill(42))
+
+      assert.equal(service.read, 'restricted')
+      assert.equal(service.getPieceUrl(pieceCid), `https://pdp.example.com/download/${pieceCid}`)
+    })
+
+    it("surfaces the provider's refusal of a restricted piece without an envelope", async () => {
+      server.use(
+        restrictedRpc(),
+        Mocks.PING(),
+        Mocks.pdp.postPieceUploadsHandler(mockUuid, pdpOptions),
+        Mocks.pdp.uploadPieceStreamingHandler(mockUuid, pdpOptions),
+        http.post(`https://pdp.example.com/pdp/piece/uploads/${mockUuid}`, () =>
+          HttpResponse.text('Piece is missing a valid encryption envelope', { status: 400 })
+        )
+      )
+      const service = await createService()
+
+      try {
+        await service.store(new Uint8Array(127).fill(42))
+        assert.fail('Should have thrown')
+      } catch (error: any) {
+        assert.isTrue(FinalizeUploadError.is(error.cause))
+        assert.include(error.cause.message, 'missing a valid encryption envelope')
+      }
+    })
+
+    it('refuses a data set with an unknown read mode before uploading', async () => {
+      server.use(restrictedRpc('private'), Mocks.PING())
+      await rejects(createService(), /must be "public" or "restricted"/)
+    })
+
+    it('refuses withCDN for a restricted data set', () => {
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      assert.throws(
+        () =>
+          new StorageContext({
+            synapse,
+            warmStorageService: new WarmStorageService({ client }),
+            provider: { serviceProvider: Mocks.ADDRESSES.serviceProvider1, pdp: { serviceURL: 'https://x' } } as any,
+            dataSetId: undefined,
+            options: { withCDN: true },
+            dataSetMetadata: { read: 'restricted' },
+          }),
+        /withCDN is not supported for restricted data sets/
+      )
+    })
+  })
+
+  describe('restricted uploads', () => {
+    const context = (id: bigint, read: 'public' | 'restricted') => {
+      const stored: bigint[] = []
+      return {
+        stored,
+        context: {
+          read,
+          provider: { id, pdp: { serviceURL: `https://sp${id}.example.com` } },
+          store: async () => {
+            stored.push(id)
+            throw new Error('should not store')
+          },
+        } as unknown as StorageContext,
+      }
+    }
+
+    for (const pieceBatching of [false, true]) {
+      it(`refuses more than one copy without getGrant before storing (pieceBatching: ${pieceBatching})`, async () => {
+        server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+        const synapse = new Synapse({ client, source: null, ...(pieceBatching ? {} : { pieceBatching: false }) })
+        const a = context(1n, 'restricted')
+        const b = context(2n, 'restricted')
+
+        await rejects(
+          synapse.storage.upload(new Uint8Array(127).fill(1), { contexts: [a.context, b.context] }),
+          /more than one copy need `getGrant`/
+        )
+        assert.deepEqual(a.stored, [])
+      })
+    }
+
+    it('refuses copies with different read modes before storing', async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const a = context(1n, 'restricted')
+      const b = context(2n, 'public')
+
+      await rejects(
+        synapse.storage.upload(new Uint8Array(127).fill(1), {
+          contexts: [a.context, b.context],
+          getGrant: async () => 'FOC-Grant g',
+        }),
+        /same `read` mode/
+      )
+      assert.deepEqual(a.stored, [])
     })
   })
 

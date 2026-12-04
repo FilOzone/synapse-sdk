@@ -724,6 +724,16 @@ export class StorageManager {
         callbacks: options?.callbacks,
       }))
 
+    // Checked before anything is uploaded. A public copy would expose a restricted piece, and secondaries can only
+    // pull a restricted piece from the primary's /download with a grant.
+    const read = contexts[0]?.read
+    if (contexts.some((context) => context.read !== read)) {
+      throw createError('StorageManager', 'upload', 'All copies must have the same `read` mode')
+    }
+    if (read === 'restricted' && contexts.length > 1 && options?.getGrant == null) {
+      throw createError('StorageManager', 'upload', 'Restricted uploads with more than one copy need `getGrant`')
+    }
+
     return { contexts, explicitProviders }
   }
 

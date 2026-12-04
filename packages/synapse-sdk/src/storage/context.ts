@@ -48,9 +48,11 @@ import {
   epochToDate,
   getPayerAddress,
   type MetadataObject,
+  type PieceRead,
   pieceMetadataObjectToEntry,
   pieceUrlWithGrant,
   readAllBytes,
+  readModeFromMetadata,
   timeUntilEpoch,
 } from '@filoz/synapse-core/utils'
 import {
@@ -135,6 +137,7 @@ export class StorageContext {
   private _dataSetId: bigint | undefined
   private _clientDataSetId: bigint | undefined
   private readonly _dataSetMetadata: Record<string, string>
+  private readonly _read: PieceRead
 
   // Public properties from interface
   public readonly serviceProvider: Address
@@ -254,6 +257,11 @@ export class StorageContext {
     this._withCDN = options.options.withCDN ?? false
     this._warmStorageService = options.warmStorageService
     this._dataSetMetadata = options.dataSetMetadata
+    // Checked here so a bad `read` value or `withCDN` on a restricted data set fails before anything is uploaded.
+    this._read = readModeFromMetadata(options.dataSetMetadata)
+    if (this._read === 'restricted' && this._withCDN) {
+      throw createError('StorageContext', 'constructor', 'withCDN is not supported for restricted data sets')
+    }
     this._dataSetId = options.dataSetId
     this.serviceProvider = options.provider.serviceProvider
     this._pdpEndpoint = options.provider.pdp.serviceURL
@@ -609,6 +617,7 @@ export class StorageContext {
         serviceURL: this._pdpEndpoint,
         data,
         pieceCid: options?.pieceCid,
+        read: this._read,
         signal: options?.signal,
         onProgress: options?.onProgress,
         waitForParked: true,
@@ -916,13 +925,19 @@ export class StorageContext {
   }
 
   /**
-   * Get the retrieval URL for a piece on this provider.
+   * Get the retrieval URL for a piece on this provider: `/download/{cid}` for a restricted data set, which needs a FOC
+   * grant, and `/public/{cid}` otherwise.
    *
    * Used by pull() to construct source URLs when pulling from this context
    * to another provider.
    */
   getPieceUrl(pieceCid: PieceCID): string {
-    return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: this._pdpEndpoint })
+    return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: this._pdpEndpoint, read: this._read })
+  }
+
+  /** How pieces in this data set are read, from its `read` metadata. */
+  get read(): PieceRead {
+    return this._read
   }
 
   // ==========================================================================
@@ -1259,6 +1274,7 @@ export class StorageContext {
       retrievalUrl = createPieceUrlPDP({
         cid: parsedPieceCID.toString(),
         serviceURL: providerInfo.pdp.serviceURL,
+        read: this._read,
       })
     }
 
