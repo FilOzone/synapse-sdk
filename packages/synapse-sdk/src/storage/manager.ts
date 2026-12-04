@@ -50,11 +50,13 @@ import type {
   DownloadStreamOptions,
   EnhancedDataSetInfo,
   FailedAttempt,
+  GetGrant,
   GetUploadCostsOptions,
   PDPProvider,
   PieceCID,
   PrepareOptions,
   PrepareResult,
+  PullSource,
   PullStatus,
   StorageContextCallbacks,
   StorageInfo,
@@ -67,7 +69,7 @@ import type {
 } from '../types.ts'
 import { combineMetadata, createError, SIZE_CONSTANTS, TIME_CONSTANTS, throwIfAborted } from '../utils/index.ts'
 import type { WarmStorageService } from '../warm-storage/index.ts'
-import { StorageContext } from './context.ts'
+import { pullSourceUrl, StorageContext } from './context.ts'
 import {
   type BatchedCommitResult,
   type BatchingHold,
@@ -105,6 +107,14 @@ function safeInvoke<T extends unknown[]>(fn: ((...args: T) => void) | undefined,
 export type CombinedCallbacks = StorageContextCallbacks & UploadCallbacks
 
 /**
+ * Where secondaries pull from on `primary`: its public piece URLs, or its service URL when the pull carries grants, so
+ * {@link pullSourceUrl} builds `/download` URLs.
+ */
+function pullSourceOf(primary: StorageContext, getGrant: GetGrant | undefined): PullSource {
+  return getGrant ? primary.provider.pdp.serviceURL : (pieceCid) => primary.getPieceUrl(pieceCid)
+}
+
+/**
  * Upload options for StorageManager.upload()
  *
  * Extends CreateContextsOptions to inherit multi-copy provider selection.
@@ -140,6 +150,12 @@ export interface StorageManagerUploadOptions extends CreateContextsOptions {
 
   /** Custom metadata for pieces being uploaded (key-value pairs) */
   pieceMetadata?: Record<string, string>
+
+  /**
+   * Signs a grant for each piece a secondary pulls, so it pulls from the primary's `/download` rather than `/public`.
+   * Used for this upload only, including by replacement secondaries.
+   */
+  getGrant?: GetGrant
 }
 
 export interface StorageManagerDownloadOptions extends DownloadOptions {
@@ -272,6 +288,7 @@ export class StorageManager {
         onSuccess: options?.callbacks?.onCopyComplete,
         onFailure: options?.callbacks?.onCopyFailed,
         pieceInputs,
+        getGrant: options?.getGrant,
       })
       successfulSecondaries = pullResult.successful
       pullFailures = pullResult.failedAttempts
@@ -470,6 +487,7 @@ export class StorageManager {
             metadata: options?.metadata,
             pieceMetadata: options?.pieceMetadata,
             callbacks: options?.callbacks,
+            getGrant: options?.getGrant,
           })
           if (outcome != null) {
             secondaryOperations.push(outcome)
@@ -592,6 +610,7 @@ export class StorageManager {
       metadata?: Record<string, string>
       pieceMetadata?: Record<string, string>
       callbacks?: Partial<CombinedCallbacks>
+      getGrant?: GetGrant
     }
   ): Promise<{ context: StorageContext; committed: Promise<BatchedCommitResult> } | undefined> {
     let context = initialSecondary
@@ -602,7 +621,7 @@ export class StorageManager {
       const providerId = context.provider.id
       const task = options.batching.pull(context, {
         pieceCid,
-        sourceUrl: primary.getPieceUrl(pieceCid),
+        sourceUrl: pullSourceUrl(pullSourceOf(primary, options.getGrant), pieceCid, options.getGrant),
         metadata: options.pieceMetadata,
         signal: options.signal,
         onStatus: (response) => {
@@ -729,6 +748,7 @@ export class StorageManager {
       onSuccess?: (providerId: bigint, pieceCid: PieceCID) => void
       onFailure?: (providerId: bigint, pieceCid: PieceCID, error: Error) => void
       pieceInputs?: Array<{ pieceCid: PieceCID; pieceMetadata?: Record<string, string> }>
+      getGrant?: GetGrant
     }
   ): Promise<{
     successful: StorageContext[]
@@ -757,7 +777,8 @@ export class StorageManager {
           const providerId = currentSecondary.provider.id
           const pullResult = await currentSecondary.pull({
             ...(commit == null ? { pieces: pieceCids } : { commit }),
-            from: (pieceCid) => primary.getPieceUrl(pieceCid),
+            from: pullSourceOf(primary, options.getGrant),
+            getGrant: options.getGrant,
             signal: options.signal,
             onProgress: options.onProgress
               ? (cid, status) => safeInvoke(options.onProgress, providerId, cid, status)
