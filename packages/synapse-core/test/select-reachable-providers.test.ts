@@ -68,6 +68,42 @@ describe('selectReachableProviders', () => {
     assert.equal(result.length, 0)
   })
 
+  it('selects only providers that support restricted data sets for read restricted', async () => {
+    const versions: string[] = []
+    server.use(
+      http.get(`${url1}/version`, () => {
+        versions.push('1')
+        return HttpResponse.text('1.29.3+mainnet+git_6d4a1b0e_2026-11-20T10:00:00Z')
+      }),
+      http.get(`${url2}/version`, () => {
+        versions.push('2')
+        return HttpResponse.text('1.29.4+mainnet+git_0e6a7100_2026-12-02T20:19:56-07:00')
+      })
+    )
+    const result = await selectReachableProviders(client, {
+      address: ADDRESSES.client1,
+      count: 2,
+      metadata: { read: 'Restricted' },
+    })
+    assert.deepEqual(
+      result.map((r) => r.provider.id),
+      [2n]
+    )
+    assert.deepEqual(versions.sort(), ['1', '2'])
+  })
+
+  it('does not check versions for public data sets', async () => {
+    let checked = false
+    server.use(
+      http.get(`${url1}/version`, () => {
+        checked = true
+        return HttpResponse.text('1.29.3')
+      })
+    )
+    await selectReachableProviders(client, { address: ADDRESSES.client1, count: 1 })
+    assert.equal(checked, false)
+  })
+
   it('honors excludeProviderIds', async () => {
     const result = await selectReachableProviders(client, {
       address: ADDRESSES.client1,

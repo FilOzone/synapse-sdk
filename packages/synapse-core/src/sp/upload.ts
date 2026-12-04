@@ -6,8 +6,9 @@ import { DataSetNotFoundError, PDPProviderUnavailableError } from '../errors/war
 import * as Piece from '../piece/index.ts'
 import type { PieceCID } from '../piece/piece-cid.ts'
 import { RETRY_CONSTANTS, SIZE_CONSTANTS } from '../utils/constants.ts'
+import { type PieceRead, readModeFromMetadata } from '../utils/metadata.ts'
 import { getPayerAddress } from '../utils/payer.ts'
-import { createPieceUrl } from '../utils/piece-url.ts'
+import { createPieceUrl, createPieceUrlPDP } from '../utils/piece-url.ts'
 import { serviceURLJoin } from '../utils/service-url.ts'
 import { getPdpDataSet } from '../warm-storage/get-pdp-data-set.ts'
 import type { PdpDataSet } from '../warm-storage/types.ts'
@@ -21,6 +22,12 @@ export namespace uploadPiece {
     data: Uint8Array
     /** The piece CID to upload. */
     pieceCid: PieceCID
+    /**
+     * How the piece is read. A `restricted` piece is served only on `/download/{cid}`, to holders of a FOC grant. Curio
+     * refuses one that is not a CAR holding a Keysmith-labelled encryption envelope. Use the read mode of the data set
+     * it will be added to. Defaults to `public`.
+     */
+    read?: PieceRead
     /** The number of retries. Defaults to 2. */
     retryCount?: number
     /** The delay with exponential backoff between retries in milliseconds. Defaults to {@link RETRY_CONSTANTS.RETRY_DELAY}. */
@@ -52,8 +59,8 @@ export async function uploadPiece(options: uploadPiece.OptionsType): Promise<voi
   const response = await request.post(serviceURLJoin(`pdp/piece`, options.serviceURL), {
     json: {
       pieceCid: pieceCid.toString(),
-      // Curio places a public piece in open-pieces on arrival, so /public serves it before commit.
-      read: 'public',
+      // Curio serves a public piece on /public as soon as it arrives, before commit.
+      read: options.read ?? 'public',
     },
     retry: {
       methods: ['post'],
@@ -160,6 +167,7 @@ export async function upload(client: Client<Transport, Chain, Account>, options:
   }
   const chain = asChain(client.chain)
   const serviceURL = dataSet.provider.pdp.serviceURL
+  const read = readModeFromMetadata(dataSet.metadata)
 
   // Aborted when any file fails, so sibling uploads and polls stop instead of running in the background
   const controller = new AbortController()
@@ -168,16 +176,20 @@ export async function upload(client: Client<Transport, Chain, Account>, options:
   const uploadFile = async (file: File) => {
     const data = new Uint8Array(await file.arrayBuffer())
     const pieceCid = await Piece.calculate(data)
-    const url = createPieceUrl({
-      cid: pieceCid.toString(),
-      cdn: dataSet.cdn,
-      address: getPayerAddress(client.account),
-      chain: chain,
-      serviceURL,
-    })
+    const url =
+      read === 'restricted'
+        ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL, read })
+        : createPieceUrl({
+            cid: pieceCid.toString(),
+            cdn: dataSet.cdn,
+            address: getPayerAddress(client.account),
+            chain: chain,
+            serviceURL,
+          })
     await uploadPiece({
       data,
       pieceCid,
+      read,
       serviceURL,
       signal,
     })
