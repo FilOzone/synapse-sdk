@@ -6,7 +6,7 @@
  * deregister) require it.
  */
 
-import { createClient, formatUnits, hexToString, http, isAddressEqual, maxUint256 } from 'viem'
+import { BaseError, createClient, formatUnits, hexToString, http, isAddressEqual, maxUint256 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { waitForTransactionReceipt } from 'viem/actions'
 import { calibration, mainnet } from '../packages/synapse-core/src/chains.ts'
@@ -217,6 +217,7 @@ function normalizeCapabilities(option) {
 }
 
 function parseCapabilityFlags(option) {
+  /** @type {Record<string, string>} */
   const out = {}
   for (const cap of normalizeCapabilities(option)) {
     const idx = cap.indexOf('=')
@@ -230,6 +231,7 @@ function parseCapabilityFlags(option) {
   return out
 }
 
+/** @returns {never} */
 function die(msg) {
   console.error(`Error: ${msg}`)
   process.exit(1)
@@ -386,7 +388,7 @@ async function handleRegister(client, account, options) {
     const event = extractRegisterProviderEvent(receipt.logs)
     console.log(`\nProvider registered with ID: ${event.args.providerId}`)
   } catch (err) {
-    console.warn(`(Could not parse ProviderRegistered event: ${err.message})`)
+    console.warn(`(Could not parse ProviderRegistered event: ${err instanceof Error ? err.message : String(err)})`)
   }
 }
 
@@ -495,9 +497,11 @@ async function handleDeregister(client, account, options) {
     hash = await registry.removeProvider({ providerId })
   } catch (error) {
     if (providerId === undefined && !signerIsPayee) {
+      const message =
+        error instanceof BaseError ? error.shortMessage : error instanceof Error ? error.message : String(error)
       die(
         `Removal reverted. Upgraded registries require the payee to deregister: ` +
-          `rerun with --id ${targetId} using the payee wallet ${payee}.\n${error.shortMessage ?? error.message}`
+          `rerun with --id ${targetId} using the payee wallet ${payee}.\n${message}`
       )
     }
     throw error
