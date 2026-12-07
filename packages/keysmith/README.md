@@ -680,9 +680,10 @@ string address is refused. `foc/salt` is exactly 16 bytes of hex, on the envelop
 Labels are read as own properties only, so a label inherited from a prototype, or from a polluted
 `Object.prototype`, is not a label. The claim-side functions (`verifyPresentation`, `reaches`, `pickGrant`,
 `openDelivery`) accept `foc/v` absent, `2` or `"2"`, so a provider may pass it as a string or leave it out.
-They refuse 0.1.0 labels (`foc/v` 1 or `"1"`, or `foc/ks`) and any other `foc/v`. They read only the labels a
-decision needs, so a bad `foc/group` is not an error unless the node asks for it. A bad `foc/salt` is
-refused when a piece link reads it, when `pickGrant` is given the piece, and by `verifyPresentation` for any gated piece.
+They refuse 0.1.0 labels (`foc/v` 1 or `"1"`, or `foc/ks`) and any other `foc/v`. `reaches` reads only the
+label the node's kind needs. For any gated piece, `verifyPresentation` refuses a bad `foc/salt` or a present
+bad `foc/group` regardless of the claim node, as do `openDelivery` and `pickGrant` when given piece labels;
+a piece link also checks `foc/salt`.
 
 Every link's signature covers the fields it inherits from the root, so a link cannot be moved
 under a root that differs in any of them, and nobody below the owner can change the root's

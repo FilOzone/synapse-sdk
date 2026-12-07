@@ -815,6 +815,22 @@ async function claimVectors() {
     'served'
   )
   add(
+    'Labels: a gated piece with an out-of-policy foc/group is refused, even for a groupKey link',
+    await present(e1Root.chain, 'A', P1),
+    P1,
+    { ...L1, 'foc/group': 'Finance' },
+    'piece',
+    BAD_GROUP_NAME
+  )
+  add(
+    'Labels: a gated piece with an out-of-policy foc/group is refused, even for a piece link',
+    e3Bytes,
+    P3,
+    { ...L3, 'foc/group': 'Finance' },
+    'piece',
+    BAD_GROUP_NAME
+  )
+  add(
     'Labels: foc/salt in uppercase hex, for a piece link',
     e3Bytes,
     P3,
