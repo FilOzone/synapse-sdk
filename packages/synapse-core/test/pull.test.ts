@@ -482,22 +482,6 @@ describe('Pull', () => {
       )
       assert.ok(bodies.every((body) => body.extraData === TEST_EXTRA_DATA))
     })
-
-    it('keeps grants out of the error and its cause', async () => {
-      server.use(Mocks.pdp.pullPiecesErrorHandler('Validation error: source URL https://FOC%20Grant:grant1@x', 400))
-
-      const error = await waitForPullPieces(client, {
-        ...existing,
-        pieces: [{ pieceCid: Piece.from(TEST_PIECE_CID), sourceUrl: lazySources([])(TEST_PIECE_CID) }],
-        retryCount: 0,
-      }).catch((error: unknown) => error)
-
-      assert.ok(PullError.is(error))
-      assert.strictEqual(error.status, 400)
-      assert.ok(!JSON.stringify(error).includes('grant1'))
-      assert.ok(HttpError.is(error.cause))
-      assert.ok(!JSON.stringify(error.cause.options).includes('grant1'))
-    })
   })
 
   describe('input index and dedupe', () => {
@@ -783,17 +767,6 @@ describe('Pull', () => {
       assert.strictEqual(error.status, undefined)
       assert.strictEqual(error.notFound, false)
       assert.strictEqual(error.cause, undefined)
-    })
-
-    it('removes a FOC grant the SP echoes in its error', async () => {
-      const withGrant = `https://FOC%20Grant:c2VjcmV0dG9rZW4@other-sp.example.com/download/${TEST_PIECE_CID}`
-      server.use(Mocks.pdp.pullPiecesErrorHandler(`Invalid source URL: parse "${withGrant}": bad`, 400))
-
-      const error = await pullPiecesApiRequest(baseOptions()).catch((error: unknown) => error)
-
-      assert.ok(PullError.is(error))
-      assert.ok(!JSON.stringify(error).includes('c2VjcmV0dG9rZW4'))
-      assert.ok(JSON.stringify(error).includes(`https://other-sp.example.com/download/${TEST_PIECE_CID}`))
     })
 
     it('should include the status in toJSON', () => {

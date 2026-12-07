@@ -1375,7 +1375,7 @@ describe('StorageService', () => {
       assert.deepEqual(result.dropped, [{ index: 2, duplicateOf: 0, pieceCid: pieceA }])
     })
 
-    it('pull with getGrant pulls each piece from /download with its own grant', async () => {
+    it('pull with transformSourceUrl rewrites each source URL when the request is sent', async () => {
       const service = await makeContext()
       const pieceA = await calculate(new Uint8Array(127).fill(1))
       const pieceB = await calculate(new Uint8Array(127).fill(2))
@@ -1387,22 +1387,19 @@ describe('StorageService', () => {
           { baseUrl: pdpUrl }
         )
       )
-      const signed: string[] = []
-      const getGrant = async (pieceCid: PieceCID) => {
-        signed.push(pieceCid.toString())
-        return `FOC-Grant grant${signed.length}`
+      const seen: string[] = []
+      const transformSourceUrl = async (url: string, pieceCid: PieceCID) => {
+        seen.push(pieceCid.toString())
+        return `${url}?n=${seen.length}`
       }
 
-      await service.pull({ pieces: [pieceA, pieceB], from: 'https://source.example.com', getGrant })
+      await service.pull({ pieces: [pieceA, pieceB], from: 'https://source.example.com', transformSourceUrl })
       await service.pull({ pieces: [pieceA], from: 'https://source.example.com' })
 
-      assert.deepEqual(signed, [pieceA.toString(), pieceB.toString()])
+      assert.deepEqual(seen, [pieceA.toString(), pieceB.toString()])
       assert.deepEqual(
         captured[0]?.pieces.map((piece) => piece.sourceUrl),
-        [
-          `https://FOC%20Grant:grant1@source.example.com/download/${pieceA}`,
-          `https://FOC%20Grant:grant2@source.example.com/download/${pieceB}`,
-        ]
+        [`https://source.example.com/public/${pieceA}?n=1`, `https://source.example.com/public/${pieceB}?n=2`]
       )
       assert.equal(captured[1]?.pieces[0]?.sourceUrl, `https://source.example.com/public/${pieceA}`)
     })
@@ -2168,7 +2165,7 @@ describe('StorageService', () => {
       assert.notProperty(calls.commit[0], 'pieces')
     })
 
-    it("upload passes this call's getGrant to the secondary pull, and only to that call", async () => {
+    it("upload passes this call's transformSourceUrl to the secondary pull, and only to that call", async () => {
       server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
       const synapse = new Synapse({ client, source: null, pieceBatching: false })
       const pieceCid = await calculate(new Uint8Array(127).fill(1))
@@ -2192,18 +2189,17 @@ describe('StorageService', () => {
       } as unknown as StorageContext
       const storage = synapse.storage as any
       storage._resolveUploadContexts = async () => ({ contexts: [primary, secondary], explicitProviders: true })
-      const getGrant = async () => 'FOC-Grant g'
+      const transformSourceUrl = async (url: string) => url
 
-      await synapse.storage.upload(new Uint8Array(127).fill(1), { getGrant })
+      await synapse.storage.upload(new Uint8Array(127).fill(1), { transformSourceUrl })
       await synapse.storage.upload(new Uint8Array(127).fill(1))
 
-      assert.equal(pulls[0].from, 'https://sp1.example.com')
-      assert.strictEqual(pulls[0].getGrant, getGrant)
-      assert.equal(pulls[1].from(pieceCid), `https://sp1.example.com/public/${pieceCid}`)
-      assert.isUndefined(pulls[1].getGrant)
+      assert.equal(pulls[0].from(pieceCid), `https://sp1.example.com/public/${pieceCid}`)
+      assert.strictEqual(pulls[0].transformSourceUrl, transformSourceUrl)
+      assert.isUndefined(pulls[1].transformSourceUrl)
     })
 
-    it('batched secondaries pull from the primary /download with a fresh grant', async () => {
+    it('batched secondaries pull from the primary through transformSourceUrl', async () => {
       server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
       const synapse = new Synapse({ client, source: null })
       const pieceCid = await calculate(new Uint8Array(127).fill(1))
@@ -2211,7 +2207,7 @@ describe('StorageService', () => {
       const batching = {
         pull: (_context: unknown, input: any) => {
           inputs.push(input)
-          return { parked: Promise.resolve(), committed: new Promise(() => {}) }
+          return { parked: Promise.resolve(), committed: Promise.resolve() }
         },
       }
       const primary = {
@@ -2224,12 +2220,12 @@ describe('StorageService', () => {
 
       await storage._parkBatchedSecondary(primary, secondary, pieceCid, {
         ...options,
-        getGrant: async () => 'FOC-Grant g1',
+        transformSourceUrl: async (url: string) => `${url}?t=1`,
       })
       await storage._parkBatchedSecondary(primary, secondary, pieceCid, options)
 
       assert.equal(typeof inputs[0].sourceUrl, 'function')
-      assert.equal(await inputs[0].sourceUrl(), `https://FOC%20Grant:g1@sp1.example.com/download/${pieceCid}`)
+      assert.equal(await inputs[0].sourceUrl(), `https://sp1.example.com/public/${pieceCid}?t=1`)
       assert.equal(inputs[1].sourceUrl, `https://sp1.example.com/public/${pieceCid}`)
     })
 

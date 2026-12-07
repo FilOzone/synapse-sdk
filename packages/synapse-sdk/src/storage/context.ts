@@ -50,7 +50,6 @@ import {
   type MetadataObject,
   type PieceRead,
   pieceMetadataObjectToEntry,
-  pieceUrlWithGrant,
   readAllBytes,
   readModeFromMetadata,
   timeUntilEpoch,
@@ -72,7 +71,6 @@ import type {
   ContextCreateContextsOptions,
   DownloadOptions,
   DownloadStreamOptions,
-  GetGrant,
   PDPProvider,
   PieceCID,
   PieceRecord,
@@ -87,6 +85,7 @@ import type {
   StoreResult,
   TerminateServiceOptions,
   TerminateServiceResult,
+  TransformSourceUrl,
   UploadOptions,
   UploadResult,
 } from '../types.ts'
@@ -98,16 +97,11 @@ import { terminateServiceFlow } from './terminate.ts'
 
 const NO_REMAINING_PROVIDERS_ERROR_MESSAGE = 'No approved service providers available'
 
-/**
- * Where a provider pulls `pieceCid` from. With `getGrant`, a lazy source that signs a fresh grant when the pull request is
- * sent and puts it in the URL's userinfo; a URL `from` then uses `/download/{pieceCid}` rather than `/public`.
- */
-export function pullSourceUrl(from: PullSource, pieceCid: PieceCID, getGrant?: GetGrant): SP.PullSourceUrl {
+/** Where a provider pulls `pieceCid` from: `from`'s URL, rewritten by `transform` when the pull request is sent. */
+export function pullSourceUrl(from: PullSource, pieceCid: PieceCID, transform?: TransformSourceUrl): SP.PullSourceUrl {
   const url =
-    typeof from === 'string'
-      ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from, read: getGrant ? 'restricted' : 'public' })
-      : from(pieceCid)
-  return getGrant ? async () => pieceUrlWithGrant(url, await getGrant(pieceCid)) : url
+    typeof from === 'string' ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from }) : from(pieceCid)
+  return transform ? () => transform(url, pieceCid) : url
 }
 
 export interface StorageContextOptions {
@@ -747,7 +741,7 @@ export class StorageContext {
 
     const pullPiecesInput = pieces.map((pieceCid) => ({
       pieceCid,
-      sourceUrl: pullSourceUrl(from, pieceCid, options.getGrant),
+      sourceUrl: pullSourceUrl(from, pieceCid, options.transformSourceUrl),
     }))
 
     const handleProgressResponse = onProgress
