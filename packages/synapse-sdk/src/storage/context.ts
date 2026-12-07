@@ -97,10 +97,18 @@ import { terminateServiceFlow } from './terminate.ts'
 
 const NO_REMAINING_PROVIDERS_ERROR_MESSAGE = 'No approved service providers available'
 
-/** Where a provider pulls `pieceCid` from: `from`'s URL, rewritten by `transform` when the pull request is sent. */
-export function pullSourceUrl(from: PullSource, pieceCid: PieceCID, transform?: TransformSourceUrl): SP.PullSourceUrl {
+/**
+ * Where a provider pulls `pieceCid` from: `from`'s URL (for a service URL, `/download` when `read` is restricted),
+ * rewritten by `transform` when the pull request is sent.
+ */
+export function pullSourceUrl(
+  from: PullSource,
+  pieceCid: PieceCID,
+  transform?: TransformSourceUrl,
+  read?: PieceRead
+): SP.PullSourceUrl {
   const url =
-    typeof from === 'string' ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from }) : from(pieceCid)
+    typeof from === 'string' ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from, read }) : from(pieceCid)
   return transform ? () => transform(url, pieceCid) : url
 }
 
@@ -741,7 +749,7 @@ export class StorageContext {
 
     const pullPiecesInput = pieces.map((pieceCid) => ({
       pieceCid,
-      sourceUrl: pullSourceUrl(from, pieceCid, options.transformSourceUrl),
+      sourceUrl: pullSourceUrl(from, pieceCid, options.transformSourceUrl, this._read),
     }))
 
     const handleProgressResponse = onProgress

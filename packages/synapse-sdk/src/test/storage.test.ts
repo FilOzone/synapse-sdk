@@ -2024,7 +2024,7 @@ describe('StorageService', () => {
     }
 
     for (const pieceBatching of [false, true]) {
-      it(`refuses more than one copy without getGrant before storing (pieceBatching: ${pieceBatching})`, async () => {
+      it(`refuses more than one copy without transformSourceUrl before storing (pieceBatching: ${pieceBatching})`, async () => {
         server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
         const synapse = new Synapse({ client, source: null, ...(pieceBatching ? {} : { pieceBatching: false }) })
         const a = context(1n, 'restricted')
@@ -2032,7 +2032,7 @@ describe('StorageService', () => {
 
         await rejects(
           synapse.storage.upload(new Uint8Array(127).fill(1), { contexts: [a.context, b.context] }),
-          /more than one copy need `getGrant`/
+          /more than one copy need `transformSourceUrl`/
         )
         assert.deepEqual(a.stored, [])
       })
@@ -2047,7 +2047,7 @@ describe('StorageService', () => {
       await rejects(
         synapse.storage.upload(new Uint8Array(127).fill(1), {
           contexts: [a.context, b.context],
-          getGrant: async () => 'FOC-Grant g',
+          transformSourceUrl: async (url: string) => url,
         }),
         /same `read` mode/
       )
