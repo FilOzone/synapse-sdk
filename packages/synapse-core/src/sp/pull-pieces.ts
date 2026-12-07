@@ -11,7 +11,6 @@ import { throwIfAborted } from '../utils/abort.ts'
 import { RETRY_CONSTANTS } from '../utils/constants.ts'
 import { type DroppedPiece, dedupePieces } from '../utils/dedupe-pieces.ts'
 import { datasetMetadataObjectToEntry, type MetadataObject, pieceMetadataObjectToEntry } from '../utils/metadata.ts'
-import { redactPullGrants } from '../utils/piece-url.ts'
 import { randU256 } from '../utils/rand.ts'
 import { serviceURLJoin } from '../utils/service-url.ts'
 
@@ -116,17 +115,14 @@ function buildPullRequestBody(options: pullPiecesApiRequest.OptionsType): pullPi
 
 /**
  * Turn a pull endpoint response into its JSON body, or throw: an HTTP error becomes a {@link PullError} with the SP's
- * response text, HTTP `status` and the `HttpError` as `cause`. Curio can echo a source URL in an error, so any FOC grant
- * in the text is removed first.
+ * response text, HTTP `status` and the `HttpError` as `cause`.
  */
 async function parsePullResponse(
   response: MaybeResult<Response, RequestErrors>
 ): Promise<pullPiecesApiRequest.ReturnType> {
   if (response.error) {
     if (HttpError.is(response.error)) {
-      const { status } = response.error.response
-      const body = redactPullGrants(await response.error.response.text().catch(() => ''))
-      throw new PullError(body || `HTTP ${status}`, { cause: response.error, status })
+      throw await PullError.fromHttpError(response.error)
     }
     throw response.error
   }
@@ -135,7 +131,7 @@ async function parsePullResponse(
 
 /**
  * A `fetch` that sends a newly built pull request body on each attempt until the SP accepts one, then resends that
- * body. Lazy sources carry grants that expire, so a retry after a 429 or 5xx needs new ones. Once the SP has accepted
+ * body. Lazy sources can carry credentials that expire before a full pull queue (429) clears, so each retry needs new ones; iso-web serializes `json` once. Once the SP has accepted
  * the pull it keys it by `extraData` and ignores new source URLs, so status polls reuse the accepted body.
  */
 function freshBodyFetch(build: () => Promise<string>): typeof fetch {
@@ -271,7 +267,7 @@ export async function waitForPullPiecesApiRequest(
 ): Promise<waitForPullPiecesApiRequest.ReturnType> {
   const url = serviceURLJoin('pdp/piece/pull', options.serviceURL)
   const { pieces } = options
-  // With lazy pieces `json` is only a placeholder the fetch replaces, so no grant reaches the `HttpError`'s options.
+  // With lazy pieces `json` is only a placeholder: the fetch builds each body.
   const fresh =
     typeof pieces === 'function'
       ? freshBodyFetch(async () => JSON.stringify(buildPullRequestBody({ ...options, pieces: await pieces() })))
@@ -305,7 +301,7 @@ export async function waitForPullPiecesApiRequest(
 /**
  * Where to pull a piece from: a URL, or a function that returns one when the request is sent.
  *
- * Use a function for a URL that carries a short-lived FOC grant (see `pieceUrlWithGrant`). It is called after the
+ * Use a function for a URL that carries a short-lived credential, such as a FOC grant. It is called after the
  * pull is signed, one piece at a time, and again only for requests the SP did not accept (after a 429 or 5xx), never
  * for status polls.
  */
