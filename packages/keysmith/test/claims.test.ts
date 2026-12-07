@@ -459,8 +459,7 @@ describe('claims', () => {
     assert.equal(pick({ piece: labels('team/bob') }), team)
     assert.equal(pick({ piece: labels() }), whole) // no foc/group: only the group key reaches it
     assert.equal(pick({ ...ref, group: 'team/alice/notes' }), alice2)
-    const cafe = held('group:team/caf\u00e9')
-    assert.equal(pick({ ...ref, group: 'team/cafe\u0301' }, [team, cafe]), cafe) // compared in canonical (NFC) form
+    assert.throws(() => pick({ ...ref, group: 'team/caf\u00e9' }), { code: 'bad-group' }) // refused, not fixed up
     assert.equal(pick({ ...ref, group: 'team' }, [alice, piece]), undefined) // nothing wide enough: ask for one
     // Depth wins over expiry: a deeper grant expiring sooner still beats a shallower one
     const soon = held('group:team/alice', { expires: expires - 100 })
@@ -553,10 +552,12 @@ describe('claims', () => {
     assert.deepEqual((await openDelivery(aKey, delivery, { now })).key, nodeKey)
   })
 
-  it('writes a caller-supplied node in canonical form', async () => {
-    const team = await root('group:team/cafe\u0301', 1)
-    assert.equal((await verifyChain(team.chain, { now })).node, 'group:team/caf\u00e9')
-    assert.deepEqual(team.key, keyForGroup(team.groupKey, 'team/caf\u00e9'))
+  it('writes a caller-supplied node in canonical form, and refuses a group out of policy', async () => {
+    const team = await root('group:team/finance', 1)
+    assert.equal((await verifyChain(team.chain, { now })).node, 'group:team/finance')
+    assert.deepEqual(team.key, keyForGroup(team.groupKey, 'team/finance'))
+    await assert.rejects(root('group:team/cafe\u0301', 1), { code: 'bad-group' })
+    await assert.rejects(root('group:Team', 1), { code: 'bad-group' })
     assert.equal((await root('groupKey', 0)).chain.links[0]?.node, 'groupKey')
     await assert.rejects(root('keyspace', 0), /Unrecognised grant node/)
   })

@@ -64,15 +64,16 @@ describe('wrapTo / unwrapWith', () => {
   it('opens a grant whose relay mangled the spelling of every field', async () => {
     const groupKey = await groupKeyOf()
     const recipient = generatePrivateKey()
-    const cafeKey = keyForGroup(groupKey, 'café')
-    const grant = await wrapTo(publicKeyOf(recipient), cafeKey, grantDescriptor(ref, 'group:café'))
+    const financeKey = keyForGroup(groupKey, 'finance')
+    const grant = await wrapTo(publicKeyOf(recipient), financeKey, grantDescriptor(ref, 'group:finance'))
     const mangled = {
       ...grant,
-      node: 'group:café',
       owner: grant.owner.toUpperCase().replace('0X', '0x'),
       groupKeyId: grant.groupKeyId.toUpperCase().replace('0X', '0x'),
     }
-    assert.deepStrictEqual(await unwrapWith(recipient, mangled as never), cafeKey)
+    assert.deepStrictEqual(await unwrapWith(recipient, mangled as never), financeKey)
+    // A group name has one spelling: a relay cannot respell it
+    await assert.rejects(unwrapWith(recipient, { ...mangled, node: 'group:Finance' } as never), { code: 'bad-group' })
   })
 
   it('treats fields outside the descriptor as informational', async () => {
@@ -274,8 +275,8 @@ describe('wrapTo / unwrapWith', () => {
   it('refuses a grant whose node is not canonical at decode time, without echoing it', async () => {
     const groupKey = await groupKeyOf()
     const recipient = generatePrivateKey()
-    const cafeKey = keyForGroup(groupKey, 'caf\u00e9')
-    const grant = await wrapTo(publicKeyOf(recipient), cafeKey, grantDescriptor(ref, 'group:caf\u00e9'))
+    const financeKey = keyForGroup(groupKey, 'finance')
+    const grant = await wrapTo(publicKeyOf(recipient), financeKey, grantDescriptor(ref, 'group:finance'))
     const bytes = encodeGrant(grant)
     const fields = decode(bytes, { useMaps: true }) as Map<number | string, unknown>
     const withNode = (node: string) => {
@@ -285,7 +286,6 @@ describe('wrapTo / unwrapWith', () => {
     }
     const refused = [
       ['invalid piece salt', 'piece:not-a-salt'],
-      ['non-NFC group path', 'group:cafe\u0301'],
       ['uppercase piece salt', `piece:${newSalt().toUpperCase().replace('0X', '0x')}`],
       ['unrecognised node', 'keyspace'],
     ] as const
@@ -303,9 +303,21 @@ describe('wrapTo / unwrapWith', () => {
       await assert.rejects(unwrapWith(recipient, input), isNonCanonical, name)
     }
 
+    // A group out of policy keeps its own code, so the caller can say what is wrong
+    for (const badNode of ['group:cafe\u0301', 'group:Finance', `group:${'a'.repeat(33)}`, 'group:a/b/c/d/e/f/g/h/i']) {
+      const isBadGroup = (err: unknown) => {
+        assert.ok(err instanceof KeysmithError, badNode)
+        assert.equal(err.code, 'bad-group', badNode)
+        assert.ok(!err.message.includes(badNode.slice('group:'.length)), `${badNode}: error must not echo the group`)
+        return true
+      }
+      assert.throws(() => decodeGrant(withNode(badNode)), isBadGroup)
+      await assert.rejects(unwrapWith(recipient, withNode(badNode)), isBadGroup)
+    }
+
     const decoded = decodeGrant(bytes)
     assert.deepStrictEqual(decoded, grant)
-    assert.deepStrictEqual(await unwrapWith(recipient, decoded), cafeKey)
+    assert.deepStrictEqual(await unwrapWith(recipient, decoded), financeKey)
     await assert.rejects(unwrapWith(generatePrivateKey(), decoded), /does not open with this key/)
   })
 
@@ -342,14 +354,14 @@ describe('wrapTo / unwrapWith', () => {
     )
     const handBuilt = {
       v: 2,
-      node: 'group:cafe\u0301',
+      node: 'group:finance',
       owner: account.address,
       groupKeyId: ref.groupKeyId.toUpperCase().replace('0X', '0x'),
       dataSetId: '7',
     }
-    const grant = await wrapTo(publicKeyOf(recipient), keyForGroup(groupKey, 'caf\u00e9'), handBuilt as never)
+    const grant = await wrapTo(publicKeyOf(recipient), keyForGroup(groupKey, 'finance'), handBuilt as never)
     const { alg: _a, epk: _e, iv: _i, ct: _c, ...carried } = grant
-    assert.deepStrictEqual(carried, grantDescriptor(ref, 'group:caf\u00e9'), 'canonical, and nothing extra')
+    assert.deepStrictEqual(carried, grantDescriptor(ref, 'group:finance'), 'canonical, and nothing extra')
   })
 
   it('refuses something that is not a private key where one is needed, without leaking the value', async () => {

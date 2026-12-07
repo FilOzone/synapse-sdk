@@ -52,6 +52,8 @@ export {
   keyForGroup,
   keyResolver,
   lowSrs,
+  MAX_GROUP_DEPTH,
+  MAX_GROUP_PATH_LENGTH,
   matchesCommitment,
   newGroupKeyId,
   newSalt,

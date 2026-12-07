@@ -152,12 +152,14 @@ derivation tree, between the all powerful root and single Pieces and allow
 delegation of portions of the entire group key to non-owner actors, processes,
 agents or whatever.
 
-Keysmith is unopinionated about how groups are used, or what’s in them, other
-than the `/` separator. The `/` allows specification of sub-groups and finer
-divisions. Because we’re dealing with strings and need deterministic encoding
-each segment must be well-formed Unicode (no lone surrogates), non-empty,
-unpadded and without `/`; case is significant. Keysmith normalises valid group
-segments to NFC and rejects malformed, empty or padded names.
+Keysmith is unopinionated about how groups are used. The `/` separator allows
+specification of sub-groups and finer divisions. A group name is an input to key
+derivation, so it must be spelled exactly one way: each segment is 1 to 32 of
+`a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit, and a path has
+at most 8 segments and 128 bytes, `/` included. Keysmith refuses anything else
+with `bad-group` rather than fixing it up, so a lookalike (`Team`, `team\u200b`,
+a Cyrillic `а`) never derives a different key by accident. Group names are
+public: they appear in grants and in each piece’s `foc/group` label.
 
 A group’s key is derived from its parent’s key, so **holding a group means you can
 access all data and sub-groups beneath it, but nothing above or beside it**.
@@ -775,7 +777,7 @@ a new dataset's metadata too.
 | `groupKeyMessage(ref)` | The EIP-712 message an owner signs for a group key: `{ owner, groupKeyId }` |
 | `deriveGroupKey(signer, ref, { commitment?, verifySigner?, password? })` | One owner signature per group key (two without a recorded commitment) → `{ groupKey, commitment, descriptor }` |
 | `keyForGroup(groupKey, path)` | The key for a group, e.g. `'super-secret/secret'` |
-| `groupName(name)` / `groupPath(path)` | A group name or path in canonical form, or a thrown error |
+| `groupName(name)` / `groupPath(path)` | The name or path unchanged if it is within the rules (`MAX_GROUP_DEPTH`, `MAX_GROUP_PATH_LENGTH`), or a `bad-group` error |
 | `pieceKey(node, salt)` | The key for one piece — hand this to FEE |
 | `keyForEnvelope(node, metadata, grant or holding?)` | Derive a piece key from whatever node you hold; given the grant, also checks the piece's owner and group key |
 | `keyResolver(node, grant or holding?)` | The same, as a FEE key resolver: `fee.decrypt(keyResolver(node, grant))` |
@@ -819,7 +821,7 @@ Refused user-supplied values are not interpolated into `err.message`. When non-s
 
 | Code | Meaning |
 | --- | --- |
-| `bad-group` | Group name is empty, padded with whitespace, contains `/`, or is not well-formed Unicode |
+| `bad-group` | Group name is not 1 to 32 of `a-z`, `0-9`, `.`, `_` and `-` starting with a letter or digit, or the path has more than 8 names or 128 bytes |
 | `commitment-mismatch` | Derived, parent, unwrapped, or group key root key does not match its recorded or claimed commitment |
 | `expired` | Claim chain or read request has expired (`openDelivery` still opens expired deliveries and reports `expired: true`) |
 | `format-1` | Legacy keysmith 0.1.0 (format 1) grant, envelope label, commitment, delivery, presentation, or claim link |

@@ -905,7 +905,26 @@
         "result": "refused",
         "step": "decode",
         "code": "bad-group",
-        "reason": "A group name must be non-empty, with no leading or trailing whitespace and no \"/\""
+        "reason": "A group name is 1 to 32 of a-z, 0-9, \".\", \"_\" and \"-\", starting with a letter or digit"
+      }
+    },
+    {
+      "name": "A node with an uppercase group (\"group:Agent-Memory\")",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a4167656e742d4d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "agent-memory",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "refused",
+        "step": "decode",
+        "code": "bad-group",
+        "reason": "A group name is 1 to 32 of a-z, 0-9, \".\", \"_\" and \"-\", starting with a letter or digit"
       }
     },
     {
@@ -1021,13 +1040,164 @@
       }
     },
     {
-      "name": "Labels: foc/group decomposed (compared after NFC)",
+      "name": "Labels: foc/group decomposed (é as e + U+0301) is refused",
       "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
       "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
       "labels": {
         "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
         "foc/gkid": "0x00112233445566778899aabbccddeeff",
         "foc/group": "agent-memory/café",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "refused",
+        "step": "piece",
+        "code": "bad-group",
+        "reason": "A group name is 1 to 32 of a-z, 0-9, \".\", \"_\" and \"-\", starting with a letter or digit"
+      }
+    },
+    {
+      "name": "Labels: foc/group with a non-ASCII name is refused",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "agent-memory/café",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "refused",
+        "step": "piece",
+        "code": "bad-group",
+        "reason": "A group name is 1 to 32 of a-z, 0-9, \".\", \"_\" and \"-\", starting with a letter or digit"
+      }
+    },
+    {
+      "name": "Labels: foc/group in uppercase is refused",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "Agent-Memory",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "refused",
+        "step": "piece",
+        "code": "bad-group",
+        "reason": "A group name is 1 to 32 of a-z, 0-9, \".\", \"_\" and \"-\", starting with a letter or digit"
+      }
+    },
+    {
+      "name": "Labels: foc/group with a zero-width space is refused",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "agent-memory​",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "refused",
+        "step": "piece",
+        "code": "bad-group",
+        "reason": "A group name is 1 to 32 of a-z, 0-9, \".\", \"_\" and \"-\", starting with a letter or digit"
+      }
+    },
+    {
+      "name": "Labels: foc/group with a 33-character name is refused",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "agent-memory/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "refused",
+        "step": "piece",
+        "code": "bad-group",
+        "reason": "A group name is 1 to 32 of a-z, 0-9, \".\", \"_\" and \"-\", starting with a letter or digit"
+      }
+    },
+    {
+      "name": "Labels: foc/group with 9 names is refused",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "agent-memory/a/b/c/d/e/f/g/h",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "refused",
+        "step": "piece",
+        "code": "bad-group",
+        "reason": "A group path has at most 8 names"
+      }
+    },
+    {
+      "name": "Labels: foc/group of 129 bytes is refused",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "agent-memory/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccc/ddddddddddddddddd",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "refused",
+        "step": "piece",
+        "code": "bad-group",
+        "reason": "A group path is at most 128 bytes"
+      }
+    },
+    {
+      "name": "Labels: foc/group of 128 bytes, within agent-memory",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "agent-memory/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccc/dddddddddddddddd",
+        "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
+      },
+      "chainId": "314159",
+      "now": 1792285200,
+      "expect": {
+        "result": "served",
+        "node": "group:agent-memory",
+        "bearer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
+      }
+    },
+    {
+      "name": "Labels: foc/group of 8 names, within agent-memory",
+      "presentation": "0x830282ab0002016867726f75704b65790254f39fd6e51aad88f6f4ce6ab8827279cfffb92266035000112233445566778899aabbccddeeff045470997970c51812dc3a010c7d01b50e0d17dc79c80501061a0004cb2f0750577089220f63dc662b4fc4a60abe1b48085841473830ace56d55e42944e24ee36b941f0c3316c349fd4fee7f3fb76ffac5f3c7298e644c9bc0250cda4cf69522db4fba147205bcfc9dc092fbf9e444384e0e751b0a50577089220f63dc662b4fc4a60abe1b480b1a6add4680a60002017267726f75703a6167656e742d6d656d6f727904543c44cdddb6a900fa2b585dd299e03d12fa4293bc05000750bec8178d4bf4d1213e213b2d5bc77d4e085841f57f5f10f3c4ee8f47a532ad788a1368204ccc1c676e26f137e3cb25f64977e02dbce6610d9898d32184f0f6e93bdf1f4e0e2b4c66e8ec29fdd813c3fd0512411ba3005827015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927011a6ad41b3c025841d0ec8837c4352d77208a4f627d792ce7e151f6592d7cbe00015541db681a9fac0335827d8a680d3341291ae3c57502e7c543ef2eb56a060df99ba04c431d0ee81b",
+      "pieceCid": "0x015591202233045cbb956831a8e247ed06f7f293fadf1a1b646bec8542ac6a4cd2292913636927",
+      "labels": {
+        "foc/own": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+        "foc/gkid": "0x00112233445566778899aabbccddeeff",
+        "foc/group": "agent-memory/a/b/c/d/e/f/g",
         "foc/salt": "0x3b7e0c9a51f24d86a0d1e7c45b29f803"
       },
       "chainId": "314159",
