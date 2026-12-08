@@ -254,6 +254,7 @@ const result = await synapse.storage.upload(data, { copies: 2 })
 // Check overall success: complete === true means all requested copies succeeded
 if (!result.complete) {
   console.warn(`Only ${result.copies.length}/${result.requestedCopies} copies succeeded`)
+  // For a reverted transaction, `cause` has its hash and status, not the contract's reason
   for (const attempt of result.failedAttempts) {
     console.warn(`  Provider ${attempt.providerId} (${attempt.role}): ${attempt.error}`, attempt.cause)
   }
