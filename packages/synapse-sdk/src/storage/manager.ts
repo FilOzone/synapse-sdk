@@ -80,6 +80,10 @@ import { terminateServiceFlow } from './terminate.ts'
 const MAX_SECONDARY_ATTEMPTS = 5
 const DEFAULT_COPY_COUNT = 2
 
+function toError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(String(value))
+}
+
 /**
  * Safely invoke a user-provided callback without interrupting flow.
  * Logs a warning if the callback throws.
@@ -313,16 +317,13 @@ export class StorageManager {
       } else {
         const failedIndex = commitResults.indexOf(settled)
         if (failedIndex === 0) {
-          primaryCommitError = settled.reason instanceof Error ? settled.reason : new Error(String(settled.reason))
+          primaryCommitError = toError(settled.reason)
         } else {
           // Data is already on this SP (pull succeeded) but commit failed.
           // A targeted addPieces retry could recover without re-uploading.
           // Not currently implemented; the piece will be GC'd by the SP.
           const failedSecondary = successfulSecondaries[failedIndex - 1]
-          commitFailedSecondaries.set(
-            failedSecondary.provider.id,
-            settled.reason instanceof Error ? settled.reason : new Error(String(settled.reason))
-          )
+          commitFailedSecondaries.set(failedSecondary.provider.id, toError(settled.reason))
         }
       }
     }
@@ -555,7 +556,7 @@ export class StorageManager {
           providerId: operation.context.provider.id,
           role: 'secondary',
           error: 'Commit failed',
-          cause: settled.reason instanceof Error ? settled.reason : new Error(String(settled.reason)),
+          cause: toError(settled.reason),
           explicit: explicitProviders,
         })
       }
