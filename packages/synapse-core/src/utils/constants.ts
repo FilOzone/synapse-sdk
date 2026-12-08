@@ -131,6 +131,13 @@ export const SIZE_CONSTANTS = {
 export const DEFAULT_BUFFER_EPOCHS = 5n
 
 /**
+ * Default safety margin in epochs when an upload has more than one context
+ * (about 2 hours). Commits run after store and pull, and execute at different
+ * epochs, so existing rails keep charging for much longer than one transaction.
+ */
+export const DEFAULT_MULTI_CONTEXT_BUFFER_EPOCHS = 240n
+
+/**
  * Default extra runway in epochs beyond the required lockup.
  * 0n means no additional runway beyond the lockup period.
  */

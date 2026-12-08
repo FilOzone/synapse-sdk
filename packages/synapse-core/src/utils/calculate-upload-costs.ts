@@ -4,7 +4,12 @@ import { calculateEffectiveRate } from '../warm-storage/calculate-effective-rate
 import { calculateLifecycleReserveFunding } from '../warm-storage/calculate-lifecycle-reserve-funding.ts'
 import { calculateUploadFees } from '../warm-storage/calculate-upload-fees.ts'
 import type { getPriceList } from '../warm-storage/price-list.ts'
-import { DEFAULT_BUFFER_EPOCHS, DEFAULT_RUNWAY_EPOCHS, TIME_CONSTANTS } from './constants.ts'
+import {
+  DEFAULT_BUFFER_EPOCHS,
+  DEFAULT_MULTI_CONTEXT_BUFFER_EPOCHS,
+  DEFAULT_RUNWAY_EPOCHS,
+  TIME_CONSTANTS,
+} from './constants.ts'
 import { leafCountToRawSize, pieceSizesToLeafCount } from './pdp-size.ts'
 import { assertUploadDataSetIsActive, type UploadDataSetState } from './resolve-upload-data-set.ts'
 
@@ -90,7 +95,10 @@ export namespace calculateUploadCosts {
     lockupEpochs?: bigint
     /** Extra runway beyond the required lockup. Defaults to DEFAULT_RUNWAY_EPOCHS. */
     extraRunwayEpochs?: bigint
-    /** Safety margin for transaction execution delay. Defaults to DEFAULT_BUFFER_EPOCHS. */
+    /**
+     * Safety margin for transaction execution delay. Defaults to DEFAULT_BUFFER_EPOCHS,
+     * or DEFAULT_MULTI_CONTEXT_BUFFER_EPOCHS with more than one context.
+     */
     bufferEpochs?: bigint
   }
 
@@ -194,7 +202,8 @@ export function calculateUploadCosts(options: calculateUploadCosts.OptionsType):
 
   const epochsPerMonth = options.epochsPerMonth ?? TIME_CONSTANTS.EPOCHS_PER_MONTH
   const extraRunwayEpochs = options.extraRunwayEpochs ?? DEFAULT_RUNWAY_EPOCHS
-  const bufferEpochs = options.bufferEpochs ?? DEFAULT_BUFFER_EPOCHS
+  const bufferEpochs =
+    options.bufferEpochs ?? (options.contexts.length > 1 ? DEFAULT_MULTI_CONTEXT_BUFFER_EPOCHS : DEFAULT_BUFFER_EPOCHS)
 
   let totalRateDeltaPerEpoch = 0n
   let totalLockup = 0n
