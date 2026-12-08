@@ -255,7 +255,7 @@ const result = await synapse.storage.upload(data, { copies: 2 })
 if (!result.complete) {
   console.warn(`Only ${result.copies.length}/${result.requestedCopies} copies succeeded`)
   for (const attempt of result.failedAttempts) {
-    console.warn(`  Provider ${attempt.providerId} (${attempt.role}): ${attempt.error}`)
+    console.warn(`  Provider ${attempt.providerId} (${attempt.role}): ${attempt.error}`, attempt.cause)
   }
 }
 
