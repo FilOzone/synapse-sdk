@@ -432,6 +432,19 @@ describe('claims', () => {
     )
   })
 
+  it('signs one header without a piece for every piece the chain reaches', async () => {
+    const { chain } = await root('groupKey', 0)
+    const header = await authorizationHeader(a, chain, { now })
+    const bytes = Uint8Array.from(atob(header.slice('FOC-Grant '.length).replace(/-/g, '+').replace(/_/g, '/')), (c) =>
+      c.charCodeAt(0)
+    )
+    assert.equal(decodePresentation(bytes).request.pieceCid, undefined)
+    for (const pieceCid of [PIECE, PIECE.subarray(1)]) {
+      assert.equal((await verifyPresentation(bytes, { pieceCid, piece: labels(), chainId, now })).bearer, a.address)
+    }
+    await assert.rejects(authorizationHeader(a, chain, { pieceCid: new Uint8Array(), now }), /non-empty bytes/)
+  })
+
   it('picks the narrowest live grant that reaches a piece or group', () => {
     const held = (node: string, more: Partial<VerifiedClaim> = {}) => ({
       claim: {
