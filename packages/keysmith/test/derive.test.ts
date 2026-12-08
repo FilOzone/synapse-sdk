@@ -22,6 +22,8 @@ import {
   keyResolver,
   labelsGroupKeyId,
   lowSrs,
+  MAX_GROUP_DEPTH,
+  MAX_GROUP_PATH_LENGTH,
   matchesCommitment,
   newGroupKeyId,
   newSalt,
@@ -38,6 +40,9 @@ import type { GrantDescriptor, GroupKeyRef, TypedDataSigner } from '../src/types
 const account = privateKeyToAccount(generatePrivateKey())
 const ref: GroupKeyRef = { owner: account.address, groupKeyId: '0x00112233445566778899aabbccddeeff' }
 const groupKeyOf = async (signer: TypedDataSigner, r: GroupKeyRef) => (await deriveGroupKey(signer, r)).groupKey
+
+/** How every refused group name reads. */
+const BAD_NAME = /A group name is 1 to 32 of a-z, 0-9/
 
 /** A real signer with a call counter, so prompts can be counted. */
 function counting(signer: TypedDataSigner) {
@@ -385,13 +390,12 @@ describe('groups', () => {
     )
   })
 
-  it('are canonicalised: NFC, case kept, no padding', async () => {
+  it('are lowercase ASCII, refused rather than fixed up', async () => {
     const groupKey = await groupKeyOf(account, ref)
-    assert.deepStrictEqual(keyForGroup(groupKey, 'café'), keyForGroup(groupKey, 'café'))
-    assert.notDeepStrictEqual(keyForGroup(groupKey, 'Finance'), keyForGroup(groupKey, 'finance'))
-    assert.equal(groupName('café'), 'café')
-    assert.throws(() => keyForGroup(groupKey, ''), /non-empty/)
-    assert.throws(() => pieceMetadata(ref, { salt: newSalt(), group: 'secret ' }), /whitespace/)
+    for (const bad of ['', 'Finance', 'caf\u00e9', 'cafe\u0301', 'team\u200b', 'secret ']) {
+      assert.throws(() => keyForGroup(groupKey, bad), BAD_NAME, JSON.stringify(bad))
+      assert.throws(() => pieceMetadata(ref, { salt: newSalt(), group: bad }), BAD_NAME, JSON.stringify(bad))
+    }
   })
 })
 
@@ -456,16 +460,16 @@ describe('holdingOf', () => {
 describe('pieceMetadata and grantDescriptor', () => {
   it('record what a reader needs, in canonical form, and nothing secret', () => {
     const salt = '0x00CDEF0123456789ABCDEF0123456789' as const
-    assert.deepStrictEqual(pieceMetadata(ref, { salt, group: 'café' }), {
+    assert.deepStrictEqual(pieceMetadata(ref, { salt, group: 'admin/finance' }), {
       'foc/v': 2,
       'foc/own': account.address.toLowerCase(),
       'foc/gkid': ref.groupKeyId,
-      'foc/group': 'café',
+      'foc/group': 'admin/finance',
       'foc/salt': '0x00cdef0123456789abcdef0123456789',
     })
-    assert.deepStrictEqual(grantDescriptor(ref, 'group:café'), {
+    assert.deepStrictEqual(grantDescriptor(ref, 'group:admin/finance'), {
       v: 2,
-      node: 'group:café',
+      node: 'group:admin/finance',
       owner: account.address.toLowerCase(),
       groupKeyId: ref.groupKeyId,
     })
@@ -542,21 +546,57 @@ describe('group tree', () => {
     assert.notDeepStrictEqual(keyForGroup(groupKey, 'a/b'), keyForGroup(groupKey, 'b/a'))
   })
 
-  it('canonicalises paths, and refuses empty segments and stray slashes', () => {
-    assert.equal(groupPath('Super/cafe\u0301'), 'Super/caf\u00e9')
-    assert.throws(() => groupPath('super-secret//secret'), /non-empty/)
-    assert.throws(() => groupPath('/super-secret'), /non-empty/)
-    assert.throws(() => groupName('a/b'), /no "\/"/)
-    assert.deepStrictEqual(holdingOf({ node: 'group:super-secret/cafe\u0301' }), { group: 'super-secret/caf\u00e9' })
+  it('accepts names of 1 to 32 of a-z, 0-9, ".", "_" and "-", starting with a letter or digit', () => {
+    for (const good of ['a', '0', 'agent-memory', 'v1.2_beta-3', '0x', 'a.', 'a-', 'a'.repeat(32)]) {
+      assert.equal(groupName(good), good)
+    }
+    assert.equal(groupPath('super-secret/secret'), 'super-secret/secret')
+    assert.deepStrictEqual(holdingOf({ node: 'group:super-secret/secret' }), { group: 'super-secret/secret' })
   })
 
-  it('refuses lone surrogates, which would derive the same key as U+FFFD', () => {
-    // team/\ud800 and team/\ufffd encode to the same UTF-8, so they must not both be groups.
-    assert.throws(() => groupPath('team/\ud800'), /well-formed/)
-    assert.throws(() => groupName('x\udc00'), /well-formed/)
-    assert.throws(() => holdingOf({ node: 'group:team/\ud800' }), /well-formed/)
-    assert.equal(groupPath('team/\ufffd'), 'team/\ufffd')
-    assert.equal(groupName('key-\u{1F511}'), 'key-\u{1F511}') // a properly paired surrogate is fine
+  it('refuses any other name, without fixing it up', () => {
+    const bad = [
+      '',
+      'Team', // uppercase
+      'TEAM',
+      'caf\u00e9', // non-ASCII, composed
+      'cafe\u0301', // non-ASCII, decomposed
+      'fin\u0430nce', // Cyrillic а
+      'team\u200b', // zero-width space
+      '\u202eteam', // right-to-left override
+      'key-\u{1F511}',
+      'x\ud800', // lone surrogate
+      '.hidden',
+      '-flag',
+      '_private',
+      '..',
+      ' team',
+      'team ',
+      'a b',
+      'a/b',
+      'a:b',
+      'a'.repeat(33),
+    ]
+    for (const name of bad) assert.throws(() => groupName(name), BAD_NAME, JSON.stringify(name))
+    assert.throws(() => groupPath('super-secret//secret'), BAD_NAME)
+    assert.throws(() => groupPath('/super-secret'), BAD_NAME)
+    assert.throws(() => groupPath('super-secret/'), BAD_NAME)
+    assert.throws(() => holdingOf({ node: 'group:super-secret/Secret' }), BAD_NAME)
+  })
+
+  it('limits a path to 8 names and 128 bytes', () => {
+    const eight = 'a/b/c/d/e/f/g/h'
+    assert.equal(groupPath(eight), eight)
+    assert.throws(() => groupPath(`${eight}/i`), /at most 8 names/)
+    // 3 names of 32, then one of 29: 128 bytes with the 3 separators
+    const longest = `${'a'.repeat(32)}/${'b'.repeat(32)}/${'c'.repeat(32)}/${'d'.repeat(29)}`
+    assert.equal(longest.length, MAX_GROUP_PATH_LENGTH)
+    assert.equal(groupPath(longest), longest)
+    assert.throws(() => groupPath(`${longest}d`), /at most 128 bytes/)
+    assert.equal(canonicalNode(`group:${longest}`), `group:${longest}`) // the prefix does not count
+    assert.throws(() => canonicalNode(`group:${longest}d`), /at most 128 bytes/)
+    assert.throws(() => groupPath('a/'.repeat(10_000)), /at most 128 bytes/)
+    assert.equal(MAX_GROUP_DEPTH, 8)
   })
 })
 
@@ -766,10 +806,11 @@ describe('readPieceMetadata', () => {
 
   it('canonicalises nodes, and refuses malformed ones', () => {
     assert.equal(canonicalNode('groupKey'), 'groupKey')
-    assert.equal(canonicalNode('group:cafe\u0301'), 'group:caf\u00e9')
+    assert.equal(canonicalNode('group:admin/finance'), 'group:admin/finance')
+    assert.throws(() => canonicalNode('group:cafe\u0301'), BAD_NAME)
     assert.equal(canonicalNode(`piece:${salt.toUpperCase().replace('0X', '0x')}`), `piece:${salt}`)
     assert.deepStrictEqual(nodeKind('group:a/b'), { kind: 'group', path: 'a/b' })
-    assert.throws(() => nodeKind('group:a/'), /A group name must be non-empty/)
+    assert.throws(() => nodeKind('group:a/'), BAD_NAME)
     assert.throws(() => nodeKind('groupKey:x'), /Unrecognised grant node/)
   })
 })
@@ -900,7 +941,7 @@ describe('labels are own properties', () => {
 
 describe('KeysmithError codes and non-echoing messages in derive', () => {
   it('uses bad-group for invalid group names and omits the refused value from message', () => {
-    for (const bad of [' private-folder ', 'private/folder', 'private\ud800folder', '']) {
+    for (const bad of [' private-folder ', 'private/folder', 'private\ud800folder', 'Private', '']) {
       assert.throws(
         () => groupName(bad),
         (err: unknown) =>

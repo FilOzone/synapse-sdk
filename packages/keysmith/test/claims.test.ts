@@ -459,8 +459,7 @@ describe('claims', () => {
     assert.equal(pick({ piece: labels('team/bob') }), team)
     assert.equal(pick({ piece: labels() }), whole) // no foc/group: only the group key reaches it
     assert.equal(pick({ ...ref, group: 'team/alice/notes' }), alice2)
-    const cafe = held('group:team/caf\u00e9')
-    assert.equal(pick({ ...ref, group: 'team/cafe\u0301' }, [team, cafe]), cafe) // compared in canonical (NFC) form
+    assert.throws(() => pick({ ...ref, group: 'team/caf\u00e9' }), { code: 'bad-group' }) // refused, not fixed up
     assert.equal(pick({ ...ref, group: 'team' }, [alice, piece]), undefined) // nothing wide enough: ask for one
     // Depth wins over expiry: a deeper grant expiring sooner still beats a shallower one
     const soon = held('group:team/alice', { expires: expires - 100 })
@@ -553,10 +552,12 @@ describe('claims', () => {
     assert.deepEqual((await openDelivery(aKey, delivery, { now })).key, nodeKey)
   })
 
-  it('writes a caller-supplied node in canonical form', async () => {
-    const team = await root('group:team/cafe\u0301', 1)
-    assert.equal((await verifyChain(team.chain, { now })).node, 'group:team/caf\u00e9')
-    assert.deepEqual(team.key, keyForGroup(team.groupKey, 'team/caf\u00e9'))
+  it('writes a caller-supplied node in canonical form, and refuses a group out of policy', async () => {
+    const team = await root('group:team/finance', 1)
+    assert.equal((await verifyChain(team.chain, { now })).node, 'group:team/finance')
+    assert.deepEqual(team.key, keyForGroup(team.groupKey, 'team/finance'))
+    await assert.rejects(root('group:team/cafe\u0301', 1), { code: 'bad-group' })
+    await assert.rejects(root('group:Team', 1), { code: 'bad-group' })
     assert.equal((await root('groupKey', 0)).chain.links[0]?.node, 'groupKey')
     await assert.rejects(root('keyspace', 0), /Unrecognised grant node/)
   })
@@ -736,8 +737,8 @@ describe('claims', () => {
       ['bad foc/gkid', { 'foc/gkid': '0xzz' }, ['true', 'true', 'true', T, T, T, T]],
       ['bad salt', { 'foc/salt': 'zz' }, ['true', 'true', T, T, T, T, T]],
       ['no salt', { 'foc/salt': undefined }, ['true', 'true', T, T, T, T, T]],
-      ['bad group', { 'foc/group': ' x' }, ['true', T, 'true', 'served', T, T, T]],
-      ['group not a string', { 'foc/group': 1 }, ['true', T, 'true', 'served', T, T, T]],
+      ['bad group', { 'foc/group': ' x' }, ['true', T, 'true', T, T, T, T]],
+      ['group not a string', { 'foc/group': 1 }, ['true', T, 'true', T, T, T, T]],
       ['no owner', { 'foc/own': undefined }, ['true', 'true', 'true', 'served', 'served', 'found', 'found']],
       ['empty owner', { 'foc/own': '' }, ['true', 'true', 'true', 'served', 'served', 'found', 'found']],
       ['null owner', { 'foc/own': null }, ['true', 'true', 'true', 'served', 'served', 'found', 'found']],
@@ -771,10 +772,85 @@ describe('claims', () => {
     }
   })
 
-  it('refuses malformed group labels', () => {
-    const base = { 'foc/v': 2, 'foc/own': owner.address, 'foc/gkid': keyId, 'foc/salt': newSalt() }
+  it('refuses malformed group labels', async () => {
+    const salt = newSalt()
+    const base = { 'foc/v': 2, 'foc/own': owner.address, 'foc/gkid': keyId, 'foc/salt': salt }
     assert.throws(() => readPieceMetadata({ ...base, 'foc/group': ' x' }), /A group name/)
     assert.throws(() => readPieceMetadata({ ...base, 'foc/group': 1 }), /A group path must be a string/)
+
+    // verifyPresentation and openDelivery refuse a present out-of-policy foc/group for every claim kind
+    const { groupKey } = await keys()
+    const pieceMeta = labels('team/notes', salt)
+    const pieceNode = `piece:${salt}` as const
+    const make = async (node: 'groupKey' | 'group:team' | typeof pieceNode, piece?: PieceLabels) => {
+      const { chain, nodeKey } = await rootClaim(owner, {
+        ...ref,
+        chainId,
+        groupKey,
+        node,
+        bearer: a.address,
+        maxDepth: 0,
+        expires,
+        ...(piece ? { piece } : {}),
+        now,
+      })
+      const grant = await wrapTo(publicKeyOf(aKey), nodeKey, grantDescriptor(ref, node))
+      const delivery = encodeDelivery(chain, grant)
+      const presentation = encodePresentation(
+        chain,
+        await signRequest(a, chain, { pieceCid: PIECE, expires: now + 100, now })
+      )
+      return { delivery, presentation }
+    }
+    const whole = await make('groupKey')
+    const group = await make('group:team')
+    const single = await make(pieceNode, pieceMeta)
+
+    for (const [kind, item] of [
+      ['groupKey', whole],
+      ['group:', group],
+      ['piece:', single],
+    ] as const) {
+      for (const badGroup of ['Finance', 'team/caf\u00e9', ' x']) {
+        const bad = { ...pieceMeta, 'foc/group': badGroup } as PieceLabels
+        await assert.rejects(
+          verifyPresentation(item.presentation, { pieceCid: PIECE, piece: bad, chainId, now }),
+          (err: unknown) => err instanceof KeysmithError && err.code === 'bad-group',
+          `verifyPresentation (${kind}) with ${badGroup}`
+        )
+        await assert.rejects(
+          openDelivery(aKey, item.delivery, { now, piece: bad }),
+          (err: unknown) => err instanceof KeysmithError && err.code === 'bad-group',
+          `openDelivery (${kind}) with ${badGroup}`
+        )
+      }
+    }
+
+    // Absent foc/group is still valid for groupKey and piece: claims
+    const noGroup = labels(undefined, salt)
+    assert.equal(
+      (await verifyPresentation(whole.presentation, { pieceCid: PIECE, piece: noGroup, chainId, now })).node,
+      'groupKey'
+    )
+    assert.equal((await openDelivery(aKey, whole.delivery, { now, piece: noGroup })).claim.node, 'groupKey')
+    assert.equal(
+      (await verifyPresentation(single.presentation, { pieceCid: PIECE, piece: noGroup, chainId, now })).node,
+      pieceNode
+    )
+    assert.equal((await openDelivery(aKey, single.delivery, { now, piece: noGroup })).claim.node, pieceNode)
+
+    // Ungated presentations stay unchanged: other labels are not read when foc/own is absent or falsy
+    for (const falsy of [undefined, '']) {
+      const ungated = { ...pieceMeta, 'foc/own': falsy, 'foc/group': 'Finance' } as PieceLabels
+      assert.equal(
+        (await verifyPresentation(whole.presentation, { pieceCid: PIECE, piece: ungated, chainId, now })).node,
+        'groupKey'
+      )
+      assert.equal(
+        (await verifyPresentation(single.presentation, { pieceCid: PIECE, piece: ungated, chainId, now })).node,
+        pieceNode
+      )
+    }
   })
 
   it('picks only the expected owner: a grant rooted by another wallet under the same group key id is never picked', () => {

@@ -251,6 +251,8 @@ const P3 = {
 type Piece = typeof P1 | typeof P2 | typeof P3
 const FORMAT1 = /keysmith 0\.1\.0 \(format 1\) data is not supported/
 type Step = 'decode' | 'root' | 'link' | 'request' | 'piece'
+
+const BAD_GROUP_NAME = /A group name is 1 to 32 of a-z, 0-9/
 type Who = keyof typeof WHO
 type Parts = { version: number; links: Map<number | string, unknown>[]; request: Map<number, unknown> }
 
@@ -725,7 +727,12 @@ async function claimVectors() {
   refuse(
     'A node that is not canonical ("group:agent-memory/")',
     withParts((p) => p.links[1]?.set(1, 'group:agent-memory/')),
-    /A group name must be non-empty/
+    BAD_GROUP_NAME
+  )
+  refuse(
+    'A node with an uppercase group ("group:Agent-Memory")',
+    withParts((p) => p.links[1]?.set(1, 'group:Agent-Memory')),
+    BAD_GROUP_NAME
   )
   add(
     'A piece node with a 1-byte salt',
@@ -780,12 +787,48 @@ async function claimVectors() {
     { ...L1, 'foc/own': WHO.owner.address },
     'served'
   )
+  // Group names are 1 to 32 of a-z, 0-9, ".", "_" and "-"; a path is at most 8 names and 128 bytes
+  const badGroup = (name: string, group: string, reason: RegExp) =>
+    add(name, e1Bytes, P1, { ...L1, 'foc/group': group }, 'piece', reason)
+  badGroup('Labels: foc/group decomposed (é as e + U+0301) is refused', 'agent-memory/cafe\u0301', BAD_GROUP_NAME)
+  badGroup('Labels: foc/group with a non-ASCII name is refused', 'agent-memory/caf\u00e9', BAD_GROUP_NAME)
+  badGroup('Labels: foc/group in uppercase is refused', 'Agent-Memory', BAD_GROUP_NAME)
+  badGroup('Labels: foc/group with a zero-width space is refused', 'agent-memory\u200b', BAD_GROUP_NAME)
+  badGroup('Labels: foc/group with a 33-character name is refused', `agent-memory/${'a'.repeat(33)}`, BAD_GROUP_NAME)
+  const nineNames = ['agent-memory', ...'abcdefgh'].join('/')
+  badGroup('Labels: foc/group with 9 names is refused', nineNames, /at most 8 names/)
+  const groupOf = (length: number) =>
+    `agent-memory/${'a'.repeat(32)}/${'b'.repeat(32)}/${'c'.repeat(32)}/`.padEnd(length, 'd')
+  badGroup('Labels: foc/group of 129 bytes is refused', groupOf(129), /at most 128 bytes/)
   add(
-    'Labels: foc/group decomposed (compared after NFC)',
+    'Labels: foc/group of 128 bytes, within agent-memory',
     e1Bytes,
     P1,
-    { ...L1, 'foc/group': 'agent-memory/café' },
+    { ...L1, 'foc/group': groupOf(128) },
     'served'
+  )
+  add(
+    'Labels: foc/group of 8 names, within agent-memory',
+    e1Bytes,
+    P1,
+    { ...L1, 'foc/group': ['agent-memory', ...'abcdefg'].join('/') },
+    'served'
+  )
+  add(
+    'Labels: a gated piece with an out-of-policy foc/group is refused, even for a groupKey link',
+    await present(e1Root.chain, 'A', P1),
+    P1,
+    { ...L1, 'foc/group': 'Finance' },
+    'piece',
+    BAD_GROUP_NAME
+  )
+  add(
+    'Labels: a gated piece with an out-of-policy foc/group is refused, even for a piece link',
+    e3Bytes,
+    P3,
+    { ...L3, 'foc/group': 'Finance' },
+    'piece',
+    BAD_GROUP_NAME
   )
   add(
     'Labels: foc/salt in uppercase hex, for a piece link',

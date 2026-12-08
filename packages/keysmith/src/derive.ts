@@ -420,34 +420,50 @@ function walk(key: Uint8Array, names: string[]): Uint8Array {
   return current
 }
 
+/** A group name: 1–32 of `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit. */
+const GROUP_NAME = /^[a-z0-9][a-z0-9._-]{0,31}$/
+
+/** The most names a group path may have. Its own limit: a delegation need not add one. */
+export const MAX_GROUP_DEPTH = 8
+
+/** The longest a group path may be, in bytes, counting each `/` and not a `group:` prefix. */
+export const MAX_GROUP_PATH_LENGTH = 128
+
 /**
- * Canonicalize group name in the form it is derived from: Unicode NFC,
- * non-empty, no leading or trailing whitespace, and no `/` (which would
- * indicate a *path*). Case is significant.
+ * Check a group name, which is derived from as it is written: 1–32 of `a-z`, `0-9`, `.`, `_` and `-`,
+ * starting with a letter or digit. Anything else is refused, not fixed up, so no one derives a key from
+ * a name that only looks like the one they meant. Group names are public: they travel in grant nodes
+ * and in a piece's `foc/group` label.
  *
- * @throws If the name is empty, padded with whitespace, contains `/`, or is not well-formed Unicode.
+ * @throws If the name is not in that form.
  */
 export function groupName(name: string): string {
-  const raw = text(name, 'A group name')
-  // Lone surrogates risk two different names deriving the same key, so refuse them.
-  if (/\p{Cs}/u.test(raw)) {
-    throw new KeysmithError('bad-group', 'A group name must be well-formed Unicode (no lone surrogates)', {
-      value: name,
-    })
-  }
-  const normalised = raw.normalize('NFC')
-  if (normalised.length === 0 || normalised.trim() !== normalised || normalised.includes('/')) {
+  if (!GROUP_NAME.test(text(name, 'A group name'))) {
     throw new KeysmithError(
       'bad-group',
-      'A group name must be non-empty, with no leading or trailing whitespace and no "/"',
+      'A group name is 1 to 32 of a-z, 0-9, ".", "_" and "-", starting with a letter or digit',
       { value: name }
     )
   }
-  return normalised
+  return name
 }
 
-/** Canonicalize group path: canonical names joined by `/`, top group first. */
-export const groupPath = (path: string): string => text(path, 'A group path').split('/').map(groupName).join('/')
+/**
+ * Check a group path: 1 to {@link MAX_GROUP_DEPTH} group names joined by `/`, top group first, and at most
+ * {@link MAX_GROUP_PATH_LENGTH} bytes in all.
+ *
+ * @throws If the path is too long, too deep, or any name in it is not a group name.
+ */
+export function groupPath(path: string): string {
+  if (text(path, 'A group path').length > MAX_GROUP_PATH_LENGTH) {
+    throw new KeysmithError('bad-group', `A group path is at most ${MAX_GROUP_PATH_LENGTH} bytes`, { value: path })
+  }
+  const names = path.split('/')
+  if (names.length > MAX_GROUP_DEPTH) {
+    throw new KeysmithError('bad-group', `A group path has at most ${MAX_GROUP_DEPTH} names`, { value: path })
+  }
+  return names.map(groupName).join('/')
+}
 
 /** What a grant node means. Path and salt are canonical. */
 export type NodeKind = { kind: 'groupKey' } | { kind: 'group'; path: string } | { kind: 'piece'; salt: Hex }

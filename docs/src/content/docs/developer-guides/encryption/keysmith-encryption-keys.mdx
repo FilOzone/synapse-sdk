@@ -99,10 +99,20 @@ your application and stick with it consistently.
 
 The **group** is a user/application-chosen access label (string) such as
 `agent-memory` or `super-secret`. Keysmith is unopinionated about how groups
-are used, or what’s in them, other than the `/` separator. The `/` allows
-specification of sub-groups and finer divisions. Because we’re dealing with
-strings and need deterministic encoding each segment must be well-formed Unicode
-(no lone surrogates), case-sensitive, non-empty, unpadded and without `/`.
+are used. The `/` separator allows specification of sub-groups and finer
+divisions. A group name is an input to key derivation, so it must be spelled
+exactly one way:
+
+* Each segment is 1 to 32 characters of `a-z`, `0-9`, `.`, `_` and `-`, starting
+with a letter or digit.
+* A path has 1 to 8 segments and is at most 128 bytes, counting each `/` and not
+a `group:` prefix.
+* Anything else is refused with `bad-group`, never lowercased or trimmed, so a
+lookalike such as `Team`, `team` with a zero-width space, or a Cyrillic `а` never
+derives a different key by accident.
+
+Group names are public: they appear in grants and in the unencrypted header of
+every piece written under them, so don’t put anything secret in one.
 
 Examples:
 

@@ -841,6 +841,7 @@ export async function verifyPresentation(
     throw new KeysmithError('not-covered', 'The piece belongs to another owner or group key')
   }
   pieceSalt(own(rawLabels(piece), 'foc/salt')) // No key opens a gated piece without a valid salt
+  groupOf(piece) // No key opens a gated piece with an out-of-policy group
   if (!reaches(claim.node, piece)) {
     throw new KeysmithError('not-covered', 'The claim node does not reach this piece', {
       value: own(rawLabels(piece), 'foc/group'),
@@ -965,6 +966,7 @@ export async function openDelivery(
       throw new KeysmithError('not-covered', 'The piece belongs to another owner or group key')
     }
     pieceSalt(own(rawLabels(options.piece), 'foc/salt'))
+    groupOf(options.piece)
     if (!reaches(claim.node, options.piece)) {
       if (nodeKind(claim.node).kind === 'piece') {
         throw new KeysmithError('piece-mismatch', 'The piece labels given do not match the claim piece node', {
