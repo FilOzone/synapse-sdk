@@ -51,7 +51,7 @@ export interface PrepareOptions {
   pieceSizes: readonly bigint[]
   /** Extra runway in epochs beyond the required lockup. */
   extraRunwayEpochs?: bigint
-  /** Safety margin in epochs. Default: 5n */
+  /** Safety margin in epochs. Default: 5n, or 240n with more than one context. */
   bufferEpochs?: bigint
   /**
    * Aggregate costs precomputed for the exact contexts and piece sizes being prepared.
@@ -556,6 +556,8 @@ export interface FailedAttempt {
   role: CopyRole
   /** Error description */
   error: string
+  /** Underlying error, set when the commit failed */
+  cause?: Error
   /** Whether the provider was explicitly specified (no auto-retry for explicit) */
   explicit: boolean
 }

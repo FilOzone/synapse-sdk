@@ -300,7 +300,7 @@ export class StorageManager {
     let primaryCommit: CommitResultType | undefined
     let primaryCommitError: Error | undefined
     const secondaryCommits: Array<{ context: StorageContext; result: CommitResultType }> = []
-    const commitFailedSecondaryIds: Set<bigint> = new Set()
+    const commitFailedSecondaries = new Map<bigint, Error>()
 
     for (const settled of commitResults) {
       if (settled.status === 'fulfilled') {
@@ -319,7 +319,10 @@ export class StorageManager {
           // A targeted addPieces retry could recover without re-uploading.
           // Not currently implemented; the piece will be GC'd by the SP.
           const failedSecondary = successfulSecondaries[failedIndex - 1]
-          commitFailedSecondaryIds.add(failedSecondary.provider.id)
+          commitFailedSecondaries.set(
+            failedSecondary.provider.id,
+            settled.reason instanceof Error ? settled.reason : new Error(String(settled.reason))
+          )
         }
       }
     }
@@ -382,16 +385,18 @@ export class StorageManager {
         providerId: primary.provider.id,
         role: 'primary',
         error: 'Commit failed',
+        cause: primaryCommitError,
         explicit: explicitProviders,
       })
     }
 
-    for (const failedId of commitFailedSecondaryIds) {
+    for (const [failedId, cause] of commitFailedSecondaries) {
       if (!pullFailedIds.has(failedId)) {
         failedAttempts.push({
           providerId: failedId,
           role: 'secondary',
           error: 'Commit failed',
+          cause,
           explicit: explicitProviders,
         })
       }
@@ -513,6 +518,7 @@ export class StorageManager {
         providerId: primary.provider.id,
         role: 'primary',
         error: 'Commit failed',
+        cause: primaryError,
         explicit: explicitProviders,
       })
     } else {
@@ -549,6 +555,7 @@ export class StorageManager {
           providerId: operation.context.provider.id,
           role: 'secondary',
           error: 'Commit failed',
+          cause: settled.reason instanceof Error ? settled.reason : new Error(String(settled.reason)),
           explicit: explicitProviders,
         })
       }
