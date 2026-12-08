@@ -130,8 +130,8 @@ describe('calculateUploadCosts', () => {
   })
 
   it('skips the buffer only for a single new data set on an account with no rails', () => {
-    const single = calculateUploadCosts({ contexts: [newContext], priceList, account })
-    const double = calculateUploadCosts({ contexts: [newContext, newContext], priceList, account })
+    const single = calculateUploadCosts({ contexts: [newContext], priceList, account, bufferEpochs: 5n })
+    const double = calculateUploadCosts({ contexts: [newContext, newContext], priceList, account, bufferEpochs: 5n })
 
     assert.equal(single.depositNeeded, single.lockups.total)
     assert.equal(double.depositNeeded, double.lockups.total + double.lockups.rateDeltaPerEpoch * 5n)
