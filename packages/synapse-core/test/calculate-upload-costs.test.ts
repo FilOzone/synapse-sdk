@@ -129,6 +129,14 @@ describe('calculateUploadCosts', () => {
     assert.deepEqual(reversed, first)
   })
 
+  it('skips the buffer only for a single new data set on an account with no rails', () => {
+    const single = calculateUploadCosts({ contexts: [newContext], priceList, account })
+    const double = calculateUploadCosts({ contexts: [newContext, newContext], priceList, account })
+
+    assert.equal(single.depositNeeded, single.lockups.total)
+    assert.equal(double.depositNeeded, double.lockups.total + double.lockups.rateDeltaPerEpoch * 5n)
+  })
+
   it('rejects an empty context list', () => {
     assert.throws(
       () => calculateUploadCosts({ contexts: [], priceList, account }),
