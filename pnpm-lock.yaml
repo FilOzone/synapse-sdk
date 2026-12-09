@@ -644,7 +644,7 @@ importers:
         specifier: workspace:^
         version: link:../synapse-sdk
       '@hugomrdias/filsnap-adapter':
-        specifier: ^3.3.8
+        specifier: ^3.3.9
         version: 3.3.9(iso-filecoin@7.4.7(typescript@6.0.3))
       '@tanstack/react-query':
         specifier: 5.x
