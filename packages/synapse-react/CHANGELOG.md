@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.3](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.2...synapse-react-v0.6.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **react:** pick up @filoz/synapse-core ^0.13.0 and @filoz/synapse-sdk ^3.2.0 ([#1208](https://github.com/FilOzone/synapse-sdk/issues/1208)) ([2499e5f](https://github.com/FilOzone/synapse-sdk/commit/2499e5f924a4f854771341c1a3a62f926c2bf382))
+
 ## [0.6.2](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.1...synapse-react-v0.6.2) (2026-12-01)
 
 
