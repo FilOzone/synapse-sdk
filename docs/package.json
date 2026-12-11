@@ -14,27 +14,27 @@
     "@filoz/synapse-core": "workspace:*",
     "@filoz/synapse-react": "workspace:*",
     "@filoz/synapse-sdk": "workspace:*",
-    "@tanstack/react-query": "5.107.2",
+    "@tanstack/react-query": "5.108.4",
     "filecoin-encryption-envelope": "workspace:*",
     "starlight-auto-sidebar": "0.4.1",
-    "starlight-links-validator": "0.27.0",
+    "starlight-links-validator": "0.27.1",
     "viem": "catalog:",
     "wagmi": "catalog:"
   },
   "devDependencies": {
     "@astrojs/markdown-satteri": "0.4.10",
-    "@astrojs/starlight": "0.43.1",
+    "@astrojs/starlight": "0.43.2",
     "@hugomrdias/docs": "0.2.1",
     "@shikijs/twoslash": "4.6.0",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
-    "astro": "7.4.12",
+    "astro": "7.4.14",
     "ondine": "0.0.3",
-    "sharp": "0.35.5",
+    "sharp": "0.35.6",
     "typedoc": "0.28.20",
     "typedoc-plugin-mdn-links": "5.1.1",
     "typedoc-plugin-missing-exports": "4.1.4",
-    "wrangler": "4.167.0"
+    "wrangler": "4.171.0"
   }
 }
