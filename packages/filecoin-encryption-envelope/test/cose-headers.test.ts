@@ -307,8 +307,8 @@ describe('encodeProtectedHeader / decodeProtectedHeader', () => {
 
     it('rejects invalid UTF-8 in content_type instead of silently replacing it with U+FFFD', () => {
       // tstr of length 1 containing 0xFF, not a valid UTF-8 sequence on its
-      // own. cborg's default TextDecoder is lenient (replaces with U+FFFD);
-      // this profile re-validates strictly instead.
+      // own. cborg's default decoding replaces invalid bytes with U+FFFD;
+      // this profile enables `rejectInvalidUtf8` instead.
       const raw = buildProtectedHeader(1, 0x03, 0x61, 0xff)
       assert.throws(() => decodeProtectedHeader(raw), MalformedEnvelopeError)
     })
