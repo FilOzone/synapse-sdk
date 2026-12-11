@@ -187,7 +187,7 @@
     "@hugomrdias/commp-wasm": "0.1.5",
     "dnum": "2.18.1",
     "iso-web": "catalog:",
-    "multiformats": "14.0.7",
+    "multiformats": "^14.0.8",
     "ox": "catalog:",
     "p-locate": "7.0.0",
     "p-some": "8.0.0",
