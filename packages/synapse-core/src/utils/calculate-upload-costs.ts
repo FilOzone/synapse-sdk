@@ -268,8 +268,9 @@ export function calculateUploadCosts(options: calculateUploadCosts.OptionsType):
   const netRateAfterUpload = options.account.currentLockupRate + totalRateDeltaPerEpoch
   const runway = calculateRunwayAmountFromState({ netRateAfterUpload, extraRunwayEpochs })
   const rawDepositNeeded = totalLockup + runway + options.account.debt - options.account.availableFunds
+  // With several new data sets, the first rail starts charging before the later ones are created.
   const skipBuffer =
-    options.account.currentLockupRate === 0n && options.contexts.every((context) => context.dataSet == null)
+    options.account.currentLockupRate === 0n && options.contexts.length === 1 && options.contexts[0].dataSet == null
   const buffer = skipBuffer
     ? 0n
     : calculateBufferAmountFromState({

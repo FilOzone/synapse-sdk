@@ -1,10 +1,11 @@
 {
   "name": "@filoz/synapse-react",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "React hooks for interacting with Filecoin Onchain Cloud smart contracts",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/FilOzone/synapse-sdk.git"
+    "url": "git+https://github.com/FilOzone/synapse-sdk.git",
+    "directory": "packages/synapse-react"
   },
   "keywords": [
     "filecoin",
@@ -20,7 +21,7 @@
   "bugs": {
     "url": "https://github.com/FilOzone/synapse-sdk/issues"
   },
-  "homepage": "https://github.com/FilOzone/synapse-sdk/tree/main/packages/synapse-react",
+  "homepage": "https://github.com/FilOzone/synapse-sdk/tree/master/packages/synapse-react",
   "type": "module",
   "main": "dist/src/index.js",
   "module": "dist/src/index.js",
@@ -29,17 +30,6 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
-    },
-    "./filsnap": {
-      "types": "./dist/src/filsnap.d.ts",
-      "default": "./dist/src/filsnap.js"
-    }
-  },
-  "typesVersions": {
-    "*": {
-      "filsnap": [
-        "./dist/src/filsnap"
-      ]
     }
   },
   "files": [
@@ -55,8 +45,7 @@
   },
   "dependencies": {
     "@filoz/synapse-core": "workspace:^",
-    "@filoz/synapse-sdk": "workspace:^",
-    "@hugomrdias/filsnap-adapter": "^3.3.8"
+    "@filoz/synapse-sdk": "workspace:^"
   },
   "devDependencies": {
     "@biomejs/biome": "catalog:",
@@ -67,11 +56,6 @@
   },
   "publishConfig": {
     "access": "public"
-  },
-  "msw": {
-    "workerDirectory": [
-      "src/test/mocks"
-    ]
   },
   "peerDependencies": {
     "@tanstack/react-query": "5.x",

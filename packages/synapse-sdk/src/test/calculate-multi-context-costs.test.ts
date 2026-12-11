@@ -567,10 +567,10 @@ describe('calculateMultiContextCosts', () => {
       makeContext(synapse, warmStorageService, { provider: mockProvider2 }),
       makeContext(synapse, warmStorageService, {}),
     ]
-    const tripleResult = await manager.calculateMultiContextCosts(ctxs, { pieceSizes: [1n] })
+    const tripleResult = await manager.calculateMultiContextCosts(ctxs, { pieceSizes: [1n], bufferEpochs: 0n })
 
     // Deposit for 3 contexts should be ~3x the single-context lockup
-    // (debt=0, runway=0, buffer=0 since lockupRate=0)
+    // (debt=0, runway=0, buffer disabled for the multi-context call)
     assert.ok(tripleResult.depositNeeded > singleResult.depositNeeded, 'deposit for 3 contexts should exceed 1 context')
     assert.equal(tripleResult.depositNeeded, singleResult.depositNeeded * 3n)
   })

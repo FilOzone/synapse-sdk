@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.0...synapse-core-v0.13.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **synapse-core:** keep the deposit buffer when creating several data sets ([8de995d](https://github.com/FilOzone/synapse-sdk/commit/8de995d9169957b5f88c47ab0972b379ae4a98a2))
+
 ## [0.13.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.12.0...synapse-core-v0.13.0) (2026-12-03)
 
 

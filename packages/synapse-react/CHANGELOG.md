@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.7.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.3...synapse-react-v0.7.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **react:** remove filsnap ([#1210](https://github.com/FilOzone/synapse-sdk/issues/1210))
+
+### Features
+
+* **react:** remove filsnap ([#1210](https://github.com/FilOzone/synapse-sdk/issues/1210)) ([b720c89](https://github.com/FilOzone/synapse-sdk/commit/b720c890bac34233efcc4db3f25a6d3c403af270))
+
+## [0.6.3](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.2...synapse-react-v0.6.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **react:** pick up @filoz/synapse-core ^0.13.0 and @filoz/synapse-sdk ^3.2.0 ([#1208](https://github.com/FilOzone/synapse-sdk/issues/1208)) ([2499e5f](https://github.com/FilOzone/synapse-sdk/commit/2499e5f924a4f854771341c1a3a62f926c2bf382))
+
 ## [0.6.2](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.1...synapse-react-v0.6.2) (2026-12-01)
 
 
