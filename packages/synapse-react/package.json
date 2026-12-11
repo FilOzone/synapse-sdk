@@ -30,17 +30,6 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
-    },
-    "./filsnap": {
-      "types": "./dist/src/filsnap.d.ts",
-      "default": "./dist/src/filsnap.js"
-    }
-  },
-  "typesVersions": {
-    "*": {
-      "filsnap": [
-        "./dist/src/filsnap"
-      ]
     }
   },
   "files": [
@@ -56,8 +45,7 @@
   },
   "dependencies": {
     "@filoz/synapse-core": "workspace:^",
-    "@filoz/synapse-sdk": "workspace:^",
-    "@hugomrdias/filsnap-adapter": "^3.3.9"
+    "@filoz/synapse-sdk": "workspace:^"
   },
   "devDependencies": {
     "@biomejs/biome": "catalog:",

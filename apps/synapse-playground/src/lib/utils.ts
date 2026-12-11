@@ -16,8 +16,7 @@ export function cn(...inputs: ClassValue[]) {
  * @param endLen - Number of characters to keep at the end.
  * @returns The truncated string.
  * @example
- * ```ts twoslash
- * import { truncateMiddle } from 'filsnap/utils'
+ * ```ts
  * truncateMiddle('f1abcdef1234567890abcdef', 4, 4) // "f1ab...cdef"
  * ```
  */
