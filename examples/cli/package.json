@@ -16,9 +16,9 @@
     "@clack/prompts": "1.9.0",
     "@filoz/synapse-core": "workspace:^",
     "@filoz/synapse-sdk": "workspace:^",
-    "@remix-run/fs": "0.4.7",
+    "@remix-run/fs": "1.0.1",
     "cleye": "2.7.0",
-    "conf": "15.1.0",
+    "conf": "16.0.0",
     "terminal-link": "5.0.0",
     "viem": "catalog:"
   },
