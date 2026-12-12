@@ -7,7 +7,8 @@ import { SIZE_CONSTANTS } from '../src/utils/constants.ts'
 import { pieceCidWithRawSize } from './utils/piece-cid.ts'
 
 const pieceCid = Piece.from('bafkzcibcaabffs4jcd4iheeo5wisbmurjb7l4xgpmzgyzrenebvjjhsbwgx4smy')
-const tooSmallPieceCid = Piece.from('bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy')
+// Empty piece (0 bytes): below MIN_UPLOAD_SIZE because PDP cannot prove a piece with no data.
+const tooSmallPieceCid = Piece.from('bafkzcibcp4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy')
 
 const maxMetadata = {
   aaa: 'x'.repeat(96),
