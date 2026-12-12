@@ -45,12 +45,12 @@
   },
   "dependencies": {
     "@filoz/synapse-core": "workspace:^",
-    "@filoz/synapse-sdk": "workspace:^"
+    "@filoz/synapse-sdk": "workspace:^",
+    "type-fest": "^6.0.3"
   },
   "devDependencies": {
     "@biomejs/biome": "catalog:",
     "@types/node": "catalog:",
-    "type-fest": "^6.0.3",
     "typescript": "catalog:",
     "viem": "catalog:"
   },
