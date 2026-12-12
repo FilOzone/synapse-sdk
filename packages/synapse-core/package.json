@@ -191,6 +191,7 @@
     "ox": "catalog:",
     "p-locate": "7.0.0",
     "p-some": "8.0.0",
+    "type-fest": "^6.0.3",
     "zod": "catalog:"
   },
   "devDependencies": {
@@ -206,7 +207,6 @@
     "mocha": "catalog:",
     "msw": "catalog:",
     "playwright-test": "^15.0.1",
-    "type-fest": "^6.0.3",
     "typescript": "catalog:",
     "viem": "catalog:"
   },
