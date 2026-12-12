@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.7.0...synapse-react-v0.7.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **react:** include type-fest for published declarations ([562c82f](https://github.com/FilOzone/synapse-sdk/commit/562c82f9e1d17deaf33af9ccf7c357d26bdc69ba))
+
+
+### Chores
+
+* **react:** bump type-fest to ^6.0.3 ([21fcfc2](https://github.com/FilOzone/synapse-sdk/commit/21fcfc2044ce878cb25f3222de9cefb09c418943))
+
 ## [0.7.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.3...synapse-react-v0.7.0) (2026-12-11)
 
 
