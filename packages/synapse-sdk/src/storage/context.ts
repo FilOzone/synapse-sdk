@@ -76,12 +76,14 @@ import type {
   ProviderSelectionResult,
   PullOptions,
   PullResult,
+  PullSource,
   StorageContextCreateOptions,
   StorageServiceOptions,
   StoreOptions,
   StoreResult,
   TerminateServiceOptions,
   TerminateServiceResult,
+  TransformSourceUrl,
   UploadOptions,
   UploadResult,
 } from '../types.ts'
@@ -92,6 +94,13 @@ import { type BatchedUploadResult, getPieceBatchingService } from './piece-batch
 import { terminateServiceFlow } from './terminate.ts'
 
 const NO_REMAINING_PROVIDERS_ERROR_MESSAGE = 'No approved service providers available'
+
+/** Where a provider pulls `pieceCid` from: `from`'s URL, rewritten by `transform` when the pull request is sent. */
+export function pullSourceUrl(from: PullSource, pieceCid: PieceCID, transform?: TransformSourceUrl): SP.PullSourceUrl {
+  const url =
+    typeof from === 'string' ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from }) : from(pieceCid)
+  return transform ? () => transform(url, pieceCid) : url
+}
 
 export interface StorageContextOptions {
   /** The Synapse instance */
@@ -721,16 +730,9 @@ export class StorageContext {
       extraData = options.commit.extraData
     }
 
-    const getSourceUrl = (pieceCid: PieceCID): string => {
-      if (typeof from === 'string') {
-        return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from })
-      }
-      return from(pieceCid)
-    }
-
     const pullPiecesInput = pieces.map((pieceCid) => ({
       pieceCid,
-      sourceUrl: getSourceUrl(pieceCid),
+      sourceUrl: pullSourceUrl(from, pieceCid, options.transformSourceUrl),
     }))
 
     const handleProgressResponse = onProgress

@@ -393,6 +393,97 @@ describe('Pull', () => {
     })
   })
 
+  describe('lazy sources', () => {
+    const client = createWalletClient({
+      account: privateKeyToAccount(Mocks.PRIVATE_KEYS.key1),
+      chain: calibration,
+      transport: viemHttp(),
+    })
+    const PIECE_CID_2 = 'bafkzcibdy4hapci46px57mg3znrwydsv7x7rxisg7l7ti245wxwwfmiftgmdmbqk'
+    const existing = { serviceURL: TEST_ENDPOINT, dataSetId: 1n, clientDataSetId: 1n, extraData: TEST_EXTRA_DATA }
+    /** A lazy source per PieceCID that counts its calls and returns a new URL each time. */
+    const lazySources =
+      (calls: string[], active = { now: 0, max: 0 }) =>
+      (pieceCid: string) =>
+      async () => {
+        active.now++
+        active.max = Math.max(active.max, active.now)
+        await new Promise((resolve) => setTimeout(resolve, 1))
+        active.now--
+        calls.push(pieceCid)
+        return `https://FOC%20Grant:grant${calls.length}@other-sp.example.com/download/${pieceCid}`
+      }
+
+    it('resolves sources one at a time, once, and polls with the accepted body', async () => {
+      const bodies: Mocks.pdp.PullRequestCapture[] = []
+      let calls = 0
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, async ({ request }) => {
+          bodies.push((await request.json()) as Mocks.pdp.PullRequestCapture)
+          calls++
+          const status = calls < 3 ? 'inProgress' : 'complete'
+          return HttpResponse.json(
+            Mocks.pdp.createPullResponse(status, [{ pieceCid: TEST_PIECE_CID }, { pieceCid: PIECE_CID_2 }])
+          )
+        })
+      )
+      const resolved: string[] = []
+      const active = { now: 0, max: 0 }
+      const source = lazySources(resolved, active)
+
+      const result = await waitForPullPieces(client, {
+        ...existing,
+        pieces: [
+          { pieceCid: Piece.from(TEST_PIECE_CID), sourceUrl: source(TEST_PIECE_CID) },
+          { pieceCid: Piece.from(PIECE_CID_2), sourceUrl: source(PIECE_CID_2) },
+        ],
+        pollInterval: 10,
+      })
+
+      assert.strictEqual(result.status, 'complete')
+      assert.deepStrictEqual(resolved, [TEST_PIECE_CID, PIECE_CID_2])
+      assert.strictEqual(active.max, 1)
+      assert.strictEqual(bodies.length, 3)
+      for (const body of bodies) {
+        assert.deepStrictEqual(body, bodies[0])
+      }
+      assert.deepStrictEqual(
+        bodies[0]?.pieces.map((piece) => piece.sourceUrl),
+        [
+          `https://FOC%20Grant:grant1@other-sp.example.com/download/${TEST_PIECE_CID}`,
+          `https://FOC%20Grant:grant2@other-sp.example.com/download/${PIECE_CID_2}`,
+        ]
+      )
+    })
+
+    it('resolves sources again after a 429, keeping extraData', async () => {
+      const bodies: Mocks.pdp.PullRequestCapture[] = []
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, async ({ request }) => {
+          bodies.push((await request.json()) as Mocks.pdp.PullRequestCapture)
+          if (bodies.length <= 2) {
+            return new HttpResponse('pull queue backpressure', { status: 429, headers: { 'Retry-After': '0' } })
+          }
+          return HttpResponse.json(Mocks.pdp.createPullResponse('complete', [{ pieceCid: TEST_PIECE_CID }]))
+        })
+      )
+      const resolved: string[] = []
+
+      await waitForPullPieces(client, {
+        ...existing,
+        pieces: [{ pieceCid: Piece.from(TEST_PIECE_CID), sourceUrl: lazySources(resolved)(TEST_PIECE_CID) }],
+        pollInterval: 10,
+      })
+
+      assert.strictEqual(resolved.length, 3)
+      assert.deepStrictEqual(
+        bodies.map((body) => body.pieces[0]?.sourceUrl.split('@')[0]),
+        ['https://FOC%20Grant:grant1', 'https://FOC%20Grant:grant2', 'https://FOC%20Grant:grant3']
+      )
+      assert.ok(bodies.every((body) => body.extraData === TEST_EXTRA_DATA))
+    })
+  })
+
   describe('input index and dedupe', () => {
     const PIECE_CID_2 = 'bafkzcibdy4hapci46px57mg3znrwydsv7x7rxisg7l7ti245wxwwfmiftgmdmbqk'
     const sourceUrl = (pieceCid: string, host = 'other-sp.example.com') => `https://${host}/public/${pieceCid}`

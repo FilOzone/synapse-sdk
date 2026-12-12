@@ -569,6 +569,9 @@ Make a fresh header for each fetch: it expires after `expiresIn` seconds (defaul
 `MAX_REQUEST_LIFETIME` plus 60 seconds of clock skew, so 360). `signRequest` and `encodePresentation` are its parts, for a caller that
 needs them separately.
 
+Leave out `pieceCid` and the header serves any piece the chain reaches until it expires: one signature for a batch,
+such as an SP-to-SP pull of many pieces. Name the piece when the header goes somewhere you would not trust with the rest.
+
 #### Holding multiple grants
 
 A bearer may have many grants if they interact with several, disjoint groups. `pickGrant` takes a bundle of grants and picks the narrowest valid grant that reaches the target requested.
@@ -655,8 +658,8 @@ link = {                                   ; every link after the root: no other
    8 => signature,                         ; the previous link's bearer's
  ? 9 => bstr,                              ; pieceCid locator
 }
-request = {                                ; exactly these keys
-   0 => bstr,                              ; pieceCid: the binary CID of the piece being fetched
+request = {                                ; only these keys
+ ? 0 => bstr .size (1..),                  ; pieceCid: the binary CID of the piece being fetched. Absent: any piece the chain reaches, signed as empty bytes
    1 => uint .le 9007199254740991,         ; expires, unix seconds
    2 => signature,                         ; the final bearer's, over ReadRequest
 }
@@ -804,8 +807,8 @@ a new dataset's metadata too.
 | `encodeDelivery(chain, grant)` / `decodeDelivery(bytes)` | A claim chain and its grant, as one blob for the new bearer |
 | `inspectDelivery(bearer, bytes, { now? })` | Verify a delivery's signatures, bearer, depth, non-piece narrowing and grant binding without unwrapping the key → `{ chain, owner, expired, uncheckedLinks }`; `owner` is a lookup hint (call `openDelivery(..., { piece })` for deferred chain/label checks and `keyResolver` for authenticated FEE decryption) |
 | `openDelivery(privateKey, bytes, { now?, piece? })` | Verify a delivery and unwrap its key, checked against the owner-signed commitment; opens an expired one, reporting `expired` |
-| `signRequest(signer, chain, { pieceCid, expires, now? })` | A request for one piece, by the final bearer; any provider holding it may serve it. Refuses an expired chain, or an `expires` more than `MAX_REQUEST_LIFETIME` ahead or already past |
-| `authorizationHeader(signer, chain, { pieceCid, expiresIn?, now? })` | `FOC-Grant <base64url presentation>`, the `Authorization` header for one gated request. Refuses as `signRequest` does |
+| `signRequest(signer, chain, { pieceCid?, expires, now? })` | A request for one piece, or without `pieceCid` any piece the chain reaches, by the final bearer; any provider holding it may serve it. Refuses an expired chain, or an `expires` more than `MAX_REQUEST_LIFETIME` ahead or already past |
+| `authorizationHeader(signer, chain, { pieceCid?, expiresIn?, now? })` | `FOC-Grant <base64url presentation>`, the `Authorization` header for gated requests: one piece, or without `pieceCid` any piece the chain reaches. Refuses as `signRequest` does |
 | `encodePresentation(chain, request)` / `decodePresentation(bytes)` | The `Authorization: FOC-Grant` payload |
 | `verifyChain(chain, { now?, piece? })` | Check a chain on its own: signatures, expiry, narrowing |
 | `verifyPresentation(bytes, { pieceCid, piece, chainId, now? })` | What a gating provider checks; the reference verifier |

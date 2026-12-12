@@ -51,6 +51,11 @@ export namespace createPieceUrlPDP {
     cid: string
     /** The PDP URL. */
     serviceURL: string
+    /**
+     * How the piece is read. `restricted` pieces are served only on `/download/{cid}`, to holders of a FOC grant.
+     * Defaults to `public` (`/public/{cid}`).
+     */
+    read?: 'public' | 'restricted'
   }
 
   export type OutputType = string
@@ -70,8 +75,8 @@ export namespace createPieceUrlPDP {
  * ```
  */
 export function createPieceUrlPDP(options: createPieceUrlPDP.OptionsType) {
-  const { cid, serviceURL } = options
-  return serviceURLJoin(`public/${cid}`, serviceURL).toString()
+  const { cid, serviceURL, read } = options
+  return serviceURLJoin(`${read === 'restricted' ? 'download' : 'public'}/${cid}`, serviceURL).toString()
 }
 
 export namespace createPieceUrlFilBeam {

@@ -634,6 +634,12 @@ export interface StoreResult {
 export type PullSource = string | ((pieceCid: PieceCID) => string)
 
 /**
+ * Rewrites the URL a provider pulls a piece from, for example to add a short-lived credential. It is called when the
+ * pull request is sent, once per piece, and again only if the provider did not accept that request.
+ */
+export type TransformSourceUrl = (url: string, pieceCid: PieceCID) => Promise<string>
+
+/**
  * Options for pulling pieces from a source provider.
  *
  * Pass either `pieces` (optionally with a deprecated pre-signed `extraData`) or a `commit` from
@@ -676,6 +682,8 @@ export type PullOptions = PullBaseOptions &
 export interface PullBaseOptions {
   /** Source provider to pull from (URL or context with getPieceUrl) */
   from: PullSource
+  /** Rewrites each piece's source URL when the pull request is sent. See {@link TransformSourceUrl}. */
+  transformSourceUrl?: TransformSourceUrl
   /** Optional AbortSignal */
   signal?: AbortSignal
   /** Pull progress callback */

@@ -115,9 +115,9 @@ export interface ClaimChain {
   links: Claim[] // Root first
 }
 
-/** A request for one piece, from whichever provider holds it, signed by the chain's final bearer. */
+/** A request, to whichever provider holds the piece, signed by the chain's final bearer. */
 export interface ReadRequest {
-  pieceCid: Uint8Array // The piece asked for, as a binary CID
+  pieceCid?: Uint8Array // The piece asked for, as a binary CID. Omitted: any piece the chain reaches
   expires: number // Unix seconds; at most MAX_REQUEST_LIFETIME ahead
   signature: Hex // The final bearer's EIP-712 ReadRequest signature
 }
@@ -455,19 +455,18 @@ export async function delegateClaim(
 }
 
 /**
- * Sign a request for one piece, as the chain's final bearer. Any provider holding it may serve it.
+ * Sign a request, as the chain's final bearer. Any provider holding the piece may serve it.
+ * Without `pieceCid` it covers every piece the chain reaches until it expires, so one signature serves a batch.
  *
  * @throws If the chain has expired, or `expires` is outside the window a provider accepts.
  */
 export async function signRequest(
   signer: ClaimSigner,
   chain: ClaimChain,
-  input: { pieceCid: Uint8Array; expires: number; now?: number }
+  input: { pieceCid?: Uint8Array; expires: number; now?: number }
 ): Promise<ReadRequest> {
   safeChainId(chain.chainId)
-  if (!isUint8Array(input.pieceCid)) {
-    throw new KeysmithError('malformed', 'A request needs a piece CID')
-  }
+  assertRequestPiece(input.pieceCid)
   const now = input.now ?? Math.floor(Date.now() / 1000)
   if (!Number.isSafeInteger(input.expires) || input.expires < 0 || !Number.isSafeInteger(now) || now < 0) {
     throw new KeysmithError('malformed', 'A request expiry and now must be whole Unix seconds', {
@@ -489,12 +488,19 @@ export async function signRequest(
       primaryType: 'ReadRequest',
       message: {
         chainId: chain.chainId,
-        pieceCid: bytesToHex(input.pieceCid),
+        pieceCid: bytesToHex(input.pieceCid ?? new Uint8Array()),
         expires: BigInt(input.expires),
       },
     })
   )
-  return { pieceCid: input.pieceCid, expires: input.expires, signature }
+  return { ...(input.pieceCid === undefined ? {} : { pieceCid: input.pieceCid }), expires: input.expires, signature }
+}
+
+/** A request's piece CID is absent, or non-empty bytes. */
+function assertRequestPiece(pieceCid: unknown): void {
+  if (pieceCid !== undefined && !(isUint8Array(pieceCid) && pieceCid.length > 0)) {
+    throw new KeysmithError('malformed', "A request's piece CID is non-empty bytes", { value: pieceCid })
+  }
 }
 
 // ── coverage ─────────────────────────────────────────────────────────────
@@ -615,15 +621,16 @@ const narrowness = (k: NodeKind) => {
 }
 
 /**
- * The `Authorization` header for one gated request: a request for `pieceCid` signed by the chain's final bearer,
- * presented with its chain. Make a fresh one per fetch; it expires `expiresIn` seconds after `now` (default 240).
+ * The `Authorization` header for gated requests: a request signed by the chain's final bearer, presented with its chain.
+ * With `pieceCid` it serves that piece only; without, any piece the chain reaches. It expires `expiresIn` seconds after
+ * `now` (default 240).
  *
  * @throws As `signRequest` does: an expired chain, or an expiry the gate would refuse.
  */
 export async function authorizationHeader(
   signer: ClaimSigner,
   chain: ClaimChain,
-  input: { pieceCid: Uint8Array; expiresIn?: number; now?: number }
+  input: { pieceCid?: Uint8Array; expiresIn?: number; now?: number } = {}
 ): Promise<string> {
   const now = input.now ?? Math.floor(Date.now() / 1000)
   const expiresIn = input.expiresIn ?? MAX_REQUEST_LIFETIME - SKEW
@@ -633,7 +640,11 @@ export async function authorizationHeader(
     })
   }
   const expires = now + expiresIn
-  const request = await signRequest(signer, chain, { pieceCid: input.pieceCid, expires, now })
+  const request = await signRequest(signer, chain, {
+    ...(input.pieceCid === undefined ? {} : { pieceCid: input.pieceCid }),
+    expires,
+    now,
+  })
   return `FOC-Grant ${base64url(encodePresentation(chain, request))}`
 }
 
@@ -805,7 +816,7 @@ export async function verifyPresentation(
   if (chain.chainId !== options.chainId) {
     throw new KeysmithError('not-covered', 'The chain names another network', { value: chain.chainId })
   }
-  if (!bytesEqual(request.pieceCid, options.pieceCid)) {
+  if (request.pieceCid !== undefined && !bytesEqual(request.pieceCid, options.pieceCid)) {
     throw new KeysmithError('piece-mismatch', 'The request names another piece')
   }
   if (outsideRequestWindow(request.expires, now)) {
@@ -823,7 +834,7 @@ export async function verifyPresentation(
       primaryType: 'ReadRequest',
       message: {
         chainId: chain.chainId,
-        pieceCid: bytesToHex(request.pieceCid),
+        pieceCid: bytesToHex(request.pieceCid ?? new Uint8Array()),
         expires: BigInt(request.expires),
       },
       signature: request.signature,
@@ -1207,11 +1218,9 @@ export function decodeDelivery(bytes: Uint8Array): { chain: ClaimChain; grant: G
 
 /** A presentation: sent to a provider with each gated request, as `Authorization: FOC-Grant <base64url>`. */
 export function encodePresentation(chain: ClaimChain, request: ReadRequest): Uint8Array {
-  if (!isUint8Array(request.pieceCid)) {
-    throw new KeysmithError('malformed', 'A request needs a piece CID')
-  }
+  assertRequestPiece(request.pieceCid)
   const req = new Map<number, unknown>([
-    [0, request.pieceCid],
+    ...(request.pieceCid === undefined ? [] : [[0, request.pieceCid] as const]),
     [1, unixSeconds(request.expires, 'expires')],
     [2, hexBytesField(request.signature, 65, "The request's signature", undefined, 'invalid-signature')],
   ])
@@ -1227,13 +1236,11 @@ export function decodePresentation(bytes: Uint8Array): { chain: ClaimChain; requ
     }
   }
   const pieceCid = req.get(0)
-  if (!(pieceCid instanceof Uint8Array)) {
-    throw new KeysmithError('malformed', 'A request needs a piece CID', { value: pieceCid })
-  }
+  if (req.has(0)) assertRequestPiece(pieceCid instanceof Uint8Array ? pieceCid : null)
   return {
     chain: decodeChainLinks(chain),
     request: {
-      pieceCid,
+      ...(req.has(0) ? { pieceCid: pieceCid as Uint8Array } : {}),
       expires: uintField(req, 1, "The request's expiry"),
       signature: signatureField(req as Map<number, unknown>, 2, "The request's signature"),
     },

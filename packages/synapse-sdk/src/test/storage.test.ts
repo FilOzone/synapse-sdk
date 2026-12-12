@@ -2,6 +2,7 @@ import type { AccountClient } from '@filoz/synapse-core'
 import { calibration } from '@filoz/synapse-core/chains'
 import { AddPiecesBatchTooLargeError, DownloadPieceError } from '@filoz/synapse-core/errors'
 import * as Mocks from '@filoz/synapse-core/mocks'
+import type { PieceCID } from '@filoz/synapse-core/piece'
 import * as Piece from '@filoz/synapse-core/piece'
 import { calculate, calculate as calculatePieceCID } from '@filoz/synapse-core/piece'
 import { AbortError, NetworkError } from '@filoz/synapse-core/sp'
@@ -1373,6 +1374,35 @@ describe('StorageService', () => {
       ])
       assert.deepEqual(result.dropped, [{ index: 2, duplicateOf: 0, pieceCid: pieceA }])
     })
+
+    it('pull with transformSourceUrl rewrites each source URL when the request is sent', async () => {
+      const service = await makeContext()
+      const pieceA = await calculate(new Uint8Array(127).fill(1))
+      const pieceB = await calculate(new Uint8Array(127).fill(2))
+      const captured: Mocks.pdp.PullRequestCapture[] = []
+      server.use(
+        Mocks.pdp.pullPiecesWithCaptureHandler(
+          Mocks.pdp.createPullResponse('complete', [{ pieceCid: pieceA.toString() }, { pieceCid: pieceB.toString() }]),
+          (req) => captured.push(req),
+          { baseUrl: pdpUrl }
+        )
+      )
+      const seen: string[] = []
+      const transformSourceUrl = async (url: string, pieceCid: PieceCID) => {
+        seen.push(pieceCid.toString())
+        return `${url}?n=${seen.length}`
+      }
+
+      await service.pull({ pieces: [pieceA, pieceB], from: 'https://source.example.com', transformSourceUrl })
+      await service.pull({ pieces: [pieceA], from: 'https://source.example.com' })
+
+      assert.deepEqual(seen, [pieceA.toString(), pieceB.toString()])
+      assert.deepEqual(
+        captured[0]?.pieces.map((piece) => piece.sourceUrl),
+        [`https://source.example.com/public/${pieceA}?n=1`, `https://source.example.com/public/${pieceB}?n=2`]
+      )
+      assert.equal(captured[1]?.pieces[0]?.sourceUrl, `https://source.example.com/public/${pieceA}`)
+    })
   })
 
   describe('prepareCommit', () => {
@@ -2019,6 +2049,70 @@ describe('StorageService', () => {
       assert.equal(calls.commit.length, 1)
       assert.strictEqual(calls.commit[0].commit, prepared)
       assert.notProperty(calls.commit[0], 'pieces')
+    })
+
+    it("upload passes this call's transformSourceUrl to the secondary pull, and only to that call", async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const pulls: any[] = []
+      const committed = { txHash: '0xabc', pieceIds: [1n], dataSetId: 9n, isNewDataSet: true }
+      const primary = {
+        provider: { id: 1n, pdp: { serviceURL: 'https://sp1.example.com' } },
+        store: async () => ({ pieceCid, size: 127 }),
+        commit: async () => committed,
+        getPieceUrl: (cid: PieceCID) => `https://sp1.example.com/public/${cid}`,
+      } as unknown as StorageContext
+      const secondary = {
+        provider: { id: 2n, pdp: { serviceURL: 'https://sp2.example.com' } },
+        prepareCommit: async () => ({ kind: 'createDataSetAndAddPieces', extraData: '0x1234' }),
+        pull: async (options: any) => {
+          pulls.push(options)
+          return { status: 'complete', pieces: [{ pieceCid, status: 'complete', index: 0 }] }
+        },
+        commit: async () => committed,
+        getPieceUrl: () => 'https://sp2.example.com/public',
+      } as unknown as StorageContext
+      const storage = synapse.storage as any
+      storage._resolveUploadContexts = async () => ({ contexts: [primary, secondary], explicitProviders: true })
+      const transformSourceUrl = async (url: string) => url
+
+      await synapse.storage.upload(new Uint8Array(127).fill(1), { transformSourceUrl })
+      await synapse.storage.upload(new Uint8Array(127).fill(1))
+
+      assert.equal(pulls[0].from(pieceCid), `https://sp1.example.com/public/${pieceCid}`)
+      assert.strictEqual(pulls[0].transformSourceUrl, transformSourceUrl)
+      assert.isUndefined(pulls[1].transformSourceUrl)
+    })
+
+    it('batched secondaries pull from the primary through transformSourceUrl', async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null })
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const inputs: any[] = []
+      const batching = {
+        pull: (_context: unknown, input: any) => {
+          inputs.push(input)
+          return { parked: Promise.resolve(), committed: Promise.resolve() }
+        },
+      }
+      const primary = {
+        provider: { id: 1n, pdp: { serviceURL: 'https://sp1.example.com' } },
+        getPieceUrl: (cid: PieceCID) => `https://sp1.example.com/public/${cid}`,
+      } as unknown as StorageContext
+      const secondary = { provider: { id: 2n } } as unknown as StorageContext
+      const storage = synapse.storage as any
+      const options = { batching, explicitProviders: true, usedProviderIds: new Set([1n, 2n]), failedAttempts: [] }
+
+      await storage._parkBatchedSecondary(primary, secondary, pieceCid, {
+        ...options,
+        transformSourceUrl: async (url: string) => `${url}?t=1`,
+      })
+      await storage._parkBatchedSecondary(primary, secondary, pieceCid, options)
+
+      assert.equal(typeof inputs[0].sourceUrl, 'function')
+      assert.equal(await inputs[0].sourceUrl(), `https://sp1.example.com/public/${pieceCid}?t=1`)
+      assert.equal(inputs[1].sourceUrl, `https://sp1.example.com/public/${pieceCid}`)
     })
 
     it('stops the secondary retry loop when the signal aborts', async () => {
