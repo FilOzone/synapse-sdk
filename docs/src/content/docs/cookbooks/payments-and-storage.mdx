@@ -138,7 +138,7 @@ The deposit amount for an upload is built from four parts:
 | **Debt** | Outstanding obligations on underfunded accounts |
 | **Buffer** | Safety margin for time between balance check and transaction execution |
 
-The buffer accounts for the fact that funds drain between when you check your balance and when the transaction lands on-chain. The SDK adds a small buffer (default: 5 epochs ≈ 2.5 minutes) to prevent reverts. New users creating a single data set skip the buffer since nothing is draining yet.
+The buffer accounts for the fact that funds drain between when you check your balance and when the transaction lands on-chain. The SDK adds a small buffer (default: 5 epochs ≈ 2.5 minutes, or 240 epochs ≈ 2 hours for uploads with more than one context) to prevent reverts. New users creating a single data set skip the buffer since nothing is draining yet.
 
 ### Further Reading
 

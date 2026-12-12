@@ -137,6 +137,25 @@ describe('calculateUploadCosts', () => {
     assert.equal(double.depositNeeded, double.lockups.total + double.lockups.rateDeltaPerEpoch * 5n)
   })
 
+  it('uses a larger default buffer for more than one context', () => {
+    const funded = { ...account, currentLockupRate: 1_000n }
+    const buffer = (contexts: calculateUploadCosts.ContextType[]) =>
+      calculateUploadCosts({ contexts, priceList, account: funded }).depositNeeded -
+      calculateUploadCosts({ contexts, priceList, account: funded, bufferEpochs: 0n }).depositNeeded
+    const netRate = (contexts: calculateUploadCosts.ContextType[]) =>
+      funded.currentLockupRate +
+      calculateUploadCosts({ contexts, priceList, account: funded }).lockups.rateDeltaPerEpoch
+
+    assert.equal(buffer([newContext]), netRate([newContext]) * 5n)
+    assert.equal(buffer([newContext, newContext]), netRate([newContext, newContext]) * 240n)
+  })
+
+  it('applies the larger default buffer to several new data sets on an account with no rails', () => {
+    const double = calculateUploadCosts({ contexts: [newContext, newContext], priceList, account })
+
+    assert.equal(double.depositNeeded, double.lockups.total + double.lockups.rateDeltaPerEpoch * 240n)
+  })
+
   it('rejects an empty context list', () => {
     assert.throws(
       () => calculateUploadCosts({ contexts: [], priceList, account }),

@@ -2021,6 +2021,73 @@ describe('StorageService', () => {
       assert.notProperty(calls.commit[0], 'pieces')
     })
 
+    it('upload keeps the commit error as the failed attempt cause', async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null, pieceBatching: false })
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const reason = new Error('InsufficientLockupFunds')
+      const context = (id: bigint, commit: () => Promise<unknown>) =>
+        ({
+          provider: { id, pdp: { serviceURL: `https://sp${id}.example.com` } },
+          store: async () => ({ pieceCid, size: 127 }),
+          prepareCommit: async () => ({ kind: 'createDataSetAndAddPieces', extraData: '0x' }),
+          pull: async () => ({ status: 'complete', pieces: [{ pieceCid, status: 'complete', index: 0 }] }),
+          commit,
+          getPieceUrl: () => `https://sp${id}.example.com/public`,
+        }) as unknown as StorageContext
+      const fails = async () => {
+        throw reason
+      }
+      const succeeds = async () => ({ txHash: '0xabc', pieceIds: [1n], dataSetId: 9n, isNewDataSet: true })
+      const storage = synapse.storage as any
+
+      for (const contexts of [
+        [context(1n, fails), context(2n, succeeds)],
+        [context(1n, succeeds), context(2n, fails)],
+      ]) {
+        storage._resolveUploadContexts = async () => ({ contexts, explicitProviders: true })
+        const result = await synapse.storage.upload(new Uint8Array(127).fill(1))
+
+        assert.equal(result.failedAttempts.length, 1)
+        assert.strictEqual(result.failedAttempts[0].cause, reason)
+      }
+    })
+
+    it('batched upload keeps the commit error as the failed attempt cause', async () => {
+      server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
+      const synapse = new Synapse({ client, source: null })
+      const pieceCid = await calculate(new Uint8Array(127).fill(1))
+      const reason = new Error('InsufficientLockupFunds')
+      const context = (id: bigint) =>
+        ({
+          provider: { id, pdp: { serviceURL: `https://sp${id}.example.com` } },
+          getPieceUrl: () => `https://sp${id}.example.com/public`,
+        }) as unknown as StorageContext
+      const storage = synapse.storage as any
+
+      for (const failingId of [1n, 2n]) {
+        const committed = (target: StorageContext) =>
+          target.provider.id === failingId
+            ? Promise.reject(reason)
+            : Promise.resolve({ txHash: '0xabc', pieceId: 1n, dataSetId: 9n, isNewDataSet: true, pieceCid })
+        const batching = {
+          upload: (target: StorageContext, options: any) => ({
+            committed: options.onParked({ pieceCid, size: 127 }).then(() => committed(target)),
+          }),
+          pull: (target: StorageContext) => {
+            const result = committed(target)
+            result.catch(() => undefined)
+            return { parked: Promise.resolve(), committed: result }
+          },
+        }
+        storage._resolveUploadContexts = async () => ({ contexts: [context(1n), context(2n)], explicitProviders: true })
+        const result = await storage._uploadBatched(new Uint8Array(127), {}, batching, { release: () => undefined })
+
+        assert.equal(result.failedAttempts.length, 1)
+        assert.strictEqual(result.failedAttempts[0].cause, reason)
+      }
+    })
+
     it('stops the secondary retry loop when the signal aborts', async () => {
       server.use(Mocks.JSONRPC({ ...Mocks.presets.basic }))
       const synapse = new Synapse({ client, source: null, pieceBatching: false })
