@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.2.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.2.0...synapse-sdk-v3.2.1) (2026-12-12)
+
+
+### Chores
+
+* **sdk:** bump multiformats to ^14.0.8 ([be3eed0](https://github.com/FilOzone/synapse-sdk/commit/be3eed0a7ab0f5ab532459bd3996ed54272b7594))
+
 ## [3.2.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.1.0...synapse-sdk-v3.2.0) (2026-12-03)
 
 
