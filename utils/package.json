@@ -4,11 +4,14 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
-    "lint": "biome check ."
+    "lint": "tsc && biome check ."
   },
   "dependencies": {
     "@filoz/synapse-core": "workspace:*",
     "@filoz/synapse-sdk": "workspace:*",
     "viem": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:"
   }
 }
