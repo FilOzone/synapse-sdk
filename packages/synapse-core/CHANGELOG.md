@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.13.2](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.1...synapse-core-v0.13.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **core:** include type-fest for published declarations ([00f7bef](https://github.com/FilOzone/synapse-sdk/commit/00f7bef312b0cd4af430d267d7f1bf5256ab9b19))
+
+
+### Chores
+
+* **core:** bump multiformats to ^14.0.8 ([e8c4b03](https://github.com/FilOzone/synapse-sdk/commit/e8c4b034d0740522b431d274b7d832360a3dbd12))
+* **core:** bump type-fest to ^6.0.3 ([53b60d8](https://github.com/FilOzone/synapse-sdk/commit/53b60d8305fb69a6913c13657899ec57df1fa73e))
+
 ## [0.13.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.0...synapse-core-v0.13.1) (2026-12-11)
 
 
