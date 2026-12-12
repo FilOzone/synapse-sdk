@@ -61,13 +61,14 @@ import type {
   StorageServiceOptions,
   TerminateServiceOptions,
   TerminateServiceResult,
+  TransformSourceUrl,
   UploadCallbacks,
   UploadCosts,
   UploadResult,
 } from '../types.ts'
 import { combineMetadata, createError, SIZE_CONSTANTS, TIME_CONSTANTS, throwIfAborted } from '../utils/index.ts'
 import type { WarmStorageService } from '../warm-storage/index.ts'
-import { StorageContext } from './context.ts'
+import { pullSourceUrl, StorageContext } from './context.ts'
 import {
   type BatchedCommitResult,
   type BatchingHold,
@@ -140,6 +141,12 @@ export interface StorageManagerUploadOptions extends CreateContextsOptions {
 
   /** Custom metadata for pieces being uploaded (key-value pairs) */
   pieceMetadata?: Record<string, string>
+
+  /**
+   * Rewrites the primary's piece URL that each secondary pulls from, such as to add a credential. Used for this upload
+   * only, including by replacement secondaries. See {@link TransformSourceUrl}.
+   */
+  transformSourceUrl?: TransformSourceUrl
 }
 
 export interface StorageManagerDownloadOptions extends DownloadOptions {
@@ -272,6 +279,7 @@ export class StorageManager {
         onSuccess: options?.callbacks?.onCopyComplete,
         onFailure: options?.callbacks?.onCopyFailed,
         pieceInputs,
+        transformSourceUrl: options?.transformSourceUrl,
       })
       successfulSecondaries = pullResult.successful
       pullFailures = pullResult.failedAttempts
@@ -470,6 +478,7 @@ export class StorageManager {
             metadata: options?.metadata,
             pieceMetadata: options?.pieceMetadata,
             callbacks: options?.callbacks,
+            transformSourceUrl: options?.transformSourceUrl,
           })
           if (outcome != null) {
             secondaryOperations.push(outcome)
@@ -592,6 +601,7 @@ export class StorageManager {
       metadata?: Record<string, string>
       pieceMetadata?: Record<string, string>
       callbacks?: Partial<CombinedCallbacks>
+      transformSourceUrl?: TransformSourceUrl
     }
   ): Promise<{ context: StorageContext; committed: Promise<BatchedCommitResult> } | undefined> {
     let context = initialSecondary
@@ -602,7 +612,7 @@ export class StorageManager {
       const providerId = context.provider.id
       const task = options.batching.pull(context, {
         pieceCid,
-        sourceUrl: primary.getPieceUrl(pieceCid),
+        sourceUrl: pullSourceUrl((cid) => primary.getPieceUrl(cid), pieceCid, options.transformSourceUrl),
         metadata: options.pieceMetadata,
         signal: options.signal,
         onStatus: (response) => {
@@ -705,6 +715,20 @@ export class StorageManager {
         callbacks: options?.callbacks,
       }))
 
+    // Checked before anything is uploaded. A public copy would expose a restricted piece, and secondaries can only
+    // pull a restricted piece from the primary's /download only with a grant, which transformSourceUrl adds.
+    const read = contexts[0]?.read
+    if (contexts.some((context) => context.read !== read)) {
+      throw createError('StorageManager', 'upload', 'All copies must have the same `read` mode')
+    }
+    if (read === 'restricted' && contexts.length > 1 && options?.transformSourceUrl == null) {
+      throw createError(
+        'StorageManager',
+        'upload',
+        'Restricted uploads with more than one copy need `transformSourceUrl` to add a grant to the pull URL'
+      )
+    }
+
     return { contexts, explicitProviders }
   }
 
@@ -729,6 +753,7 @@ export class StorageManager {
       onSuccess?: (providerId: bigint, pieceCid: PieceCID) => void
       onFailure?: (providerId: bigint, pieceCid: PieceCID, error: Error) => void
       pieceInputs?: Array<{ pieceCid: PieceCID; pieceMetadata?: Record<string, string> }>
+      transformSourceUrl?: TransformSourceUrl
     }
   ): Promise<{
     successful: StorageContext[]
@@ -758,6 +783,7 @@ export class StorageManager {
           const pullResult = await currentSecondary.pull({
             ...(commit == null ? { pieces: pieceCids } : { commit }),
             from: (pieceCid) => primary.getPieceUrl(pieceCid),
+            transformSourceUrl: options.transformSourceUrl,
             signal: options.signal,
             onProgress: options.onProgress
               ? (cid, status) => safeInvoke(options.onProgress, providerId, cid, status)

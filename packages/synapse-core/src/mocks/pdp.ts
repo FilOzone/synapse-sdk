@@ -13,6 +13,8 @@ import type { pullPiecesApiRequest } from '../sp/pull-pieces.ts'
 export interface PDPMockOptions {
   baseUrl?: string
   debug?: boolean
+  /** The read mode upload handlers expect. Defaults to `public`. */
+  read?: 'public' | 'restricted'
 }
 
 export interface MetadataCapture {
@@ -82,7 +84,7 @@ export function postPieceHandler(pieceCid: string, uuid?: string, options: PDPMo
       assert(body != null, 'Body should be defined')
       assert(body.pieceCid != null, 'PieceCID should be defined')
       assert.strictEqual(body.pieceCid, pieceCid, 'PieceCID should match expected value')
-      assert.strictEqual(body.read, 'public', 'read should be public')
+      assert.strictEqual(body.read, options.read ?? 'public', 'read should match the data set')
       if (uuid == null) {
         // parked piece found
         return HttpResponse.json({
@@ -151,7 +153,7 @@ export function finalizePieceUploadHandler(uuid: string, expectedPieceCid?: stri
     `${baseUrl}/pdp/piece/uploads/${uuid}`,
     async ({ request }) => {
       const body = await request.json()
-      assert.strictEqual(body.read, 'public', 'read should be public')
+      assert.strictEqual(body.read, options.read ?? 'public', 'read should match the data set')
       if (expectedPieceCid != null) {
         assert.equal(body.pieceCid, expectedPieceCid, 'PieceCID should match expected value')
       }
@@ -200,7 +202,7 @@ export function streamingUploadHandlers(options: PDPMockOptions = {}) {
       `${baseUrl}/pdp/piece/uploads/:uuid`,
       async ({ request }) => {
         const body = await request.json()
-        assert.strictEqual(body.read, 'public', 'read should be public')
+        assert.strictEqual(body.read, options.read ?? 'public', 'read should match the data set')
         return HttpResponse.json(
           { pieceCid: body.pieceCid },
           {

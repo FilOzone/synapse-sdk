@@ -270,6 +270,48 @@ describe('createPieceBatcher', () => {
     assert.equal(streamed.txHash, uploaded.txHash)
   })
 
+  it('should upload with the read mode of the data set', async () => {
+    server.use(
+      ...streamingUploadHandlers({ baseUrl: pdpBase, read: 'restricted' }),
+      findAnyPieceHandler(true, { baseUrl: pdpBase }),
+      addPiecesCaptureHandler(() => undefined)
+    )
+    const batcher = createPieceBatcher(client, {
+      dataSet: { ...createDataSet(), metadata: { read: 'restricted' } },
+      wait: { kind: 'limiter' },
+    })
+    const uploaded = batcher.upload({ data: new Uint8Array(127).fill(1), pieceCid: pieceCidA })
+    await batcher.close()
+    await uploaded
+  })
+
+  it('should upload with the read mode of the data set it will create', async () => {
+    server.use(
+      ...streamingUploadHandlers({ baseUrl: pdpBase, read: 'restricted' }),
+      findAnyPieceHandler(true, { baseUrl: pdpBase })
+    )
+    const batcher = createPieceBatcher(client, { ...newDataSetOptions, metadata: { read: 'restricted' } })
+    // Stop each piece once it is parked: only the upload is checked here.
+    await assert.rejects(
+      batcher.upload({
+        data: new Uint8Array(127).fill(1),
+        pieceCid: pieceCidA,
+        onParked: () => {
+          throw new Error('parked')
+        },
+      }),
+      /^Error: parked$/
+    )
+    await batcher.close()
+  })
+
+  it('should refuse an unknown read mode when created', () => {
+    assert.throws(
+      () => createPieceBatcher(client, { ...newDataSetOptions, metadata: { read: 'private' } }),
+      ValidationError
+    )
+  })
+
   it('should flush after one macrotask when wait is delay 0', async () => {
     const bodies: addPiecesApiRequest.RequestBody[] = []
     server.use(addPiecesCaptureHandler((body) => bodies.push(body)))
