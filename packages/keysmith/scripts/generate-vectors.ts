@@ -22,7 +22,7 @@ import {
   READ_GRANT_TYPES,
   READ_REQUEST_TYPES,
   rootClaim,
-  signRequest,
+  signScopeRequest,
   verifyPresentation,
 } from '../src/claims.ts'
 import {
@@ -452,7 +452,7 @@ async function claimVectors() {
   )
 
   // A request without a piece: any piece its own chain reaches, and no other chain's
-  const scoped = await signRequest(WHO.B, e1.chain, { expires: fresh(NOW), now: NOW })
+  const scoped = await signScopeRequest(WHO.B, e1.chain, { expires: fresh(NOW), now: NOW })
   add('Scope request: B fetches an agent-memory piece', encodePresentation(e1.chain, scoped), P1, L1, 'served')
   add(
     'Scope request: B fetches another agent-memory piece',

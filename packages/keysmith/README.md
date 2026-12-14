@@ -569,8 +569,8 @@ needs them separately.
 
 #### Scope requests
 
-Leave out `pieceCid` and you get a scope request: one header that serves every piece the chain reaches until it
-expires, signed as a `ReadScopeRequest` bound to that chain. It saves a signature per piece where many pieces move at
+`scopeAuthorizationHeader(signer, chain, { expiresIn?, now? })` makes a scope request: one header that serves every
+piece the chain reaches until it expires, signed as a `ReadScopeRequest` bound to that chain. It saves a signature per piece where many pieces move at
 once, such as one provider copying a data set from another.
 
 It is also a bearer token for the chain's whole scope. Anyone who sees it, including the provider it is sent to, can
@@ -814,8 +814,9 @@ a new dataset's metadata too.
 | `encodeDelivery(chain, grant)` / `decodeDelivery(bytes)` | A claim chain and its grant, as one blob for the new bearer |
 | `inspectDelivery(bearer, bytes, { now? })` | Verify a delivery's signatures, bearer, depth, non-piece narrowing and grant binding without unwrapping the key → `{ chain, owner, expired, uncheckedLinks }`; `owner` is a lookup hint (call `openDelivery(..., { piece })` for deferred chain/label checks and `keyResolver` for authenticated FEE decryption) |
 | `openDelivery(privateKey, bytes, { now?, piece? })` | Verify a delivery and unwrap its key, checked against the owner-signed commitment; opens an expired one, reporting `expired` |
-| `signRequest(signer, chain, { pieceCid?, expires, now? })` | A request for one piece, or without `pieceCid` a [scope request](#scope-requests), by the final bearer; any provider holding it may serve it. Refuses an expired chain, or an `expires` more than `MAX_REQUEST_LIFETIME` ahead or already past |
-| `authorizationHeader(signer, chain, { pieceCid?, expiresIn?, now? })` | `FOC-Grant <base64url presentation>`, the `Authorization` header for gated requests: one piece, or without `pieceCid` a [scope request](#scope-requests). Refuses as `signRequest` does |
+| `signRequest(signer, chain, { pieceCid, expires, now? })` | A request for one piece, by the final bearer; any provider holding it may serve it. Refuses an expired chain, or an `expires` more than `MAX_REQUEST_LIFETIME` ahead or already past |
+| `authorizationHeader(signer, chain, { pieceCid, expiresIn?, now? })` | `FOC-Grant <base64url presentation>`, the `Authorization` header for one gated request. Refuses as `signRequest` does |
+| `signScopeRequest(signer, chain, { expires, now? })` / `scopeAuthorizationHeader(signer, chain, { expiresIn?, now? })` | The same for a [scope request](#scope-requests): every piece the chain reaches. Use sparingly |
 | `encodePresentation(chain, request)` / `decodePresentation(bytes)` | The `Authorization: FOC-Grant` payload |
 | `verifyChain(chain, { now?, piece? })` | Check a chain on its own: signatures, expiry, narrowing |
 | `verifyPresentation(bytes, { pieceCid, piece, chainId, now? })` | What a gating provider checks; the reference verifier |

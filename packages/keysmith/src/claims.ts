@@ -499,12 +499,34 @@ export async function delegateClaim(
 }
 
 /**
- * Sign a request, as the chain's final bearer. Any provider holding the piece may serve it.
- * Without `pieceCid` it covers every piece the chain reaches until it expires, so one signature serves a batch.
+ * Sign a request for one piece, as the chain's final bearer. Any provider holding it may serve it.
  *
  * @throws If the chain has expired, or `expires` is outside the window a provider accepts.
  */
 export async function signRequest(
+  signer: ClaimSigner,
+  chain: ClaimChain,
+  input: { pieceCid: Uint8Array; expires: number; now?: number }
+): Promise<ReadRequest> {
+  if (input.pieceCid === undefined) throw new KeysmithError('malformed', 'A request needs a piece CID')
+  return signAnyRequest(signer, chain, input)
+}
+
+/**
+ * Sign a scope request, as the chain's final bearer: it serves every piece the chain reaches until it expires.
+ * It is a bearer token for the chain's whole scope, so use it sparingly. See {@link scopeAuthorizationHeader}.
+ *
+ * @throws As {@link signRequest} does.
+ */
+export async function signScopeRequest(
+  signer: ClaimSigner,
+  chain: ClaimChain,
+  input: { expires: number; now?: number }
+): Promise<ReadRequest> {
+  return signAnyRequest(signer, chain, { expires: input.expires, now: input.now })
+}
+
+async function signAnyRequest(
   signer: ClaimSigner,
   chain: ClaimChain,
   input: { pieceCid?: Uint8Array; expires: number; now?: number }
@@ -654,16 +676,39 @@ const narrowness = (k: NodeKind) => {
 }
 
 /**
- * The `Authorization` header for gated requests: a request signed by the chain's final bearer, presented with its chain.
- * With `pieceCid` it serves that piece only; without, any piece the chain reaches. It expires `expiresIn` seconds after
- * `now` (default 240).
+ * The `Authorization` header for one gated request: a request for `pieceCid` signed by the chain's final bearer,
+ * presented with its chain. Make a fresh one per fetch; it expires `expiresIn` seconds after `now` (default 240).
  *
  * @throws As `signRequest` does: an expired chain, or an expiry the gate would refuse.
  */
 export async function authorizationHeader(
   signer: ClaimSigner,
   chain: ClaimChain,
-  input: { pieceCid?: Uint8Array; expiresIn?: number; now?: number } = {}
+  input: { pieceCid: Uint8Array; expiresIn?: number; now?: number }
+): Promise<string> {
+  if (input.pieceCid === undefined) throw new KeysmithError('malformed', 'A request needs a piece CID')
+  return anyAuthorizationHeader(signer, chain, input)
+}
+
+/**
+ * The `Authorization` header for a scope request: one header that serves every piece the chain reaches until it
+ * expires, `expiresIn` seconds after `now` (default 240). Anyone who sees it can read the chain's whole scope until
+ * then, so use it sparingly. See the README's "Scope requests".
+ *
+ * @throws As {@link authorizationHeader} does.
+ */
+export async function scopeAuthorizationHeader(
+  signer: ClaimSigner,
+  chain: ClaimChain,
+  input: { expiresIn?: number; now?: number } = {}
+): Promise<string> {
+  return anyAuthorizationHeader(signer, chain, { expiresIn: input.expiresIn, now: input.now })
+}
+
+async function anyAuthorizationHeader(
+  signer: ClaimSigner,
+  chain: ClaimChain,
+  input: { pieceCid?: Uint8Array; expiresIn?: number; now?: number }
 ): Promise<string> {
   const now = input.now ?? Math.floor(Date.now() / 1000)
   const expiresIn = input.expiresIn ?? MAX_REQUEST_LIFETIME - SKEW
@@ -673,7 +718,7 @@ export async function authorizationHeader(
     })
   }
   const expires = now + expiresIn
-  const request = await signRequest(signer, chain, {
+  const request = await signAnyRequest(signer, chain, {
     ...(input.pieceCid === undefined ? {} : { pieceCid: input.pieceCid }),
     expires,
     now,
