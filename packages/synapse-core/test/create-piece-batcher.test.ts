@@ -1109,6 +1109,79 @@ describe('createPieceBatcher', () => {
       assert.equal(addBodies[0]?.pieces.length, 2)
     })
 
+    it('should reject only the pull whose source throws, and pull the rest', async () => {
+      const pullBodies: PullRequestCapture[] = []
+      server.use(
+        pullPiecesPerPieceHandler(
+          () => 'complete',
+          (body) => pullBodies.push(body),
+          { baseUrl: pdpBase }
+        ),
+        addPiecesCaptureHandler(() => undefined)
+      )
+      const refused = new Error('no grant')
+      const batcher = createPieceBatcher(client, { dataSet: createDataSet(), wait: { kind: 'limiter' } })
+      const settled = Promise.allSettled(
+        pullCids.slice(0, 3).map((pieceCid, i) =>
+          batcher.pull({
+            pieceCid,
+            sourceUrl:
+              i === 1
+                ? async () => {
+                    throw refused
+                  }
+                : async () => pullSource(pieceCid),
+          })
+        )
+      )
+      await batcher.close()
+      const [first, failed, third] = await settled
+
+      assert.equal(first?.status, 'fulfilled')
+      assert.equal(third?.status, 'fulfilled')
+      assert.ok(failed?.status === 'rejected' && failed.reason === refused)
+      assert.equal(pullBodies.length, 1)
+      assert.deepEqual(
+        pullBodies[0]?.pieces.map((piece) => piece.pieceCid),
+        [pullCids[0]?.toString(), pullCids[2]?.toString()]
+      )
+    })
+
+    it('should leave out a pull aborted while its source resolves', async () => {
+      const pullBodies: PullRequestCapture[] = []
+      server.use(
+        pullPiecesPerPieceHandler(
+          () => 'complete',
+          (body) => pullBodies.push(body),
+          { baseUrl: pdpBase }
+        ),
+        addPiecesCaptureHandler(() => undefined)
+      )
+      const controller = new AbortController()
+      const batcher = createPieceBatcher(client, { dataSet: createDataSet(), wait: { kind: 'limiter' } })
+      const [kept, slow] = pullCids.slice(0, 2) as [PieceCID, PieceCID]
+      const settled = Promise.allSettled([
+        batcher.pull({ pieceCid: kept, sourceUrl: pullSource(kept) }),
+        batcher.pull({
+          pieceCid: slow,
+          signal: controller.signal,
+          sourceUrl: async () => {
+            controller.abort()
+            return pullSource(slow)
+          },
+        }),
+      ])
+      await batcher.close()
+      const [first, aborted] = await settled
+
+      assert.equal(first?.status, 'fulfilled')
+      assert.equal(aborted?.status, 'rejected')
+      assert.deepEqual(
+        pullBodies[0]?.pieces.map((piece) => piece.pieceCid),
+        [kept.toString()]
+      )
+    })
+
     it('should reject every piece when the pull request itself fails', async () => {
       server.use(
         http.post(`${pdpBase}/pdp/piece/pull`, () => HttpResponse.text('bad request', { status: 400 })),

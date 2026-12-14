@@ -122,8 +122,36 @@ export function createPullBatcher(
     }
   }
 
+  /**
+   * Resolve a lazy source before the request is signed, so a source that throws rejects only its own pull. The
+   * request's first attempt sends that URL; a retry calls the source again and keeps the first URL if it throws.
+   */
+  async function prepare(queued: QueuedPull): Promise<void> {
+    const source = queued.piece.sourceUrl
+    if (queued.settled || typeof source === 'string') {
+      return
+    }
+    try {
+      const first = await source()
+      let used = false
+      queued.piece = {
+        ...queued.piece,
+        sourceUrl: async () => {
+          if (!used) {
+            used = true
+            return first
+          }
+          return source().catch(() => first)
+        },
+      }
+    } catch (error) {
+      queued.reject(error)
+    }
+  }
+
   async function send(batch: QueuedPull[]): Promise<void> {
-    // Pulls aborted while waiting for a `limit` slot are left out of the request.
+    await Promise.all(batch.map(prepare))
+    // Pulls aborted while waiting for a `limit` slot or a source, and pulls whose source threw, are left out.
     const pulls = batch.filter((queued) => !queued.settled)
     if (pulls.length === 0) {
       return
