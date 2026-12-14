@@ -18,10 +18,10 @@
   },
   "devDependencies": {
     "@biomejs/biome": "catalog:",
-    "knip": "6.45.1",
+    "knip": "6.51.1",
     "markdownlint-cli2": "0.24.2",
-    "pkg-pr-new": "0.0.94",
-    "turbo": "2.11.11",
+    "pkg-pr-new": "0.0.95",
+    "turbo": "2.11.13",
     "typescript": "catalog:"
   },
   "simple-git-hooks": {
@@ -30,11 +30,11 @@
   "engines": {
     "node": ">=22"
   },
-  "packageManager": "pnpm@12.21.0",
+  "packageManager": "pnpm@12.27.0",
   "devEngines": {
     "runtime": {
       "name": "node",
-      "version": "^26.13.1",
+      "version": "^26.14.0",
       "onFail": "download"
     }
   }

@@ -303,6 +303,8 @@ export function decodeGrant(bytes: Uint8Array): DecodedGrant {
   try {
     isCanonical = canonicalNode(node) === node
   } catch (cause) {
+    // A group outside the charset or limits keeps its own code, so a caller can say what is wrong
+    if (cause instanceof KeysmithError && cause.code === 'bad-group') throw cause
     canonicalCause = cause
   }
   if (!isCanonical) {

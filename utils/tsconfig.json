@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "noImplicitAny": false,
+    "outDir": "./dist",
+    "rewriteRelativeImportExtensions": false,
+    "types": ["node"]
+  },
+  "include": ["*.js"],
+  "references": [{ "path": "../packages/synapse-core" }, { "path": "../packages/synapse-sdk" }]
+}

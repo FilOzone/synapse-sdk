@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.2.1...keysmith-v0.3.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **keysmith:** group names outside the new charset or limits, including non-ASCII and uppercase names, are refused on write and on read.
+
+### Features
+
+* **keysmith:** restrict group names to lowercase ASCII and cap path length ([#1204](https://github.com/FilOzone/synapse-sdk/issues/1204)) ([537da34](https://github.com/FilOzone/synapse-sdk/commit/537da349f052deb54e3406ee1f47b2c43cb86e91))
+
 ## [0.2.1](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.2.0...keysmith-v0.2.1) (2026-12-01)
 
 
