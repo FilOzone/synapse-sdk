@@ -159,11 +159,18 @@ export interface ClaimChain {
   links: Claim[] // Root first
 }
 
-/** A request, to whichever provider holds the piece, signed by the chain's final bearer. */
+/** A request for one piece, from whichever provider holds it, signed by the chain's final bearer. */
 export interface ReadRequest {
-  pieceCid?: Uint8Array // The piece asked for, as a binary CID. Omitted: any piece this chain reaches (a ReadScopeRequest)
+  pieceCid: Uint8Array // The piece asked for, as a binary CID
   expires: number // Unix seconds; at most MAX_REQUEST_LIFETIME ahead
   signature: Hex // The final bearer's EIP-712 ReadRequest signature
+}
+
+/** A request for every piece its chain reaches, signed by the chain's final bearer. */
+export interface ReadScopeRequest {
+  pieceCid?: never
+  expires: number // Unix seconds; at most MAX_REQUEST_LIFETIME ahead
+  signature: Hex // The final bearer's EIP-712 ReadScopeRequest signature
 }
 
 /**
@@ -509,7 +516,7 @@ export async function signRequest(
   input: { pieceCid: Uint8Array; expires: number; now?: number }
 ): Promise<ReadRequest> {
   if (input.pieceCid === undefined) throw new KeysmithError('malformed', 'A request needs a piece CID')
-  return signAnyRequest(signer, chain, input)
+  return (await signAnyRequest(signer, chain, input)) as ReadRequest
 }
 
 /**
@@ -522,15 +529,15 @@ export async function signScopeRequest(
   signer: ClaimSigner,
   chain: ClaimChain,
   input: { expires: number; now?: number }
-): Promise<ReadRequest> {
-  return signAnyRequest(signer, chain, { expires: input.expires, now: input.now })
+): Promise<ReadScopeRequest> {
+  return (await signAnyRequest(signer, chain, { expires: input.expires, now: input.now })) as ReadScopeRequest
 }
 
 async function signAnyRequest(
   signer: ClaimSigner,
   chain: ClaimChain,
   input: { pieceCid?: Uint8Array; expires: number; now?: number }
-): Promise<ReadRequest> {
+): Promise<ReadRequest | ReadScopeRequest> {
   safeChainId(chain.chainId)
   assertRequestPiece(input.pieceCid)
   const now = input.now ?? Math.floor(Date.now() / 1000)
@@ -1286,7 +1293,7 @@ export function decodeDelivery(bytes: Uint8Array): { chain: ClaimChain; grant: G
 }
 
 /** A presentation: sent to a provider with each gated request, as `Authorization: FOC-Grant <base64url>`. */
-export function encodePresentation(chain: ClaimChain, request: ReadRequest): Uint8Array {
+export function encodePresentation(chain: ClaimChain, request: ReadRequest | ReadScopeRequest): Uint8Array {
   assertRequestPiece(request.pieceCid)
   const req = new Map<number, unknown>([
     ...(request.pieceCid === undefined ? [] : [[0, request.pieceCid] as const]),
@@ -1296,7 +1303,10 @@ export function encodePresentation(chain: ClaimChain, request: ReadRequest): Uin
   return encode([2, encodeChainLinks(chain), req])
 }
 
-export function decodePresentation(bytes: Uint8Array): { chain: ClaimChain; request: ReadRequest } {
+export function decodePresentation(bytes: Uint8Array): {
+  chain: ClaimChain
+  request: ReadRequest | ReadScopeRequest
+} {
   const [, chain, req] = decodeArray(bytes, 'presentation')
   if (!(req instanceof Map)) throw new KeysmithError('malformed', 'A request is a map', { value: req })
   for (const key of req.keys()) {

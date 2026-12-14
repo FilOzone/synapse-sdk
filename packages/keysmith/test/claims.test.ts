@@ -451,6 +451,10 @@ describe('claims', () => {
     // It holds for the grant it was signed for only, even under another grant with the same final bearer
     const { chain: narrow } = await root('group:team', 0)
     const scoped = await signScopeRequest(a, narrow, { expires: now + 120, now })
+    assert.equal(scoped.pieceCid, undefined)
+    // A per-piece request keeps a required pieceCid in its type
+    const named: Uint8Array = (await signRequest(a, narrow, { pieceCid: PIECE, expires: now + 120, now })).pieceCid
+    assert.deepEqual(named, PIECE)
     await verifyPresentation(encodePresentation(narrow, scoped), {
       pieceCid: PIECE,
       piece: labels('team'),

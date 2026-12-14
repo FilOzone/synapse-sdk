@@ -10,6 +10,7 @@ export type {
   InspectedDelivery,
   PieceLabels,
   ReadRequest,
+  ReadScopeRequest,
   VerifiedClaim,
 } from './claims.ts'
 export {
