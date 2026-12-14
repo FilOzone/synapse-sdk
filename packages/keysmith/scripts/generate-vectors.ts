@@ -22,6 +22,7 @@ import {
   READ_GRANT_TYPES,
   READ_REQUEST_TYPES,
   rootClaim,
+  signRequest,
   verifyPresentation,
 } from '../src/claims.ts'
 import {
@@ -448,6 +449,33 @@ async function claimVectors() {
     labels(undefined, P2),
     'piece',
     /does not reach this piece/
+  )
+
+  // A request without a piece: any piece its own chain reaches, and no other chain's
+  const scoped = await signRequest(WHO.B, e1.chain, { expires: fresh(NOW), now: NOW })
+  add('Scope request: B fetches an agent-memory piece', encodePresentation(e1.chain, scoped), P1, L1, 'served')
+  add(
+    'Scope request: B fetches another agent-memory piece',
+    encodePresentation(e1.chain, scoped),
+    P3,
+    labels('agent-memory', P3),
+    'served'
+  )
+  add(
+    'Scope request: B asks for a super-secret piece',
+    encodePresentation(e1.chain, scoped),
+    P1,
+    labels('super-secret', P1),
+    'piece',
+    /does not reach this piece/
+  )
+  add(
+    "Scope request: B's request for one chain, presented with B's other chain",
+    encodePresentation(e3.chain, scoped),
+    P3,
+    L3,
+    'request',
+    /not signed by the final bearer/
   )
 
   // Attacks on the chain

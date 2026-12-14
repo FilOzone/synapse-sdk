@@ -241,7 +241,7 @@ These are signed or hashed, so changing one changes every key.
 | --- | --- |
 | EIP-712 domain | `{ name: 'Filecoin Encryption', version: '2' }` |
 | EIP-712 group key type | `GroupKey{owner: address, groupKeyId: bytes16}` |
-| EIP-712 claim types | `ReadGrant`, `ReadRequest` (see [Claims on the wire](#claims-on-the-wire)) |
+| EIP-712 claim types | `ReadGrant`, `ReadRequest`, `ReadScopeRequest` (see [Claims on the wire](#claims-on-the-wire)) |
 | HKDF info, group key | `foc/acl/group-key/v2` |
 | HKDF info, a group's key | `foc/acl/group/v2` + group name |
 | HKDF info, piece key | `foc/acl/piece/v2` + salt |
@@ -567,8 +567,16 @@ Make a fresh header for each fetch: it expires after `expiresIn` seconds (defaul
 `MAX_REQUEST_LIFETIME` plus 60 seconds of clock skew, so 360). `signRequest` and `encodePresentation` are its parts, for a caller that
 needs them separately.
 
-Leave out `pieceCid` and the header serves any piece the chain reaches until it expires: one signature for a batch,
-such as an SP-to-SP pull of many pieces. Name the piece when the header goes somewhere you would not trust with the rest.
+#### Scope requests
+
+Leave out `pieceCid` and you get a scope request: one header that serves every piece the chain reaches until it
+expires, signed as a `ReadScopeRequest` bound to that chain. It saves a signature per piece where many pieces move at
+once, such as one provider copying a data set from another.
+
+It is also a bearer token for the chain's whole scope. Anyone who sees it, including the provider it is sent to, can
+read any piece the chain reaches until it expires, not only the pieces you meant. Use it sparingly: only where the
+recipient may read all of that scope anyway, with the narrowest chain that covers the job and a short `expiresIn`.
+Name the piece everywhere else.
 
 #### Holding multiple grants
 
@@ -657,9 +665,9 @@ link = {                                   ; every link after the root: no other
  ? 9 => bstr,                              ; pieceCid locator
 }
 request = {                                ; only these keys
- ? 0 => bstr .size (1..),                  ; pieceCid: the binary CID of the piece being fetched. Absent: any piece the chain reaches, signed as empty bytes
+ ? 0 => bstr .size (1..),                  ; pieceCid: the binary CID of the piece being fetched. Absent: a scope request
    1 => uint .le 9007199254740991,         ; expires, unix seconds
-   2 => signature,                         ; the final bearer's, over ReadRequest
+   2 => signature,                         ; the final bearer's, over ReadRequest, or ReadScopeRequest without key 0
 }
 
 node      = "groupKey" / tstr              ; or "group:" + canonical group path, or "piece:0x" + 32 lowercase hex digits
@@ -690,7 +698,9 @@ under a root that differs in any of them, and nobody below the owner can change 
 commitments or expiry. Links name their parent by its bearer's address, not by hash, so a parent
 can be re-issued without invalidating the links beneath it. The EIP-712 domain is
 `{ name: 'Filecoin Encryption', version: '2' }`; the types are exported as
-`READ_GRANT_TYPES` and `READ_REQUEST_TYPES`.
+`READ_GRANT_TYPES`, `READ_REQUEST_TYPES` and `READ_SCOPE_REQUEST_TYPES`. A `ReadScopeRequest` signs
+`{ chainId, grant, expires }`, where `grant` is the `ReadGrant` hash of the chain's final link, so it holds for that
+chain only.
 
 ## Reading a piece
 
@@ -804,8 +814,8 @@ a new dataset's metadata too.
 | `encodeDelivery(chain, grant)` / `decodeDelivery(bytes)` | A claim chain and its grant, as one blob for the new bearer |
 | `inspectDelivery(bearer, bytes, { now? })` | Verify a delivery's signatures, bearer, depth, non-piece narrowing and grant binding without unwrapping the key → `{ chain, owner, expired, uncheckedLinks }`; `owner` is a lookup hint (call `openDelivery(..., { piece })` for deferred chain/label checks and `keyResolver` for authenticated FEE decryption) |
 | `openDelivery(privateKey, bytes, { now?, piece? })` | Verify a delivery and unwrap its key, checked against the owner-signed commitment; opens an expired one, reporting `expired` |
-| `signRequest(signer, chain, { pieceCid?, expires, now? })` | A request for one piece, or without `pieceCid` any piece the chain reaches, by the final bearer; any provider holding it may serve it. Refuses an expired chain, or an `expires` more than `MAX_REQUEST_LIFETIME` ahead or already past |
-| `authorizationHeader(signer, chain, { pieceCid?, expiresIn?, now? })` | `FOC-Grant <base64url presentation>`, the `Authorization` header for gated requests: one piece, or without `pieceCid` any piece the chain reaches. Refuses as `signRequest` does |
+| `signRequest(signer, chain, { pieceCid?, expires, now? })` | A request for one piece, or without `pieceCid` a [scope request](#scope-requests), by the final bearer; any provider holding it may serve it. Refuses an expired chain, or an `expires` more than `MAX_REQUEST_LIFETIME` ahead or already past |
+| `authorizationHeader(signer, chain, { pieceCid?, expiresIn?, now? })` | `FOC-Grant <base64url presentation>`, the `Authorization` header for gated requests: one piece, or without `pieceCid` a [scope request](#scope-requests). Refuses as `signRequest` does |
 | `encodePresentation(chain, request)` / `decodePresentation(bytes)` | The `Authorization: FOC-Grant` payload |
 | `verifyChain(chain, { now?, piece? })` | Check a chain on its own: signatures, expiry, narrowing |
 | `verifyPresentation(bytes, { pieceCid, piece, chainId, now? })` | What a gating provider checks; the reference verifier |

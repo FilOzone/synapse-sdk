@@ -443,6 +443,20 @@ describe('claims', () => {
       assert.equal((await verifyPresentation(bytes, { pieceCid, piece: labels(), chainId, now })).bearer, a.address)
     }
     await assert.rejects(authorizationHeader(a, chain, { pieceCid: new Uint8Array(), now }), /non-empty bytes/)
+
+    // It holds for the grant it was signed for only, even under another grant with the same final bearer
+    const { chain: narrow } = await root('group:team', 0)
+    const scoped = await signRequest(a, narrow, { expires: now + 120, now })
+    await verifyPresentation(encodePresentation(narrow, scoped), {
+      pieceCid: PIECE,
+      piece: labels('team'),
+      chainId,
+      now,
+    })
+    await assert.rejects(
+      verifyPresentation(encodePresentation(chain, scoped), { pieceCid: PIECE, piece: labels('other'), chainId, now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'wrong-signer'
+    )
   })
 
   it('picks the narrowest live grant that reaches a piece or group', () => {

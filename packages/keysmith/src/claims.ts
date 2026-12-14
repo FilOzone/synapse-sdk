@@ -17,7 +17,17 @@
  *   - Final session key signs a request for a piece to prove it holds the key delegated to
  */
 import { decode, encode } from 'cborg'
-import { type Address, bytesToHex, getAddress, type Hex, hexToBytes, isAddress, recoverTypedDataAddress } from 'viem'
+import {
+  type Address,
+  bytesToHex,
+  getAddress,
+  type Hex,
+  hashTypedData,
+  hexToBytes,
+  isAddress,
+  recoverTypedDataAddress,
+  type TypedDataDefinition,
+} from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import {
   assertFormatVersion,
@@ -88,6 +98,40 @@ export const READ_REQUEST_TYPES = {
     { name: 'expires', type: 'uint64' },
   ],
 } as const
+/** A request for any piece a grant reaches. `grant` is the ReadGrant hash of the chain's final link. */
+export const READ_SCOPE_REQUEST_TYPES = {
+  ReadScopeRequest: [
+    { name: 'chainId', type: 'uint256' },
+    { name: 'grant', type: 'bytes32' },
+    { name: 'expires', type: 'uint64' },
+  ],
+} as const
+
+/** The typed data a request is signed as: a ReadRequest for one piece, or a ReadScopeRequest bound to `chain`. */
+function requestTypedData(chain: ClaimChain, pieceCid: Uint8Array | undefined, expires: number): TypedDataDefinition {
+  if (pieceCid !== undefined) {
+    return {
+      domain: DOMAIN,
+      types: READ_REQUEST_TYPES,
+      primaryType: 'ReadRequest',
+      message: { chainId: chain.chainId, pieceCid: bytesToHex(pieceCid), expires: BigInt(expires) },
+    } as const
+  }
+  const last = chain.links[chain.links.length - 1]
+  if (last === undefined) throw new KeysmithError('malformed', 'A chain has at least one link')
+  const grant = hashTypedData({
+    domain: DOMAIN,
+    types: READ_GRANT_TYPES,
+    primaryType: 'ReadGrant',
+    message: grantMessage(chain, last),
+  })
+  return {
+    domain: DOMAIN,
+    types: READ_SCOPE_REQUEST_TYPES,
+    primaryType: 'ReadScopeRequest',
+    message: { chainId: chain.chainId, grant, expires: BigInt(expires) },
+  } as const
+}
 
 /** One link: what its bearer may read, and how much further they may delegate. */
 export interface Claim {
@@ -117,7 +161,7 @@ export interface ClaimChain {
 
 /** A request, to whichever provider holds the piece, signed by the chain's final bearer. */
 export interface ReadRequest {
-  pieceCid?: Uint8Array // The piece asked for, as a binary CID. Omitted: any piece the chain reaches
+  pieceCid?: Uint8Array // The piece asked for, as a binary CID. Omitted: any piece this chain reaches (a ReadScopeRequest)
   expires: number // Unix seconds; at most MAX_REQUEST_LIFETIME ahead
   signature: Hex // The final bearer's EIP-712 ReadRequest signature
 }
@@ -481,18 +525,7 @@ export async function signRequest(
       { value: input.expires }
     )
   }
-  const signature = normalSignature(
-    await signer.signTypedData({
-      domain: DOMAIN,
-      types: READ_REQUEST_TYPES,
-      primaryType: 'ReadRequest',
-      message: {
-        chainId: chain.chainId,
-        pieceCid: bytesToHex(input.pieceCid ?? new Uint8Array()),
-        expires: BigInt(input.expires),
-      },
-    })
-  )
+  const signature = normalSignature(await signer.signTypedData(requestTypedData(chain, input.pieceCid, input.expires)))
   return { ...(input.pieceCid === undefined ? {} : { pieceCid: input.pieceCid }), expires: input.expires, signature }
 }
 
@@ -829,14 +862,7 @@ export async function verifyPresentation(
   let signer: Address
   try {
     signer = await recoverTypedDataAddress({
-      domain: DOMAIN,
-      types: READ_REQUEST_TYPES,
-      primaryType: 'ReadRequest',
-      message: {
-        chainId: chain.chainId,
-        pieceCid: bytesToHex(request.pieceCid ?? new Uint8Array()),
-        expires: BigInt(request.expires),
-      },
+      ...requestTypedData(chain, request.pieceCid, request.expires),
       signature: request.signature,
     })
   } catch (cause) {
