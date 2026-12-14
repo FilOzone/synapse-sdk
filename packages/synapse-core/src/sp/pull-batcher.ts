@@ -2,7 +2,7 @@ import { AbortError } from 'iso-web/http'
 import type { Account, Chain, Client, Transport } from 'viem'
 import { PullError } from '../errors/pull.ts'
 import type { PieceCID } from '../piece/piece-cid.ts'
-import { throwIfAborted } from '../utils/abort.ts'
+import { abortable, throwIfAborted } from '../utils/abort.ts'
 import type { Limit } from '../utils/concurrency.ts'
 import { SIZE_CONSTANTS } from '../utils/constants.ts'
 import type { MetadataObject } from '../utils/metadata.ts'
@@ -132,7 +132,8 @@ export function createPullBatcher(
       return
     }
     try {
-      const first = await source()
+      // A pull aborted meanwhile stops this wait, so its siblings are not held up.
+      const first = await abortable(source(), queued.input.signal)
       let used = false
       queued.piece = {
         ...queued.piece,

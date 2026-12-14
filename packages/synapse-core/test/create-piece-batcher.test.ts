@@ -1147,7 +1147,7 @@ describe('createPieceBatcher', () => {
       )
     })
 
-    it('should leave out a pull aborted while its source resolves', async () => {
+    it('should not wait for the source of a pull aborted while it resolves', async () => {
       const pullBodies: PullRequestCapture[] = []
       server.use(
         pullPiecesPerPieceHandler(
@@ -1165,9 +1165,10 @@ describe('createPieceBatcher', () => {
         batcher.pull({
           pieceCid: slow,
           signal: controller.signal,
-          sourceUrl: async () => {
-            controller.abort()
-            return pullSource(slow)
+          // Never settles: the batch must go out once this pull is aborted
+          sourceUrl: () => {
+            setTimeout(() => controller.abort(), 1)
+            return new Promise<string>(() => undefined)
           },
         }),
       ])
