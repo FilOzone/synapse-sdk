@@ -25,6 +25,13 @@ export * from './pdp-size.ts'
 export * from './piece-url.ts'
 export * from './rand.ts'
 export * from './schemas.ts'
-export * from './streams.ts'
+export {
+  isAsyncIterable,
+  isReadableStream,
+  isUint8Array,
+  readAllBytes,
+  readableStreamFromAsyncIterable,
+  supportsStreamingFetchBody,
+} from './streams.ts'
 export * from './viem.ts'
 export * from './wait-for-transaction-receipt.ts'
