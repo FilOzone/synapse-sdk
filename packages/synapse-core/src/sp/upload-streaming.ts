@@ -10,6 +10,7 @@ import {
 import * as Piece from '../piece/index.ts'
 import type { PieceCID } from '../piece/piece-cid.ts'
 import { RETRY_CONSTANTS, SIZE_CONSTANTS } from '../utils/constants.ts'
+import type { PieceRead } from '../utils/metadata.ts'
 import { serviceURLJoin } from '../utils/service-url.ts'
 import {
   isAsyncIterable,
@@ -47,6 +48,12 @@ export namespace uploadPieceStreaming {
     onProgress?: (bytesUploaded: number) => void
     /** The piece CID to upload. */
     pieceCid?: PieceCID
+    /**
+     * How the piece is read. A `restricted` piece is served only on `/download/{cid}`, to holders of a FOC grant. Curio
+     * refuses one that is not a CAR holding a Keysmith-labelled encryption envelope. Use the read mode of the data set
+     * it will be added to. Defaults to `public`.
+     */
+    read?: PieceRead
     /** The signal to abort the request. */
     signal?: AbortSignal
     /** The number of retries. Defaults to 2. */
@@ -259,8 +266,8 @@ export async function uploadPieceStreaming(
   const finalizeResponse = await request.post(serviceURLJoin(`pdp/piece/uploads/${uploadUuid}`, options.serviceURL), {
     json: {
       pieceCid: pieceCid.toString(),
-      // Curio places a public piece in open-pieces on arrival, so /public serves it before commit.
-      read: 'public',
+      // Curio serves a public piece on /public as soon as it arrives, before commit.
+      read: options.read ?? 'public',
     },
     timeout: RETRY_CONSTANTS.TIMEOUT,
     retry: {

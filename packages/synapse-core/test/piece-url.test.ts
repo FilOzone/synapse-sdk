@@ -76,6 +76,21 @@ describe('createPieceUrlPDP', () => {
   })
 })
 
+describe('restricted pieces', () => {
+  const cid = 'bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy'
+
+  it('builds /download URLs for restricted pieces and /public otherwise', () => {
+    assert.strictEqual(
+      createPieceUrlPDP({ cid, serviceURL: 'https://sp.example.com', read: 'restricted' }),
+      `https://sp.example.com/download/${cid}`
+    )
+    assert.strictEqual(
+      createPieceUrlPDP({ cid, serviceURL: 'https://sp.example.com', read: 'public' }),
+      `https://sp.example.com/public/${cid}`
+    )
+  })
+})
+
 describe('createPieceUrlFilBeam', () => {
   it('should create a retrieval URL using the configured domain and normalize the address hostname', () => {
     const cid = 'bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy'
