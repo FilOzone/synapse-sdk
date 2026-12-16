@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.13.4](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.3...synapse-core-v0.13.4) (2026-12-16)
+
+
+### Bug Fixes
+
+* **synapse-core:** lower MIN_UPLOAD_SIZE from 127 to 1 byte ([393a2b1](https://github.com/FilOzone/synapse-sdk/commit/393a2b12a0535a009621dfce9967f36abbae5a36)), refs [#1151](https://github.com/FilOzone/synapse-sdk/issues/1151)
+* **synapse-core:** validate known upload size before creating session ([df6ad36](https://github.com/FilOzone/synapse-sdk/commit/df6ad36f9fd0f52fc4d7f6603ba93d706c8051b2))
+
 ## [0.13.3](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.2...synapse-core-v0.13.3) (2026-12-16)
 
 
