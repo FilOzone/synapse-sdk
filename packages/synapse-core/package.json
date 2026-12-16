@@ -1,6 +1,6 @@
 {
   "name": "@filoz/synapse-core",
-  "version": "0.11.1",
+  "version": "0.13.2",
   "description": "JavaScript Standard Library for Filecoin Onchain Cloud",
   "repository": {
     "type": "git",
@@ -187,10 +187,11 @@
     "@hugomrdias/commp-wasm": "0.1.5",
     "dnum": "2.18.1",
     "iso-web": "catalog:",
-    "multiformats": "14.0.5",
+    "multiformats": "^14.0.8",
     "ox": "catalog:",
     "p-locate": "7.0.0",
-    "p-some": "7.0.0",
+    "p-some": "8.0.0",
+    "type-fest": "^6.0.3",
     "zod": "catalog:"
   },
   "devDependencies": {
@@ -206,7 +207,6 @@
     "mocha": "catalog:",
     "msw": "catalog:",
     "playwright-test": "^15.0.1",
-    "type-fest": "^5.10.0",
     "typescript": "catalog:",
     "viem": "catalog:"
   },

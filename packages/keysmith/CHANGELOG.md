@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.0](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.2.1...keysmith-v0.3.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **keysmith:** group names outside the new charset or limits, including non-ASCII and uppercase names, are refused on write and on read.
+
+### Features
+
+* **keysmith:** restrict group names to lowercase ASCII and cap path length ([#1204](https://github.com/FilOzone/synapse-sdk/issues/1204)) ([537da34](https://github.com/FilOzone/synapse-sdk/commit/537da349f052deb54e3406ee1f47b2c43cb86e91))
+
+## [0.2.1](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.2.0...keysmith-v0.2.1) (2026-12-01)
+
+
+### Features
+
+* **keysmith:** add stable error codes, inspectDelivery, and harden key handling ([#1188](https://github.com/FilOzone/synapse-sdk/issues/1188)) ([366637e](https://github.com/FilOzone/synapse-sdk/commit/366637e758430ae2869ac69c01a9833e68b43ed9))
+
+
+### Chores
+
+* **deps:** bump minor and patch dependencies ([#1155](https://github.com/FilOzone/synapse-sdk/issues/1155)) ([63f145e](https://github.com/FilOzone/synapse-sdk/commit/63f145ea9bbb316093bc7fed6669de9f9bc64bc9))
+* **deps:** bump p-some to 8 and cborg to 7 ([#1164](https://github.com/FilOzone/synapse-sdk/issues/1164)) ([7da7c53](https://github.com/FilOzone/synapse-sdk/commit/7da7c53b75f579154cea728f14809393449d5909))
+
 ## [0.2.0](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.1.0...keysmith-v0.2.0) (2026-11-19)
 
 

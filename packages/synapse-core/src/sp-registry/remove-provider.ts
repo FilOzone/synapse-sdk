@@ -6,6 +6,7 @@ import type {
   Client,
   ContractFunctionParameters,
   Hash,
+  Hex,
   Log,
   SimulateContractErrorType,
   Transport,
@@ -17,11 +18,20 @@ import { simulateContract, writeContract } from 'viem/actions'
 import type { serviceProviderRegistry as serviceProviderRegistryAbi } from '../abis/index.ts'
 import * as Abis from '../abis/index.ts'
 import { asChain } from '../chains.ts'
+import { ValidationError } from '../errors/base.ts'
 import type { ActionCallChain, ActionSyncCallback, ActionSyncOutput } from '../types.ts'
 import { waitForTransactionReceipt } from '../utils/wait-for-transaction-receipt.ts'
 
 export namespace removeProvider {
   export type OptionsType = {
+    /** Provider ID for a direct payee call on an upgraded registry. Omit to use the no-argument call. */
+    providerId?: bigint
+    /**
+     * Optional EIP-712 `RemoveProvider(uint256 providerId,uint256 nonce)` signature from the payee, used only
+     * with `providerId`. The payee must still send the transaction; the signature only adds a second check.
+     * Defaults to `0x` (no signature).
+     */
+    signature?: Hex
     /** Service provider registry contract address. If not provided, the default is the registry contract address for the chain. */
     contractAddress?: Address
   }
@@ -34,8 +44,11 @@ export namespace removeProvider {
 /**
  * Remove a service provider from the Service Provider Registry
  *
- * Removes the calling provider from the registry. Only the provider themselves
- * can remove their own registration.
+ * When `providerId` is supplied, the provider's payee must send the transaction
+ * and the registry must support removal by ID. A `signature` does not let
+ * anyone else send it: the registry still requires the payee as sender. Omit
+ * `providerId` to use the no-argument call. On upgraded registries, that call
+ * requires the signer to be both the registered provider and its payee.
  *
  * @param client - The viem client with account to use for the transaction.
  * @param options - {@link removeProvider.OptionsType}
@@ -70,6 +83,8 @@ export async function removeProvider(
     removeProviderCall({
       chain: client.chain,
       contractAddress: options.contractAddress,
+      providerId: options.providerId,
+      signature: options.signature,
     })
   )
 
@@ -90,8 +105,8 @@ export namespace removeProviderSync {
 /**
  * Remove a service provider and wait for confirmation
  *
- * Removes the calling provider from the registry and waits for the transaction
- * to be confirmed. Returns the receipt with the event.
+ * Like {@link removeProvider}, but waits for confirmation and returns the
+ * receipt with the event.
  *
  * @param client - The viem client with account to use for the transaction.
  * @param options - {@link removeProviderSync.OptionsType}
@@ -137,7 +152,7 @@ export async function removeProviderSync(
 
 export namespace removeProviderCall {
   export type OptionsType = Simplify<removeProvider.OptionsType & ActionCallChain>
-  export type ErrorType = asChain.ErrorType
+  export type ErrorType = asChain.ErrorType | ValidationError
   export type OutputType = ContractFunctionParameters<typeof serviceProviderRegistryAbi, 'nonpayable', 'removeProvider'>
 }
 
@@ -175,11 +190,14 @@ export namespace removeProviderCall {
  */
 export function removeProviderCall(options: removeProviderCall.OptionsType) {
   const chain = asChain(options.chain)
+  if (options.providerId === undefined && options.signature !== undefined) {
+    throw new ValidationError('A removal signature requires providerId')
+  }
   return {
     abi: chain.contracts.serviceProviderRegistry.abi,
     address: options.contractAddress ?? chain.contracts.serviceProviderRegistry.address,
     functionName: 'removeProvider',
-    args: [],
+    args: options.providerId === undefined ? [] : [options.providerId, options.signature ?? '0x'],
   } satisfies removeProviderCall.OutputType
 }
 

@@ -131,7 +131,7 @@ describe('key resolver flow (tag 16, through the public API)', () => {
             const callsAfterParse = calls.length
             assert.ok(info.appMetadata !== undefined)
 
-            const key = await lib.resolver(info)
+            const key = await lib.resolver(info, new AbortController().signal)
             const result = await fee.decryptRange(source, key, range, { params: info.params })
             const bytes = concatBytes(...(await readAllChunks(result.stream)))
 

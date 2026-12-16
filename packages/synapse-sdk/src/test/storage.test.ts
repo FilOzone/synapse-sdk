@@ -1393,7 +1393,7 @@ describe('StorageService', () => {
       const commit = await service.prepareCommit([{ pieceCid, pieceMetadata: { name: 'a' } }])
 
       assert.equal(commit.kind, 'createDataSetAndAddPieces')
-      assert.equal(commit.kind === 'createDataSetAndAddPieces' && commit.payee, service.serviceProvider)
+      assert.equal(commit.kind === 'createDataSetAndAddPieces' && commit.payee, service.provider.payee)
       assert.deepEqual(commit.pieces, [{ pieceCid: pieceCid.toString(), metadata: { name: 'a' } }])
       assert.deepEqual(JSON.parse(JSON.stringify(commit)), commit)
       assert.equal(await service.presignForCommit([{ pieceCid }]).then((hex) => hex.startsWith('0x')), true)

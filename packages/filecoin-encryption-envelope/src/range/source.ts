@@ -12,6 +12,7 @@ import type { DecodedEnvelope } from '../cose/decode.ts'
 import { createEnvelopeScanner } from '../cose/envelope-scanner.ts'
 import { describeCborType } from '../cose/headers.ts'
 import { InvalidSourceLengthError, MalformedEnvelopeError } from '../errors.ts'
+import { raceAbort } from '../internal/abort.ts'
 import { assertArrayBufferBacked } from '../internal/keys.ts'
 
 /** One immutable encoded FEE object, readable by byte range. */
@@ -23,8 +24,17 @@ export interface RandomAccessSource {
    * stream must produce exactly `length` bytes and then close; a short or long
    * response is rejected rather than reinterpreted, and a stream error
    * propagates unchanged.
+   *
+   * During envelope setup (`parse`, `decryptRange`, `decryptRangeWith`), the
+   * caller's `options.signal` is passed as the third argument when provided.
+   * For ciphertext spans opened by `RangeResult.stream`, the stream always
+   * passes its own stream-scoped `AbortSignal`, which mirrors `options.signal`
+   * when supplied and also aborts if the range stream is cancelled or fails.
+   * Adapters that ignore the third argument remain supported: range operations
+   * still reject promptly with `signal.reason` and cancel any active or
+   * late-arriving stream.
    */
-  openRange(offset: number, length: number): Promise<ReadableStream<Uint8Array>>
+  openRange(offset: number, length: number, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>>
 }
 
 function assertValidSourceSize(size: unknown): asserts size is number {
@@ -51,7 +61,10 @@ export function toRandomAccessSource(input: unknown): RandomAccessSource {
     const bytes = input
     return {
       size: bytes.length,
-      openRange(offset, length) {
+      openRange(offset, length, signal) {
+        if (signal?.aborted) {
+          return Promise.reject(signal.reason)
+        }
         return Promise.resolve(
           new ReadableStream<Uint8Array>({
             start(controller) {
@@ -82,7 +95,10 @@ export function toRandomAccessSource(input: unknown): RandomAccessSource {
   const boundOpenRange = openRange as RandomAccessSource['openRange']
   return {
     size,
-    openRange: (offset, length) => boundOpenRange.call(input, offset, length),
+    openRange: (offset, length, signal) =>
+      signal === undefined
+        ? boundOpenRange.call(input, offset, length)
+        : boundOpenRange.call(input, offset, length, signal),
   }
 }
 
@@ -124,36 +140,64 @@ export interface ExactRangeReader {
  * from the stream it returns, propagates unchanged -- those are the source's
  * own transport errors, not this reader's to interpret.
  */
-export function openExactRange(source: RandomAccessSource, offset: number, length: number): ExactRangeReader {
+export function openExactRange(
+  source: RandomAccessSource,
+  offset: number,
+  length: number,
+  signal?: AbortSignal,
+  cancelOnError = true
+): ExactRangeReader {
   let readerPromise: Promise<ReadableStreamDefaultReader<Uint8Array>> | undefined
-  let opened = false
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  let cancelPromise: Promise<void> | undefined
   let received = 0
   let finished = false
 
   function getReader(): Promise<ReadableStreamDefaultReader<Uint8Array>> {
     if (readerPromise === undefined) {
       readerPromise = (async () => {
-        const stream = await source.openRange(offset, length)
+        const stream =
+          signal === undefined ? await source.openRange(offset, length) : await source.openRange(offset, length, signal)
+        if (signal?.aborted) {
+          if (stream instanceof ReadableStream) {
+            void stream.cancel(signal.reason).catch(() => undefined)
+          }
+          throw signal.reason
+        }
         if (!(stream instanceof ReadableStream)) {
           throw new MalformedEnvelopeError(
             `Invalid range source: openRange(${offset}, ${length}) must resolve to a ReadableStream, got ${describeCborType(stream)}.`
           )
         }
-        opened = true
-        return stream.getReader()
+        const reader = stream.getReader()
+        activeReader = reader
+        return reader
       })()
     }
     return readerPromise
   }
 
   async function read(): Promise<Uint8Array<ArrayBuffer> | undefined> {
+    signal?.throwIfAborted()
     if (finished) return undefined
-    const reader = await getReader()
     try {
-      return await readValidated(reader)
+      const reader = await raceAbort(getReader(), signal, (reason) => {
+        void cancel(reason)
+      })
+      signal?.throwIfAborted()
+      return await raceAbort(readValidated(reader), signal, (reason) => {
+        void cancel(reason)
+      })
     } catch (cause) {
-      // Release the source (e.g. an HTTP body) instead of leaving it open.
-      await reader.cancel(cause).catch(() => undefined)
+      if (signal?.aborted) {
+        void cancel(signal.reason)
+        throw signal.reason
+      }
+      if (cancelOnError) {
+        // Release the source (e.g. an HTTP body) without blocking error
+        // reporting if the source's cancel() hangs.
+        void cancel(cause)
+      }
       throw cause
     }
   }
@@ -196,14 +240,21 @@ export function openExactRange(source: RandomAccessSource, offset: number, lengt
 
   function cancel(reason?: unknown): Promise<void> {
     if (readerPromise === undefined) return Promise.resolve()
+    if (cancelPromise !== undefined) {
+      return activeReader === undefined ? Promise.resolve() : cancelPromise
+    }
+    if (activeReader !== undefined) {
+      cancelPromise = activeReader.cancel(reason).catch(() => undefined)
+      return cancelPromise
+    }
     // Nothing useful to report if the source fails to cancel.
-    const cancelled = readerPromise.then(
+    cancelPromise = readerPromise.then(
       (reader) => reader.cancel(reason).catch(() => undefined),
       () => undefined
     )
-    // A pending openRange has no abort signal: don't let a hung open hang
-    // cancellation. Its stream is still cancelled whenever it arrives.
-    return opened ? cancelled : Promise.resolve()
+    // Don't let a hung openRange hang cancellation; its stream is still
+    // cancelled whenever it arrives.
+    return Promise.resolve()
   }
 
   return { read, cancel }
@@ -220,25 +271,32 @@ export function openExactRange(source: RandomAccessSource, offset: number, lengt
  * span of the wrong length (`InvalidSourceLengthError`), fails immediately --
  * no further span is opened after one.
  */
-export async function readEnvelope(source: RandomAccessSource): Promise<DecodedEnvelope> {
+export async function readEnvelope(source: RandomAccessSource, signal?: AbortSignal): Promise<DecodedEnvelope> {
+  signal?.throwIfAborted()
   const scanner = createEnvelopeScanner()
   let offset = 0
   let length = Math.min(4096, source.size, MAX_ENVELOPE_SIZE)
 
   while (offset < source.size) {
-    const range = openExactRange(source, offset, length)
+    const range = openExactRange(source, offset, length, signal)
     for (;;) {
       const block = await range.read()
+      if (signal?.aborted) {
+        void range.cancel(signal.reason)
+        throw signal.reason
+      }
       if (block === undefined) break
       let result: ReturnType<typeof scanner.push>
       try {
         result = scanner.push(block)
       } catch (cause) {
-        await range.cancel(cause)
+        void range.cancel(cause)
         throw cause
       }
       if (result !== undefined) {
-        await range.cancel()
+        // Release the remaining probe span without blocking on a hung source cancel().
+        void range.cancel()
+        signal?.throwIfAborted()
         return result.decoded
       }
     }

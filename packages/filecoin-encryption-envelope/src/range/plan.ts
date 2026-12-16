@@ -20,10 +20,16 @@
  *   It carries no `length`. An overlong suffix clamps to the whole object
  *   rather than failing.
  */
-import { chunkLayout } from '../chunk-layout.ts'
-import { TAG_SIZE } from '../constants.ts'
+import { chunkLayout, ciphertextLengthForPlaintext } from '../chunk-layout.ts'
+import { MAX_ENCODED_OBJECT_SIZE, TAG_SIZE } from '../constants.ts'
 import { describeCborType } from '../cose/headers.ts'
-import { InvalidCiphertextLengthError, InvalidRangeError, InvalidSourceLengthError } from '../errors.ts'
+import {
+  ExcessCiphertextError,
+  InvalidCiphertextLengthError,
+  InvalidRangeError,
+  InvalidSourceLengthError,
+  TruncatedCiphertextError,
+} from '../errors.ts'
 
 /** A byte range over an object's plaintext, HTTP `Range`-header style. */
 export interface ByteRange {
@@ -102,12 +108,31 @@ export function planRange(layoutInput: ChunkedRangeLayoutInput, range: unknown):
     )
   }
 
-  const layout = chunkLayout(sourceSize - headerLength, chunkSize)
-  if (declaredPlaintextLength !== undefined && layout.plaintextLength !== declaredPlaintextLength) {
-    throw new InvalidCiphertextLengthError(
-      `Invalid encoded object: the ciphertext implies a plaintext of ${layout.plaintextLength} bytes, but the declared plaintext_length is ${declaredPlaintextLength}.`
-    )
+  const ciphertextLength = sourceSize - headerLength
+  if (declaredPlaintextLength !== undefined) {
+    const expectedCiphertextLength = ciphertextLengthForPlaintext(declaredPlaintextLength, chunkSize)
+    const expectedTotal = headerLength + expectedCiphertextLength
+    if (expectedTotal > MAX_ENCODED_OBJECT_SIZE) {
+      throw new InvalidCiphertextLengthError(
+        `Invalid encoded object: the declared plaintext_length implies ${expectedTotal} bytes, exceeding the ${MAX_ENCODED_OBJECT_SIZE}-byte limit.`
+      )
+    }
+    // Compare against the declared ciphertext length before `chunkLayout` so a
+    // short or overlong source size that lands on an impossible chunk shape
+    // still reports `TruncatedCiphertextError` or `ExcessCiphertextError`.
+    if (ciphertextLength < expectedCiphertextLength) {
+      throw new TruncatedCiphertextError(
+        `Invalid encoded object: the source reports ${ciphertextLength} ciphertext bytes, but the declared plaintext_length (${declaredPlaintextLength}) implies ${expectedCiphertextLength} bytes.`
+      )
+    }
+    if (ciphertextLength > expectedCiphertextLength) {
+      throw new ExcessCiphertextError(
+        `Invalid encoded object: the source reports ${ciphertextLength} ciphertext bytes, but the declared plaintext_length (${declaredPlaintextLength}) implies ${expectedCiphertextLength} bytes.`
+      )
+    }
   }
+
+  const layout = chunkLayout(ciphertextLength, chunkSize)
   const total = layout.plaintextLength
 
   // One snapshot: a getter must not answer differently after validation.

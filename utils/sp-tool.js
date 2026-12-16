@@ -6,7 +6,7 @@
  * deregister) require it.
  */
 
-import { createClient, formatUnits, hexToString, http } from 'viem'
+import { BaseError, createClient, formatUnits, hexToString, http, isAddressEqual, maxUint256 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { waitForTransactionReceipt } from 'viem/actions'
 import { calibration, mainnet } from '../packages/synapse-core/src/chains.ts'
@@ -18,6 +18,8 @@ import {
   getPDPProviders,
   getPDPProvidersByIds,
   getProviderIdByAddress,
+  getProviderWithProduct,
+  PRODUCTS,
 } from '../packages/synapse-core/src/sp-registry/index.ts'
 import { getApprovedProviderIds } from '../packages/synapse-core/src/warm-storage/index.ts'
 import { SPRegistryService } from '../packages/synapse-sdk/src/sp-registry/index.ts'
@@ -215,6 +217,7 @@ function normalizeCapabilities(option) {
 }
 
 function parseCapabilityFlags(option) {
+  /** @type {Record<string, string>} */
   const out = {}
   for (const cap of normalizeCapabilities(option)) {
     const idx = cap.indexOf('=')
@@ -228,6 +231,7 @@ function parseCapabilityFlags(option) {
   return out
 }
 
+/** @returns {never} */
 function die(msg) {
   console.error(`Error: ${msg}`)
   process.exit(1)
@@ -384,7 +388,7 @@ async function handleRegister(client, account, options) {
     const event = extractRegisterProviderEvent(receipt.logs)
     console.log(`\nProvider registered with ID: ${event.args.providerId}`)
   } catch (err) {
-    console.warn(`(Could not parse ProviderRegistered event: ${err.message})`)
+    console.warn(`(Could not parse ProviderRegistered event: ${err instanceof Error ? err.message : String(err)})`)
   }
 }
 
@@ -456,22 +460,57 @@ async function handleUpdate(client, account, options) {
   console.log(`\nProvider #${existing.id} updated.`)
 }
 
-async function handleDeregister(client, account) {
+async function handleDeregister(client, account, options) {
   const registry = new SPRegistryService({ client })
 
-  const existingId = await getProviderIdByAddress(client, { providerAddress: account.address })
-  const existing = existingId === null ? null : await getPDPProvider(client, { providerId: existingId })
-  if (!existing) {
-    die(`Signer ${account.address} is not a registered provider; nothing to deregister.`)
+  let providerId
+  if (options.id !== undefined) {
+    if (typeof options.id !== 'string' || !/^\d+$/.test(options.id)) {
+      die('--id must be a positive decimal provider ID.')
+    }
+    providerId = BigInt(options.id)
+    if (providerId === 0n || providerId > maxUint256) die('--id is outside the valid provider ID range.')
   }
 
-  console.log(`\nDeregistering provider #${existing.id} (${existing.name})...`)
-  const hash = await registry.removeProvider()
+  const targetId = providerId ?? (await getProviderIdByAddress(client, { providerAddress: account.address }))
+  if (targetId === null) {
+    die(`Signer ${account.address} is not a registered provider. If signing as the payee, pass --id <n>.`)
+  }
+
+  const provider = await getProviderWithProduct(client, { providerId: targetId, productType: PRODUCTS.PDP })
+  if (!provider?.providerInfo.isActive) {
+    die(`Provider #${targetId} does not exist or is already deregistered.`)
+  }
+  const { name, serviceProvider, payee } = provider.providerInfo
+  const signerIsPayee = isAddressEqual(account.address, payee)
+
+  if (providerId !== undefined && !signerIsPayee) {
+    die(`Signer ${account.address} is not the payee of provider #${targetId}. Sign with the payee wallet ${payee}.`)
+  }
+
+  console.log(`\nDeregistering provider #${targetId} "${name}"`)
+  console.log(`  Service provider: ${serviceProvider}`)
+  console.log(`  Payee:            ${payee}`)
+
+  let hash
+  try {
+    hash = await registry.removeProvider({ providerId })
+  } catch (error) {
+    if (providerId === undefined && !signerIsPayee) {
+      const message =
+        error instanceof BaseError ? error.shortMessage : error instanceof Error ? error.message : String(error)
+      die(
+        `Removal reverted. Upgraded registries require the payee to deregister: ` +
+          `rerun with --id ${targetId} using the payee wallet ${payee}.\n${message}`
+      )
+    }
+    throw error
+  }
   console.log(`Transaction sent: ${hash}`)
 
   const receipt = await waitForTransactionReceipt(client, { hash })
   console.log(`Confirmed in block ${receipt.blockNumber}`)
-  console.log(`\nProvider #${existing.id} deregistered.`)
+  console.log(`\nProvider #${targetId} deregistered.`)
 }
 
 async function main() {
@@ -509,7 +548,7 @@ async function main() {
     case 'update':
       return handleUpdate(client, account, options)
     case 'deregister':
-      return handleDeregister(client, account)
+      return handleDeregister(client, account, options)
     case 'info':
       return handleInfo(client, options)
     case 'list':
@@ -542,7 +581,8 @@ Write commands (require --key):
                            --price-per-day | --price-per-month, --min-piece-size,
                            --max-piece-size, --ipni-piece, --ipni-ipfs,
                            --min-proving-period, --payment-token, --capability
-  deregister       Deregister signer's provider
+  deregister       Deregister signer's provider, or use --id with the payee wallet
+                   (removal by ID requires an upgraded registry)
 
 Network:
   --network <n>    'mainnet' | 'calibration' (default) | 'devnet'
@@ -554,7 +594,7 @@ Authentication:
   --key <0x...>    Private key for signing (or PRIVATE_KEY env)
 
 Identification:
-  --id <n>         Provider ID (info / update sanity check)
+  --id <n>         Provider ID (info / update sanity check / deregister as payee)
   --address <0x>   Provider address (info)
 
 Provider info:

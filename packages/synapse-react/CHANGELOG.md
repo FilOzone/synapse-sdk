@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.7.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.7.0...synapse-react-v0.7.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **react:** include type-fest for published declarations ([562c82f](https://github.com/FilOzone/synapse-sdk/commit/562c82f9e1d17deaf33af9ccf7c357d26bdc69ba))
+
+
+### Chores
+
+* **react:** bump type-fest to ^6.0.3 ([21fcfc2](https://github.com/FilOzone/synapse-sdk/commit/21fcfc2044ce878cb25f3222de9cefb09c418943))
+
+## [0.7.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.3...synapse-react-v0.7.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **react:** remove filsnap ([#1210](https://github.com/FilOzone/synapse-sdk/issues/1210))
+
+### Features
+
+* **react:** remove filsnap ([#1210](https://github.com/FilOzone/synapse-sdk/issues/1210)) ([b720c89](https://github.com/FilOzone/synapse-sdk/commit/b720c890bac34233efcc4db3f25a6d3c403af270))
+
+## [0.6.3](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.2...synapse-react-v0.6.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **react:** pick up @filoz/synapse-core ^0.13.0 and @filoz/synapse-sdk ^3.2.0 ([#1208](https://github.com/FilOzone/synapse-sdk/issues/1208)) ([2499e5f](https://github.com/FilOzone/synapse-sdk/commit/2499e5f924a4f854771341c1a3a62f926c2bf382))
+
+## [0.6.2](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.1...synapse-react-v0.6.2) (2026-12-01)
+
+
+### Chores
+
+* **deps:** bump minor and patch dependencies ([#1155](https://github.com/FilOzone/synapse-sdk/issues/1155)) ([63f145e](https://github.com/FilOzone/synapse-sdk/commit/63f145ea9bbb316093bc7fed6669de9f9bc64bc9))
+
 ## [0.6.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-react-v0.6.0...synapse-react-v0.6.1) (2026-11-18)
 
 

@@ -2,6 +2,7 @@ import assert from 'assert'
 import { type Hex, hashTypedData, hexToBytes, recoverTypedDataAddress } from 'viem'
 import { type PieceLabels, READ_GRANT_TYPES, READ_REQUEST_TYPES, verifyPresentation } from '../src/claims.ts'
 import { DOMAIN } from '../src/derive.ts'
+import { KeysmithError } from '../src/errors.ts'
 import vectors from './claims-vectors.json' with { type: 'json' }
 
 // Pins what a gating provider must serve or refuse, byte for byte, so other
@@ -46,7 +47,11 @@ describe('claim chain vectors', () => {
         assert.equal(claim.node, c.expect.node)
         assert.equal(claim.bearer, c.expect.bearer)
       } else {
-        await assert.rejects(outcome, (err: Error) => err.message === c.expect.reason)
+        await assert.rejects(
+          outcome,
+          (err: unknown) =>
+            err instanceof KeysmithError && err.code === c.expect.code && err.message === c.expect.reason
+        )
       }
     })
   }

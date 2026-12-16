@@ -110,10 +110,15 @@ export async function aesKwWrap(cekKey: CryptoKey, kekKey: CryptoKey): Promise<U
  * Returns `undefined` when RFC 3394's integrity check fails during unwrap
  * (wrong KEK or corrupted wrapped bytes) instead of throwing, so a caller can
  * try the next recipient.
+ *
+ * When `signal` is provided, checks cancellation before exporting raw key
+ * bytes and zeroes the freshly exported buffer if `signal` aborts while
+ * export is in flight.
  */
 export async function aesKwUnwrap(
   wrappedCek: Uint8Array<ArrayBuffer>,
-  kekKey: CryptoKey
+  kekKey: CryptoKey,
+  signal?: AbortSignal
 ): Promise<Uint8Array | undefined> {
   let cekKey: CryptoKey
   try {
@@ -127,9 +132,21 @@ export async function aesKwUnwrap(
     throw new CryptoOperationError('AES-256 key unwrap failed before integrity could be checked.', { cause })
   }
 
+  signal?.throwIfAborted()
+
+  let raw: Uint8Array
   try {
-    return new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', cekKey))
+    raw = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', cekKey))
   } catch (cause) {
+    if (signal?.aborted) {
+      throw signal.reason
+    }
     throw new CryptoOperationError('Could not export the unwrapped CEK.', { cause })
   }
+
+  if (signal?.aborted) {
+    raw.fill(0)
+    throw signal.reason
+  }
+  return raw
 }

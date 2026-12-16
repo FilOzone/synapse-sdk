@@ -37,6 +37,7 @@ import {
   pieceMetadata,
   readPieceMetadata,
 } from '../src/derive.ts'
+import { KeysmithError, type KeysmithErrorCode } from '../src/errors.ts'
 import type { GroupKeyRef } from '../src/types.ts'
 import { decodeGrant, encodeGrant, publicKeyOf, wrapTo } from '../src/wrap.ts'
 
@@ -250,6 +251,8 @@ const P3 = {
 type Piece = typeof P1 | typeof P2 | typeof P3
 const FORMAT1 = /keysmith 0\.1\.0 \(format 1\) data is not supported/
 type Step = 'decode' | 'root' | 'link' | 'request' | 'piece'
+
+const BAD_GROUP_NAME = /A group name is 1 to 32 of a-z, 0-9/
 type Who = keyof typeof WHO
 type Parts = { version: number; links: Map<number | string, unknown>[]; request: Map<number, unknown> }
 
@@ -461,7 +464,7 @@ async function claimVectors() {
     P2,
     L2,
     'link',
-    /widens group:admin to groupKey/
+    /widens link 1's node/
   )
   const forgedLink = await signed(
     WHO.C,
@@ -513,7 +516,20 @@ async function claimVectors() {
     const signer = i === 0 ? WHO.owner : WHO[ring[i - 1] as Who]
     nine.links.push(await signed(signer, nine, link('groupKey', bearer, ring.length - 1 - i, groupKey)))
   }
-  add('Too long: a chain of nine links', await present(nine, 'A', P1), P1, L1, 'decode', /array of 1 to 8 links/)
+  // Build the 9-link negative fixture via raw CBOR since encodePresentation rejects chains > 8 links.
+  const eightParts = parts(await present({ ...nine, links: nine.links.slice(0, 8) }, 'A', P1))
+  const ninth = nine.links[8] as Claim
+  eightParts.links.push(
+    new Map<number | string, unknown>([
+      [0, 2],
+      [1, ninth.node],
+      [4, hexToBytes(ninth.bearer)],
+      [5, ninth.maxDepth],
+      [7, hexToBytes(ninth.keyCommitment)],
+      [8, hexToBytes(ninth.signature)],
+    ])
+  )
+  add('Too long: a chain of nine links', cbor(eightParts), P1, L1, 'decode', /array of 1 to 8 links/)
 
   // Example 3, one piece
   add('Example 3: B fetches the one piece it was given', e3Bytes, P3, L3, 'served')
@@ -554,7 +570,7 @@ async function claimVectors() {
     P3,
     L3,
     'link',
-    /widens group:agent-memory to piece/
+    /widens link 0's node/
   )
 
   // Attacks on the root: A re-signs it, so the signature is well formed but not the owner's
@@ -660,17 +676,17 @@ async function claimVectors() {
   refuse(
     'A request with an unknown field 3',
     withParts((p) => p.request.set(3, 0)),
-    /request has an unknown field 3/
+    /request has an unknown field/
   )
   refuse(
     'A link with an unknown field 12',
     withParts((p) => p.links[1]?.set(12, 0)),
-    /Link 1 has an unknown field 12/
+    /Link 1 has an unknown field/
   )
   refuse(
     'A link with a text key',
     withParts((p) => p.links[1]?.set('x', 0)),
-    /Link 1 has an unknown field x/
+    /Link 1 has an unknown field/
   )
   refuse(
     'A later link repeating the root-only field 2 (owner)',
@@ -686,7 +702,7 @@ async function claimVectors() {
   refuse(
     'Format version 3',
     withParts((p) => (p.version = 3)),
-    /Unsupported presentation version: 3/
+    /Unsupported presentation version/
   )
   refuse(
     'A link with v = 1 (keysmith 0.1.0)',
@@ -696,7 +712,7 @@ async function claimVectors() {
   refuse(
     'A link with v = 3',
     withParts((p) => p.links[0]?.set(0, 3)),
-    /Unsupported claim link 0 version: 3/
+    /Unsupported claim link 0 version/
   )
   refuse(
     'chainId of 2^53, beyond the integer range',
@@ -711,7 +727,12 @@ async function claimVectors() {
   refuse(
     'A node that is not canonical ("group:agent-memory/")',
     withParts((p) => p.links[1]?.set(1, 'group:agent-memory/')),
-    /A group name must be non-empty/
+    BAD_GROUP_NAME
+  )
+  refuse(
+    'A node with an uppercase group ("group:Agent-Memory")',
+    withParts((p) => p.links[1]?.set(1, 'group:Agent-Memory')),
+    BAD_GROUP_NAME
   )
   add(
     'A piece node with a 1-byte salt',
@@ -766,12 +787,48 @@ async function claimVectors() {
     { ...L1, 'foc/own': WHO.owner.address },
     'served'
   )
+  // Group names are 1 to 32 of a-z, 0-9, ".", "_" and "-"; a path is at most 8 names and 128 bytes
+  const badGroup = (name: string, group: string, reason: RegExp) =>
+    add(name, e1Bytes, P1, { ...L1, 'foc/group': group }, 'piece', reason)
+  badGroup('Labels: foc/group decomposed (é as e + U+0301) is refused', 'agent-memory/cafe\u0301', BAD_GROUP_NAME)
+  badGroup('Labels: foc/group with a non-ASCII name is refused', 'agent-memory/caf\u00e9', BAD_GROUP_NAME)
+  badGroup('Labels: foc/group in uppercase is refused', 'Agent-Memory', BAD_GROUP_NAME)
+  badGroup('Labels: foc/group with a zero-width space is refused', 'agent-memory\u200b', BAD_GROUP_NAME)
+  badGroup('Labels: foc/group with a 33-character name is refused', `agent-memory/${'a'.repeat(33)}`, BAD_GROUP_NAME)
+  const nineNames = ['agent-memory', ...'abcdefgh'].join('/')
+  badGroup('Labels: foc/group with 9 names is refused', nineNames, /at most 8 names/)
+  const groupOf = (length: number) =>
+    `agent-memory/${'a'.repeat(32)}/${'b'.repeat(32)}/${'c'.repeat(32)}/`.padEnd(length, 'd')
+  badGroup('Labels: foc/group of 129 bytes is refused', groupOf(129), /at most 128 bytes/)
   add(
-    'Labels: foc/group decomposed (compared after NFC)',
+    'Labels: foc/group of 128 bytes, within agent-memory',
     e1Bytes,
     P1,
-    { ...L1, 'foc/group': 'agent-memory/café' },
+    { ...L1, 'foc/group': groupOf(128) },
     'served'
+  )
+  add(
+    'Labels: foc/group of 8 names, within agent-memory',
+    e1Bytes,
+    P1,
+    { ...L1, 'foc/group': ['agent-memory', ...'abcdefg'].join('/') },
+    'served'
+  )
+  add(
+    'Labels: a gated piece with an out-of-policy foc/group is refused, even for a groupKey link',
+    await present(e1Root.chain, 'A', P1),
+    P1,
+    { ...L1, 'foc/group': 'Finance' },
+    'piece',
+    BAD_GROUP_NAME
+  )
+  add(
+    'Labels: a gated piece with an out-of-policy foc/group is refused, even for a piece link',
+    e3Bytes,
+    P3,
+    { ...L3, 'foc/group': 'Finance' },
+    'piece',
+    BAD_GROUP_NAME
   )
   add(
     'Labels: foc/salt in uppercase hex, for a piece link',
@@ -789,7 +846,7 @@ async function claimVectors() {
     'piece',
     /A piece salt is 16 random bytes, from newSalt\(\); got 1/
   )
-  const UNSUPPORTED = /Unsupported piece label version: /
+  const UNSUPPORTED = /Unsupported piece label version/
   add('Labels: foc/v 3 is refused', e1Bytes, P1, { ...L1, 'foc/v': 3 }, 'piece', UNSUPPORTED)
   add('Labels: foc/v as the string "3" is refused', e1Bytes, P1, { ...L1, 'foc/v': '3' }, 'piece', UNSUPPORTED)
   const withKey = parts(e1Bytes)
@@ -812,12 +869,15 @@ async function claimVectors() {
       chainId,
       now,
     })
-    let expect: { result: 'served'; node: string; bearer: Address } | { result: 'refused'; step: Step; reason: string }
+    let expect:
+      | { result: 'served'; node: string; bearer: Address }
+      | { result: 'refused'; step: Step; code: KeysmithErrorCode; reason: string }
     try {
       const claim = await run
       expect = { result: 'served', node: claim.node, bearer: claim.bearer }
     } catch (err) {
-      expect = { result: 'refused', step: c.expect as Step, reason: (err as Error).message }
+      if (!(err instanceof KeysmithError)) throw err
+      expect = { result: 'refused', step: c.expect as Step, code: err.code, reason: err.message }
     }
     if ((expect.result === 'served') !== (c.expect === 'served')) {
       throw new Error(`${c.name}: expected ${c.expect}, got ${JSON.stringify(expect)}`)

@@ -1,5 +1,75 @@
 # Changelog
 
+## [0.13.2](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.1...synapse-core-v0.13.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **core:** include type-fest for published declarations ([00f7bef](https://github.com/FilOzone/synapse-sdk/commit/00f7bef312b0cd4af430d267d7f1bf5256ab9b19))
+
+
+### Chores
+
+* **core:** bump multiformats to ^14.0.8 ([e8c4b03](https://github.com/FilOzone/synapse-sdk/commit/e8c4b034d0740522b431d274b7d832360a3dbd12))
+* **core:** bump type-fest to ^6.0.3 ([53b60d8](https://github.com/FilOzone/synapse-sdk/commit/53b60d8305fb69a6913c13657899ec57df1fa73e))
+
+## [0.13.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.0...synapse-core-v0.13.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **synapse-core:** keep the deposit buffer when creating several data sets ([8de995d](https://github.com/FilOzone/synapse-sdk/commit/8de995d9169957b5f88c47ab0972b379ae4a98a2))
+
+## [0.13.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.12.0...synapse-core-v0.13.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **synapse-core:** the regenerated ABIs drop `MAX_ENQUEUED_REMOVALS` and the `CacheMissPaymentAlreadyTerminated` error from the exported ABIs and change the `pdpVerifier` constructor inputs. On upgraded registries, the no-argument `removeProvider()` requires the signer to be both the provider and its payee.
+
+### Features
+
+* **synapse-core:** accept a payee signature when removing a provider by ID ([387a355](https://github.com/FilOzone/synapse-sdk/commit/387a3558bf9dd9d8d5ce06e0b6cea06182da7232))
+* **synapse-core:** update filecoin-services ref to v1.7.0 ([3bcb12e](https://github.com/FilOzone/synapse-sdk/commit/3bcb12e3a960b1806fd404d9cd7f8061d7345f03))
+
+
+### Bug Fixes
+
+* **synapse-core:** preserve streaming upload size errors ([#1175](https://github.com/FilOzone/synapse-sdk/issues/1175)) ([94171e6](https://github.com/FilOzone/synapse-sdk/commit/94171e6a83fccfb518b4d7e4ee9cad3ed24a1a85))
+* **synapse-core:** reject PieceCIDs with invalid tree size ([#1174](https://github.com/FilOzone/synapse-sdk/issues/1174)) ([8f9653c](https://github.com/FilOzone/synapse-sdk/commit/8f9653cedf3b5857562cd49a9eab16ad25786a1f))
+* **synapse-core:** reject zero address in login ([#1192](https://github.com/FilOzone/synapse-sdk/issues/1192)) ([bc2635f](https://github.com/FilOzone/synapse-sdk/commit/bc2635ff10eb08a0dd63b36612f5b356aae7af40))
+* **synapse-core:** support payee deregistration by provider ID ([a978d52](https://github.com/FilOzone/synapse-sdk/commit/a978d52f07ca889a91cc66b1e57f20f4241a791e))
+
+
+### Chores
+
+* **deps:** bump multiformats from 14.0.5 to 14.0.7 ([#1184](https://github.com/FilOzone/synapse-sdk/issues/1184)) ([780e40f](https://github.com/FilOzone/synapse-sdk/commit/780e40fd6aaeba29407d03a2c23b6a9343188c9d))
+* **deps:** bump p-some to 8 and cborg to 7 ([#1164](https://github.com/FilOzone/synapse-sdk/issues/1164)) ([7da7c53](https://github.com/FilOzone/synapse-sdk/commit/7da7c53b75f579154cea728f14809393449d5909))
+
+## [0.12.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.11.1...synapse-core-v0.12.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** these are no longer exported from `@filoz/synapse-core/piece`: `merkle` (`computeNode`, `truncate`, `zeroRoot`), `fr32` (`expand`, `reduce`), `paddedSizeFor`, `heightFor`, `paddedSizeAtHeight`, `MIN_SIZE`, `MAX_SIZE`, `MAX_HEIGHT` and `BYTES_PER_QUAD`.
+
+### Features
+
+* **core:** remove unused Piece merkle, fr32 and sizing exports ([#1163](https://github.com/FilOzone/synapse-sdk/issues/1163)) ([1c7fc53](https://github.com/FilOzone/synapse-sdk/commit/1c7fc53c873df847227586e27e0f248a68228869))
+* **core:** retrieve pieces from /public and send read: public on upload ([#1161](https://github.com/FilOzone/synapse-sdk/issues/1161)) ([60e4d2f](https://github.com/FilOzone/synapse-sdk/commit/60e4d2f8ae97b816b1159c55b46919d6e56c4dbe))
+
+
+### Bug Fixes
+
+* **core:** drop sync-multihash-sha2 and align piece size limits with commp-wasm ([#1152](https://github.com/FilOzone/synapse-sdk/issues/1152)) ([873945b](https://github.com/FilOzone/synapse-sdk/commit/873945b3a3a113c0829c7f08c7789f02afa3e063))
+* **sdk:** sign data set creation with the registered payee ([#1180](https://github.com/FilOzone/synapse-sdk/issues/1180)) ([0c8da60](https://github.com/FilOzone/synapse-sdk/commit/0c8da60c746c3fb7b36b705db704a5486a248ec4))
+
+
+### Chores
+
+* **deps:** bump minor and patch dependencies ([#1155](https://github.com/FilOzone/synapse-sdk/issues/1155)) ([63f145e](https://github.com/FilOzone/synapse-sdk/commit/63f145ea9bbb316093bc7fed6669de9f9bc64bc9))
+* **synapse-core:** update filecoin-services ref to v1.6.0 ([#1153](https://github.com/FilOzone/synapse-sdk/issues/1153)) ([5cbd3fd](https://github.com/FilOzone/synapse-sdk/commit/5cbd3fde531bb100091fdc813a4d7663afba215e))
+
 ## [0.11.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.11.0...synapse-core-v0.11.1) (2026-11-17)
 
 

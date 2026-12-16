@@ -26,18 +26,21 @@ import { createEnvelopeScanner } from './cose/envelope-scanner.ts'
 import type { AppMetadata } from './cose/headers.ts'
 import { describeCborType, encodeProtectedHeader } from './cose/headers.ts'
 import {
+  ExcessCiphertextError,
   InvalidCiphertextLengthError,
   KeyResolutionError,
   MalformedEnvelopeError,
+  TruncatedCiphertextError,
   UnsupportedSchemeError,
 } from './errors.ts'
+import { assertOptionalAbortSignal, onAbort } from './internal/abort.ts'
 import { type ChunkFramer, createChunkFramer } from './internal/chunk-framer.ts'
 import { assertAes256Key, assertArrayBufferBacked } from './internal/keys.ts'
 import { aesGcmDecrypt, aesGcmEncrypt, importAesGcmKey, randomBytes } from './internal/web-crypto.ts'
 import { deriveChunkNonce } from './nonce.ts'
 import { type EnvelopeInfo, toEnvelopeInfo } from './range/inspect.ts'
 import { createRecipientRecords, prepareRecipientInputs } from './recipients/prepare.ts'
-import { recoverCek } from './recipients/recover.ts'
+import { recoverCekKey } from './recipients/recover.ts'
 import type { Recipient, Unwrapper } from './recipients/types.ts'
 
 /** Options for one chunked AES-256-GCM STREAM encryption using a direct CEK. */
@@ -219,6 +222,34 @@ function assertValidEncodedBlock(value: unknown): asserts value is Uint8Array<Ar
   assertArrayBufferBacked(value, 'encoded object block', (message) => new MalformedEnvelopeError(message))
 }
 
+/** Options for {@link decrypt} and {@link decryptWith}. */
+export interface DecryptOptions {
+  /**
+   * Optional cancellation signal. Aborting it errors both sides of the
+   * returned pair with the exact `signal.reason`, unblocking pending writes
+   * and reads, and aborts the `AbortSignal` passed to a `KeyResolver` or
+   * `Unwrapper`.
+   *
+   * While the stream is unsettled, the listener on `signal` keeps the stream
+   * reachable so pending reads and `writer.closed` remain abortable. When
+   * reusing a long-lived signal, consume or explicitly cancel/abort unused
+   * streams (or use an operation-scoped signal).
+   */
+  signal?: AbortSignal
+}
+
+function readDecryptOptions(options: DecryptOptions | undefined): AbortSignal | undefined {
+  if (options === undefined) return undefined
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new MalformedEnvelopeError(
+      `Invalid decryption options: expected an object, got ${describeCborType(options)}.`
+    )
+  }
+  const { signal } = options
+  assertOptionalAbortSignal(signal)
+  return signal
+}
+
 /**
  * Create a streaming decryption pipeline for an encoded FEE object.
  *
@@ -228,16 +259,23 @@ function assertValidEncodedBlock(value: unknown): asserts value is Uint8Array<Ar
  * propagate across the pair so pending reads or writes do not remain blocked.
  */
 function createDecryptStream(
-  getCekKey: (decoded: DecodedEnvelope) => Promise<CryptoKey>
+  getCekKey: (decoded: DecodedEnvelope, resolverSignal: AbortSignal) => Promise<CryptoKey>,
+  signal?: AbortSignal
 ): ReadableWritablePair<Uint8Array, Uint8Array> {
   const scanner = createEnvelopeScanner()
+  const resolverAbortController = new AbortController()
 
   let receivedTotal = 0
   // Only known once the envelope completes and declares plaintext_length.
-  let expectedTotal: number | undefined
+  let expectedLength: { total: number; plaintext: number; ciphertext: number; envelope: number } | undefined
   // Set once the envelope completes: the framer for the ciphertext after it.
   let input: { framer: ChunkFramer; writer: WritableStreamDefaultWriter<Uint8Array> } | undefined
   let outerController: WritableStreamDefaultController | undefined
+  let readableController: ReadableStreamDefaultController<Uint8Array> | undefined
+
+  let failed = false
+  let failReason: unknown
+  let readableErrored = false
 
   let resolveHandoff: ((opened: OpenedEnvelope) => void) | undefined
   let rejectHandoff: ((reason: unknown) => void) | undefined
@@ -260,34 +298,75 @@ function createDecryptStream(
     // Only raced against key recovery; an unread stream must not surface this.
   })
 
+  let cleanupAbort: (() => void) | undefined
+
+  function cleanupSignal(): void {
+    cleanupAbort?.()
+    cleanupAbort = undefined
+  }
+
+  function abortResolverSignal(reason: unknown): void {
+    if (!resolverAbortController.signal.aborted) {
+      resolverAbortController.abort(reason)
+    }
+  }
+
+  function errorReadable(reason: unknown): void {
+    if (!readableErrored) {
+      readableErrored = true
+      readableController?.error(reason)
+    }
+  }
+
   /**
-   * Used when the writable side is already failing on its own (the abort
-   * signal, or a write()/close() throw, which auto-errors the stream it
-   * throws from) -- must NOT also call `outerController.error()` here, or
-   * it reenters that same stream's own abort machinery mid-abort.
+   * Commit the first failure reason and cancel internal state before any
+   * external abort listeners (which may call back into the streams) run.
    */
-  function failInput(reason: unknown): void {
+  function failInputState(reason: unknown): void {
+    if (!failed) {
+      failed = true
+      failReason = reason
+    }
+    cleanupSignal()
     if (!handoffSettled) {
       handoffSettled = true
-      rejectHandoff?.(reason)
+      rejectHandoff?.(failReason)
     }
-    rejectFailure?.(reason)
-    input?.framer.cancel(reason)
+    rejectFailure?.(failReason)
+    input?.framer.cancel(failReason)
+  }
+
+  /**
+   * Used when the writable side is already transitioning via native abort
+   * (`controller.signal`) -- must NOT call `outerController.error()` here, or
+   * it reenters that same stream's own abort machinery mid-abort. Still errors
+   * the readable BEFORE notifying the resolver signal so re-entrant cleanup
+   * calling `reader.cancel()` cannot turn a failed read into a clean EOF.
+   */
+  function failInput(reason: unknown): void {
+    failInputState(reason)
+    errorReadable(failReason)
+    abortResolverSignal(failReason)
   }
 
   function assertWithinDeclaredLength(): void {
-    if (expectedTotal !== undefined && receivedTotal > expectedTotal) {
-      throw new InvalidCiphertextLengthError(
-        `Invalid encoded object: received ${receivedTotal} bytes, but the declared plaintext_length implies a total of at most ${expectedTotal} bytes.`
+    if (expectedLength !== undefined && receivedTotal > expectedLength.total) {
+      throw new ExcessCiphertextError(
+        `Invalid encoded object: received ${receivedTotal} bytes, but the declared plaintext_length implies a total of at most ${expectedLength.total} bytes.`
       )
     }
   }
 
-  /** Used when the failure originates on the read side and needs to reach an otherwise-healthy writable. */
+  /**
+   * Propagate a failure originating on the read side or from `options.signal`
+   * through both sides of the pair before notifying the resolver signal.
+   */
   function fail(reason: unknown): void {
-    failInput(reason)
+    failInputState(reason)
     // A no-op on an already errored or closed stream, per the Streams spec.
-    outerController?.error(reason)
+    outerController?.error(failReason)
+    errorReadable(failReason)
+    abortResolverSignal(failReason)
   }
 
   const writable = new WritableStream<Uint8Array>({
@@ -302,14 +381,17 @@ function createDecryptStream(
       // also rejects a read still waiting on the envelope handoff, instead
       // of leaving it pending forever.
       try {
+        if (failed) {
+          throw failReason
+        }
         assertValidEncodedBlock(block)
         receivedTotal += block.length
+        assertWithinDeclaredLength()
         if (receivedTotal > MAX_ENCODED_OBJECT_SIZE) {
           throw new InvalidCiphertextLengthError(
             `Invalid encoded object: received ${receivedTotal} bytes, exceeding the ${MAX_ENCODED_OBJECT_SIZE}-byte limit.`
           )
         }
-        assertWithinDeclaredLength()
 
         if (input === undefined) {
           // Still scanning for the envelope. `scanner.push` copies whatever
@@ -332,17 +414,28 @@ function createDecryptStream(
           }
           const { plaintextLength } = decoded.protectedHeader
           if (plaintextLength !== undefined) {
-            expectedTotal = decoded.envelopeLength + ciphertextLengthForPlaintext(plaintextLength, chunkSize)
-            if (expectedTotal > MAX_ENCODED_OBJECT_SIZE) {
+            const expectedCiphertextLength = ciphertextLengthForPlaintext(plaintextLength, chunkSize)
+            const total = decoded.envelopeLength + expectedCiphertextLength
+            if (total > MAX_ENCODED_OBJECT_SIZE) {
               throw new InvalidCiphertextLengthError(
-                `Invalid encoded object: the declared plaintext_length implies ${expectedTotal} bytes, exceeding the ${MAX_ENCODED_OBJECT_SIZE}-byte limit.`
+                `Invalid encoded object: the declared plaintext_length implies ${total} bytes, exceeding the ${MAX_ENCODED_OBJECT_SIZE}-byte limit.`
               )
             }
+            expectedLength = {
+              total,
+              plaintext: plaintextLength,
+              ciphertext: expectedCiphertextLength,
+              envelope: decoded.envelopeLength,
+            }
             assertWithinDeclaredLength()
+          }
+          if (failed) {
+            throw failReason
           }
 
           const framer = createChunkFramer(chunkSize + TAG_SIZE)
           input = { framer, writer: framer.writable.getWriter() }
+          handoffSettled = true
           resolveHandoff?.({ decoded, framer, chunkSize })
 
           if (rest.length > 0) {
@@ -353,24 +446,39 @@ function createDecryptStream(
 
         await input.writer.write(block)
       } catch (cause) {
-        // The throw below auto-errors this writable; failInput just needs
-        // to reject a still-pending envelope handoff and stop the framer.
-        failInput(cause)
+        // Latch the error on both controllers BEFORE notifying resolver/unwrapper
+        // abort listeners so re-entrant `writer.abort(other)` cannot mask `cause`.
+        fail(cause)
         throw cause
       }
     },
     async close() {
+      if (failed) {
+        throw failReason
+      }
       if (input === undefined) {
         // Always throws: input would already be set otherwise. Routed
-        // through `failInput` too, so a read still waiting on the envelope
-        // handoff rejects instead of hanging forever.
+        // through `fail` so both controllers latch `cause` and a read still
+        // waiting on the envelope handoff rejects instead of hanging forever.
         try {
           scanner.finish()
         } catch (cause) {
-          failInput(cause)
+          fail(cause)
           throw cause
         }
         return
+      }
+      // Compare against the declared ciphertext length at EOF before closing
+      // the framer so a known-short stream fails immediately (aborting any
+      // pending KeyResolver or Unwrapper) and reports TruncatedCiphertextError
+      // even when truncated mid-tag, at zero bytes, or with a bare tag.
+      if (expectedLength !== undefined && receivedTotal < expectedLength.total) {
+        const receivedCiphertext = receivedTotal - expectedLength.envelope
+        const cause = new TruncatedCiphertextError(
+          `Invalid encoded object: received ${receivedCiphertext} ciphertext bytes, but the declared plaintext_length (${expectedLength.plaintext}) implies ${expectedLength.ciphertext} bytes.`
+        )
+        fail(cause)
+        throw cause
       }
       await input.writer.close()
     },
@@ -383,7 +491,6 @@ function createDecryptStream(
         additionalData: Uint8Array<ArrayBuffer>
         baseNonce: Uint8Array
         chunkSize: number
-        plaintextLength: number | undefined
       }
     | undefined
   let chunkIndex = 0
@@ -391,14 +498,31 @@ function createDecryptStream(
 
   const readable = new ReadableStream<Uint8Array>(
     {
+      start(controller) {
+        readableController = controller
+        if (signal !== undefined) {
+          cleanupAbort = onAbort(signal, (reason) => fail(reason))
+        }
+      },
       async pull(controller) {
         try {
+          if (failed) {
+            throw failReason
+          }
           if (keyed === undefined) {
             const { decoded, framer, chunkSize } = await handoff
             // Do not start key work for input that has already failed.
+            if (failed) {
+              throw failReason
+            }
             framer.throwIfFailed()
             // Caller code can take forever; a stream failure still ends this read.
-            const cekKey = await Promise.race([getCekKey(decoded), failure])
+            // `failure` is first so a re-entrant abort inside `getCekKey` still
+            // preserves the original stream error.
+            const cekKey = await Promise.race([failure, getCekKey(decoded, resolverAbortController.signal)])
+            if (failed) {
+              throw failReason
+            }
             keyed = {
               framer,
               cekKey,
@@ -406,44 +530,46 @@ function createDecryptStream(
               // Copied: retained for every chunk over the life of the stream.
               baseNonce: new Uint8Array(decoded.protectedHeader.iv),
               chunkSize,
-              plaintextLength: decoded.protectedHeader.plaintextLength,
             }
             // Fall through into the chunk step below, in the same pull.
           }
 
-          const { framer, cekKey, additionalData, baseNonce, chunkSize, plaintextLength } = keyed
+          const { framer, cekKey, additionalData, baseNonce, chunkSize } = keyed
           const { bytes, isLast } = await framer.next()
+          if (failed) {
+            throw failReason
+          }
           receivedCiphertext += bytes.length
           if (isLast) {
             // Validates the total shape (a bare tag, a short remainder, and
             // so on) before anything about this last chunk is trusted.
-            const layout = chunkLayout(receivedCiphertext, chunkSize)
-            if (plaintextLength !== undefined && layout.plaintextLength !== plaintextLength) {
-              throw new InvalidCiphertextLengthError(
-                `Invalid encoded object: the ciphertext implies a plaintext of ${layout.plaintextLength} bytes, but the declared plaintext_length is ${plaintextLength}.`
-              )
-            }
+            chunkLayout(receivedCiphertext, chunkSize)
           }
 
           // The header never picks the final chunk; only running out of
           // input (the framer's own `isLast`) does.
           const nonce = deriveChunkNonce(baseNonce, chunkIndex, isLast)
           const plaintext = await aesGcmDecrypt(cekKey, nonce, additionalData, bytes)
+          if (failed) {
+            throw failReason
+          }
           if (plaintext.length > 0) {
             controller.enqueue(plaintext)
           }
           chunkIndex++
           if (isLast) {
+            cleanupSignal()
             controller.close()
           }
         } catch (cause) {
-          // Propagate to the writable side too: rejects a pending write, and
-          // errors it so an upstream `pipeThrough` source stops.
+          // Propagate to both sides: errors the readable and writable, rejects
+          // any pending write, and notifies the resolver/unwrapper signal.
           fail(cause)
-          throw cause
         }
       },
       cancel(reason) {
+        // Readable is already cancelling; do not call `readableController.error()`.
+        readableErrored = true
         fail(reason)
       },
     },
@@ -453,8 +579,23 @@ function createDecryptStream(
   return { writable, readable }
 }
 
-/** Derives or fetches the CEK for a chunked object, given its `EnvelopeInfo`. Called once, after the envelope decodes. */
-export type KeyResolver = (info: EnvelopeInfo) => Promise<Uint8Array> | Uint8Array
+/**
+ * Derives or fetches the CEK for a chunked object, given its `EnvelopeInfo`
+ * and an `AbortSignal`.
+ *
+ * Called at most once, after the envelope decodes and before any ciphertext is
+ * decrypted. `signal` aborts if the stream is cancelled, aborted (including
+ * via `options.signal`), or fails, and stays un-aborted on successful
+ * completion.
+ *
+ * Ownership: FEE borrows the returned key bytes only long enough to import
+ * them into a non-extractable `CryptoKey` and never zeroes or mutates the
+ * caller's buffer. The caller owns every key it returns — including one FEE
+ * discards after cancellation (when `signal.aborted` becomes `true` before
+ * import and FEE skips validation and import) — and should zero it once the
+ * stream settles.
+ */
+export type KeyResolver = (info: EnvelopeInfo, signal: AbortSignal) => Promise<Uint8Array> | Uint8Array
 
 /**
  * Creates a streaming decryptor for a scheme-2 object using either a direct
@@ -465,53 +606,86 @@ export type KeyResolver = (info: EnvelopeInfo) => Promise<Uint8Array> | Uint8Arr
  *
  * A `KeyResolver` is called at most once, after the envelope is decoded and
  * before any ciphertext is decrypted. It receives the same `EnvelopeInfo`
- * reported by `parse`. The resolver is not called if the stream fails before
- * that point or the readable side is never consumed.
+ * reported by `parse` and an `AbortSignal` that aborts if the stream is
+ * cancelled, aborted (including via `options.signal`), or fails (but not on
+ * successful EOF). The resolver is not called if the stream fails or
+ * `options.signal` aborts before that point, or if the readable side is never
+ * consumed.
  *
  * `EnvelopeInfo` is derived from unauthenticated envelope data, so a resolver
  * must treat it as untrusted input when deciding which key to derive or fetch.
  * Plaintext remains protected by the AEAD authentication performed afterward.
  *
- * Resolver failures are wrapped in `KeyResolutionError`; an invalid resolved
- * key is rejected as an invalid CEK.
+ * FEE borrows the key bytes (whether passed directly or returned by a
+ * `KeyResolver`) only long enough to import them into a non-extractable
+ * `CryptoKey` and never zeroes the caller's buffer. The caller owns every key
+ * it returns — including one FEE discards after cancellation — and should zero
+ * it once the stream settles.
+ *
+ * Resolver failures are wrapped in `KeyResolutionError` unless the stream
+ * aborted; an invalid resolved key is rejected as an invalid CEK. When
+ * `options.signal` aborts, both sides of the returned pair error with the exact
+ * `signal.reason`, pending writes are unblocked, and any late key result is
+ * discarded without validating or importing it.
  *
  * Input blocks may be reused once their corresponding `write()` resolves.
  * If decryption later fails, any plaintext already emitted belongs to an
  * incomplete object and must be discarded.
  */
-export function decrypt(key: Uint8Array | KeyResolver): ReadableWritablePair<Uint8Array, Uint8Array> {
+export function decrypt(
+  key: Uint8Array | KeyResolver,
+  options?: DecryptOptions
+): ReadableWritablePair<Uint8Array, Uint8Array> {
   if (typeof key === 'function') {
-    return createDecryptStream(async (decoded) => {
+    const signal = readDecryptOptions(options)
+    return createDecryptStream(async (decoded, resolverSignal) => {
+      resolverSignal.throwIfAborted()
       // Built outside the try: only the resolver's own failures are KeyResolutionError.
       const info = toEnvelopeInfo(decoded)
       let resolved: Uint8Array
       try {
-        resolved = await key(info)
+        resolved = await key(info, resolverSignal)
       } catch (cause) {
+        if (resolverSignal.aborted) {
+          throw resolverSignal.reason
+        }
         throw new KeyResolutionError('Key resolution failed.', { cause })
+      }
+      if (resolverSignal.aborted) {
+        throw resolverSignal.reason
       }
       assertAes256Key(resolved, 'resolved CEK')
       return importAesGcmKey(resolved, 'decrypt', false)
-    })
+    }, signal)
   }
   assertAes256Key(key, 'CEK')
-  return createDecryptStream(() => importAesGcmKey(key, 'decrypt', false))
+  const signal = readDecryptOptions(options)
+  return createDecryptStream(async () => importAesGcmKey(key, 'decrypt', false), signal)
 }
 
 /**
  * Decrypt a scheme-2 object using a CEK recovered by `unwrapper`.
  *
  * For tag 96, the unwrapper is called once with isolated copies of all
- * recipients in wire order. A tag-16 object has no recipients and fails
- * without calling it. The returned CEK is validated before any chunk is
- * decrypted. As with `decrypt`, discard plaintext already read if the stream fails.
+ * recipients in wire order and an `AbortSignal` that aborts if the stream is
+ * cancelled, aborted (including via `options.signal`), or fails (but not on
+ * successful EOF). A tag-16 object has no recipients and fails without calling
+ * it. The returned CEK is validated before any chunk is decrypted. When
+ * `options.signal` aborts, both sides of the returned pair error with the exact
+ * `signal.reason`, pending writes are unblocked, and any late key result is
+ * discarded without importing it. As with `decrypt`, discard plaintext already
+ * read if the stream fails.
  */
-export function decryptWith(unwrapper: Unwrapper): ReadableWritablePair<Uint8Array, Uint8Array> {
+export function decryptWith(
+  unwrapper: Unwrapper,
+  options?: DecryptOptions
+): ReadableWritablePair<Uint8Array, Uint8Array> {
   if (typeof unwrapper !== 'function') {
     throw new MalformedEnvelopeError(`Invalid unwrapper: expected a function, got ${describeCborType(unwrapper)}.`)
   }
-  return createDecryptStream(async (decoded) => {
-    const cek = await recoverCek(decoded, unwrapper)
-    return importAesGcmKey(cek, 'decrypt', false)
-  })
+  const signal = readDecryptOptions(options)
+  return createDecryptStream(
+    async (decoded, resolverSignal) => recoverCekKey(decoded, unwrapper, resolverSignal),
+    signal
+  )
 }

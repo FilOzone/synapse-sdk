@@ -23,7 +23,7 @@ import {
 import { assertAes256Key, assertArrayBufferBacked } from './internal/keys.ts'
 import { aesGcmDecrypt, aesGcmEncrypt, importAesGcmKey, randomBytes } from './internal/web-crypto.ts'
 import { createRecipientRecords, prepareRecipientInputs } from './recipients/prepare.ts'
-import { recoverCek } from './recipients/recover.ts'
+import { recoverCekKey } from './recipients/recover.ts'
 import type { Recipient, Unwrapper } from './recipients/types.ts'
 
 const MAX_AES_GCM_CIPHERTEXT_SIZE = MAX_AES_GCM_PLAINTEXT_SIZE + TAG_SIZE
@@ -180,7 +180,6 @@ export async function decryptWith(encoded: Uint8Array, unwrapper: Unwrapper): Pr
   }
 
   const { decoded, ciphertext, additionalData, iv } = prepareDecryption(encoded)
-  const cek = await recoverCek(decoded, unwrapper)
-  const key = await importAesGcmKey(cek, 'decrypt', false)
+  const key = await recoverCekKey(decoded, unwrapper)
   return await aesGcmDecrypt(key, iv, additionalData, ciphertext)
 }

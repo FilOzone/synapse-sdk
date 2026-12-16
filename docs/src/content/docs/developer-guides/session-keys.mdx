@@ -171,11 +171,14 @@ Pass `sessionKey.client` to SDK operations. The session key signs the EIP-712 ty
 
 ```ts
 import { createDataSet, waitForCreateDataSet } from '@filoz/synapse-core/sp'
+import { getPDPProvider } from '@filoz/synapse-core/sp-registry'
+
+const provider = await getPDPProvider(sessionKey.client, { providerId: 1n })
+if (!provider) throw new Error('Provider not found')
 
 const result = await createDataSet(sessionKey.client, {
-  payee: providerAddress,          // Address: the SP's address
-  // payer defaults to sessionKey.rootAddress, the root wallet paying for storage
-  serviceURL: 'https://provider.example.com',
+  payee: provider.payee,
+  serviceURL: provider.pdp.serviceURL,
 })
 
 const dataset = await waitForCreateDataSet({ client: sessionKey.client, ...result })

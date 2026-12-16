@@ -1,6 +1,6 @@
 {
   "name": "@filoz/keysmith",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Deterministic group key derivation for Filecoin Onchain Cloud",
   "repository": {
     "type": "git",
@@ -47,7 +47,7 @@
   "dependencies": {
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
-    "cborg": "^6.2.1"
+    "cborg": "^7.0.0"
   },
   "peerDependencies": {
     "viem": "2.x"

@@ -17,6 +17,7 @@ import {
   pieceMetadata,
   readPieceMetadata,
 } from '../src/derive.ts'
+import { KeysmithError } from '../src/errors.ts'
 import type { PieceMetadata } from '../src/types.ts'
 import { decodeGrant, publicKeyOf, unwrapWith } from '../src/wrap.ts'
 import vectors from './vectors.json' with { type: 'json' }
@@ -94,11 +95,11 @@ describe('test vectors', () => {
     it('an envelope with foc/v 1', () => {
       assert.throws(
         () => readPieceMetadata(envelope.metadata),
-        (err: Error) => err.message === envelope.reason
+        (err: unknown) => err instanceof KeysmithError && err.code === 'format-1' && err.message === envelope.reason
       )
       assert.throws(
         () => keyForEnvelope(new Uint8Array(32), envelope.metadata),
-        (err: Error) => err.message === envelope.reason
+        (err: unknown) => err instanceof KeysmithError && err.code === 'format-1' && err.message === envelope.reason
       )
     })
 
@@ -106,11 +107,11 @@ describe('test vectors', () => {
       const bytes = hexToBytes(grant.cbor as Hex)
       assert.throws(
         () => decodeGrant(bytes),
-        (err: Error) => err.message === grant.reason
+        (err: unknown) => err instanceof KeysmithError && err.code === 'format-1' && err.message === grant.reason
       )
       await assert.rejects(
         unwrapWith(vectors.recipient.privateKey as Hex, bytes),
-        (err: Error) => err.message === grant.reason
+        (err: unknown) => err instanceof KeysmithError && err.code === 'format-1' && err.message === grant.reason
       )
     })
 
@@ -119,11 +120,11 @@ describe('test vectors', () => {
         const bytes = hexToBytes(cbor as Hex)
         assert.throws(
           () => decodeGrant(bytes),
-          (err: Error) => err.message === reason
+          (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.message === reason
         )
         await assert.rejects(
           unwrapWith(vectors.recipient.privateKey as Hex, bytes),
-          (err: Error) => err.message === reason
+          (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.message === reason
         )
       }
     })
@@ -131,11 +132,11 @@ describe('test vectors', () => {
     it('an envelope whose foc/salt is not 16 bytes', () => {
       assert.throws(
         () => readPieceMetadata(shortSalt.metadata),
-        (err: Error) => err.message === shortSalt.reason
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.message === shortSalt.reason
       )
       assert.throws(
         () => keyForEnvelope(new Uint8Array(32), shortSalt.metadata),
-        (err: Error) => err.message === shortSalt.reason
+        (err: unknown) => err instanceof KeysmithError && err.code === 'malformed' && err.message === shortSalt.reason
       )
     })
 
@@ -143,7 +144,8 @@ describe('test vectors', () => {
       const groupKeyBytes = hexToBytes(vectors.groupKey.groupKey as Hex)
       assert.throws(
         () => matchesCommitment(groupKeyBytes, commitmentCase.commitment),
-        (err: Error) => err.message === commitmentCase.reason
+        (err: unknown) =>
+          err instanceof KeysmithError && err.code === 'format-1' && err.message === commitmentCase.reason
       )
     })
   })

@@ -1,4 +1,3 @@
-import { useFilsnap } from '@filoz/synapse-react/filsnap'
 import { useStore } from '@nanostores/react'
 import { useEffect, useState } from 'react'
 import { type Connector, useConnect, useConnectors } from 'wagmi'
@@ -16,9 +15,6 @@ export function WalletOptions() {
         toastError(error, 'connect-wallet', 'Connecting wallet failed')
       },
     },
-  })
-  useFilsnap({
-    // force: true,
   })
 
   return connectors.map((connector) => {

@@ -68,6 +68,17 @@ commits to that length in the protected header and fails the stream if the
 source supplies a different number of bytes. Omit it when the length cannot
 be guaranteed.
 
+When decrypting an object that declares `plaintext_length`, receiving fewer
+ciphertext bytes than declared fails with `errors.TruncatedCiphertextError`
+and receiving more fails with `errors.ExcessCiphertextError` (both extend
+`errors.InvalidCiphertextLengthError`). Because the header is unauthenticated
+until a chunk tag verifies, these errors report a mismatch with the declared
+length rather than proof of a transport failure or which side was altered. In
+streaming decryption `TruncatedCiphertextError` means the input stream ended
+early; in range decryption (`decryptRange` / `decryptRangeWith`) it means the
+reported `source.size` itself is shorter than declared (a short stored object
+rather than a transient read cutoff).
+
 For a browser `File` and a file handle supplied by the application:
 
 ```ts
@@ -127,10 +138,11 @@ response before handing it over.
 function httpSource(versionedUrl: string, size: number): fee.RandomAccessSource {
   return {
     size,
-    async openRange(offset, length) {
+    async openRange(offset, length, signal) {
       const end = offset + length - 1
       const response = await fetch(versionedUrl, {
         headers: { Range: `bytes=${offset}-${end}` },
+        signal,
       })
       if (
         response.status !== 206 ||
@@ -146,14 +158,17 @@ function httpSource(versionedUrl: string, size: number): fee.RandomAccessSource 
 }
 
 const source = httpSource(versionedUrl, exactEncodedLength)
-const info = await fee.parse(source)
+// Optional cancellation signal, e.g. from an incoming request or AbortSignal.timeout(...)
+const controller = new AbortController()
+const { signal } = controller
+const info = await fee.parse(source, { signal })
 if (info.scheme !== 'chunked') throw new Error('Range reads require a chunked object')
 
 const result = await fee.decryptRange(
   source,
   cek,
   { offset: 100_000, length: 50_000 },
-  { params: info.params }
+  { params: info.params, signal }
 )
 await result.stream.pipeTo(rangeSink)
 ```
@@ -171,40 +186,99 @@ validate any scope or identifier before using it for a key lookup.
 
 ```ts
 // allowedScope and keyStore are supplied by your application.
-const resolver: fee.KeyResolver = async (info) => {
+const resolver: fee.KeyResolver = async (info, signal) => {
   const scope = info.appMetadata?.scope
   const salt = info.appMetadata?.salt
   if (scope !== allowedScope || typeof salt !== 'string' || !/^[0-9a-f]{32}$/.test(salt)) {
     throw new Error('Envelope metadata is not allowed for this key lookup')
   }
   // keyStore is your application or key-management library.
-  return keyStore.deriveCek({ scope, salt })
+  const cek = await keyStore.deriveCek({ scope, salt, signal })
+  if (signal.aborted) {
+    cek.fill(0)
+    throw signal.reason
+  }
+  return cek
 }
 
 await encryptedSource.pipeThrough(fee.decrypt(resolver)).pipeTo(plaintextSink)
 ```
 
 The resolver runs at most once, before any chunk is decrypted. Its checks control
-which key may be requested; they do not authenticate the metadata. For a range
-read, call `parse(source)`, validate its metadata, derive the CEK, then pass
-that key and `info.params` to `decryptRange()`.
+which key may be requested; they do not authenticate the metadata. The `signal`
+argument aborts if the stream is cancelled, aborted (including via
+`options.signal`), or fails, and does not abort on successful completion.
+
+The library borrows the returned key bytes only long enough to import them into
+a non-extractable `CryptoKey` and never zeroes the caller's buffer. Your
+application owns every key it returns — including one the library discards
+after cancellation (when `signal.aborted` becomes `true` before import and the
+library skips validation and import) — and should zero it once the stream
+settles.
+
+For a range read, call `parse(source)`, validate its metadata, derive the CEK,
+then pass that key and `info.params` to `decryptRange()`.
 
 ## Security and limits
 
 - CEKs and A256KW KEKs must be 32-byte `Uint8Array` values and cannot be all
   zero. The library validates their shape but cannot tell whether they are
   secret, unpredictable, or fresh.
-- Streaming options, including keys and metadata, are borrowed until the stream
-  closes or errors. Do not modify or clear them while it is running. A plaintext
-  block may be reused once its `write()` resolves. For a range read, the CEK is
-  borrowed until the `decryptRange()` promise settles, and the source until the
-  result stream closes or errors.
+- Streaming options, including keys and metadata, may be read lazily (as late as
+  the stream's first read), so they stay borrowed until the stream closes or
+  errors. When imported, raw key bytes are imported into a `CryptoKey`
+  (non-extractable unless recipient wrapping requires extractability) and the
+  library never zeroes caller-owned buffers; do not modify or clear them while
+  the stream is running, and zero them once the stream settles if desired. A
+  plaintext block may be reused once its `write()` resolves. For a range read,
+  the CEK is borrowed until the `decryptRange()` promise settles, and the source
+  until the result stream closes or errors.
+- When passing `options.signal` to `decrypt()`, `decryptWith()`,
+  `decryptRange()`, or `decryptRangeWith()`, the listener on `signal` retains
+  the stream (and, for range reads, its `source`) until the stream settles or
+  `signal` aborts so pending reads and `writer.closed` remain abortable. When
+  reusing a long-lived `AbortSignal`, consume or explicitly cancel unused
+  streams (or use an operation-scoped signal).
 - Application metadata is visible without a key. Its values are authenticated
   only after a content tag verifies. Content tags do not authenticate the
   recipient list or establish sender identity.
 - A failed stream may already have emitted bytes. Discard them all. Successful
   decryption of an entire object requires reading through the final chunk.
 
-The chunked scheme permits an encoded object of at most 64 GiB. Scheme 1
-permits at most 64 MiB of plaintext. For the wire profile, range rules, and
-other limits, see the [implementation guide](https://github.com/FilOzone/synapse-sdk/blob/master/packages/filecoin-encryption-envelope/docs/implementation-guide.md).
+The chunked scheme permits an encoded object of at most 64 GiB
+(`fee.constants.MAX_ENCODED_OBJECT_SIZE`), covering both the COSE envelope and
+the detached ciphertext. Scheme 1 permits at most 64 MiB of plaintext
+(`fee.constants.MAX_AES_GCM_PLAINTEXT_SIZE`).
+
+To preflight-check whether a plaintext length fits before reading or encrypting,
+call `ciphertextLengthForPlaintext(plaintextLength, chunkSize)`. It returns the
+detached ciphertext length in bytes — including one 16-byte
+(`fee.constants.TAG_SIZE`) authentication tag per chunk, and one tag even for
+empty input (`0`) — and throws `InvalidPlaintextLengthError` if the detached
+ciphertext alone exceeds `MAX_ENCODED_OBJECT_SIZE` or `ChunkCountExceededError`
+if the chunk count exceeds the 32-bit chunk-index limit. For a full-object
+check, add the actual encoded envelope length, or
+`fee.constants.MAX_ENVELOPE_SIZE` (1 MiB) as a conservative upper bound when
+the envelope length is not known yet:
+
+```ts
+function fitsChunkedLimit(
+  plaintextLength: number,
+  chunkSize = fee.constants.DEFAULT_CHUNK_SIZE
+): boolean {
+  try {
+    const ciphertextLength = fee.ciphertextLengthForPlaintext(plaintextLength, chunkSize)
+    return ciphertextLength + fee.constants.MAX_ENVELOPE_SIZE <= fee.constants.MAX_ENCODED_OBJECT_SIZE
+  } catch (error) {
+    if (
+      error instanceof fee.errors.InvalidPlaintextLengthError ||
+      error instanceof fee.errors.ChunkCountExceededError
+    ) {
+      return false
+    }
+    throw error
+  }
+}
+```
+
+For the wire profile, range rules, and other limits, see the [implementation guide](https://github.com/FilOzone/synapse-sdk/blob/master/packages/filecoin-encryption-envelope/docs/implementation-guide.md).

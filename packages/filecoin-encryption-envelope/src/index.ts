@@ -18,7 +18,15 @@
  * @module filecoin-encryption-envelope
  */
 export * as aesGcm from './aes-gcm.ts'
-export { type ChunkedEncryptOptions, decrypt, decryptWith, encrypt, type KeyResolver } from './aes-gcm-stream.ts'
+export {
+  type ChunkedEncryptOptions,
+  type DecryptOptions,
+  decrypt,
+  decryptWith,
+  encrypt,
+  type KeyResolver,
+} from './aes-gcm-stream.ts'
+export { ciphertextLengthForPlaintext } from './chunk-layout.ts'
 export type { AppMetadata, CborValue } from './cose/headers.ts'
 export * as cose from './cose/index.ts'
 export * as errors from './errors.ts'
@@ -29,8 +37,10 @@ export {
   decryptRange,
   decryptRangeWith,
   type EnvelopeInfo,
+  type ParseOptions,
   parse,
   type RandomAccessSource,
+  type RangeDecryptOptions,
   type RangeResult,
 } from './range/index.ts'
 export * as recipients from './recipients/index.ts'

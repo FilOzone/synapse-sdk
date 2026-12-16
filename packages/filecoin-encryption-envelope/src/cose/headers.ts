@@ -9,9 +9,9 @@
  *
  * Validation is split into two layers:
  *
- * - {@link createStrictTokenizer} is decode-only. It inspects the wire bytes
+ * - {@link createStrictTokenizer} is decode-only. It inspects the wire tokens
  *   to reject representations whose distinction is lost after decoding, such
- *   as integer-valued floats and invalid or BOM-stripped UTF-8.
+ *   as integer-valued floats, and bounds nesting depth before `cborg` recurses.
  * - The value walker checks profile shapes on both paths. Caller-supplied
  *   values also get JavaScript-property checks before encoding.
  *
@@ -136,28 +136,25 @@ export interface DecodedRecipientHeaders {
  * Strict CBOR decoding for envelope data.
  *
  * Rejects duplicate keys, non-minimal integers, indefinite-length values,
- * `undefined`, and integers outside JavaScript's safe range. `useMaps`
- * preserves integer map labels, while `retainStringBytes` allows
- * {@link createStrictTokenizer} to validate the original UTF-8.
+ * `undefined`, invalid UTF-8, and integers outside JavaScript's safe range.
+ * `useMaps` preserves integer map labels, and cborg preserves a leading
+ * U+FEFF BOM in decoded text strings by default.
  */
 const DECODE_OPTIONS: DecodeOptions = {
   useMaps: true,
   strict: true,
   rejectDuplicateMapKeys: true,
+  rejectInvalidUtf8: true,
   allowIndefinite: false,
   allowUndefined: false,
   allowBigInt: false,
-  retainStringBytes: true,
 }
-
-const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 /**
  * Add wire-level validation that cborg does not provide directly.
  *
  * Rejects CBOR floats because integer-valued floats become indistinguishable
- * from integers after decoding. It also re-decodes text from the original
- * bytes to reject invalid UTF-8 while preserving a leading BOM.
+ * from integers after decoding.
  *
  * Nesting depth is enforced here because deeply nested CBOR can exhaust the
  * parser stack before decoded-value validation runs.
@@ -205,26 +202,6 @@ function createStrictTokenizer(data: Uint8Array, options: DecodeOptions) {
         open.push(items)
       }
       closeFinished()
-      if (Type.equals(token.type, Type.string) && token.byteValue !== undefined) {
-        try {
-          // Assign the re-decoded string back onto the token, replacing
-          // cborg's own value. cborg's default TextDecoder uses
-          // `ignoreBOM: false` (the WHATWG default), which strips a
-          // leading U+FEFF byte-order mark from the *first* chunk it
-          // decodes — silent data modification for a text string that
-          // legitimately starts with one. `ignoreBOM: true` is the
-          // counterintuitive setting that *preserves* the BOM: it means
-          // "do not treat a BOM specially" (WHATWG Encoding Standard).
-          // `Token.value` is a plain, writable property (see cborg's
-          // lib/token.js), and cborg reads it via `token.value` after
-          // this tokenizer's `next()` returns (lib/decode.js's
-          // `tokensToObject`), so overwriting it here is observed by
-          // every caller — no separate re-encode step needed.
-          token.value = STRICT_UTF8_DECODER.decode(token.byteValue)
-        } catch {
-          throw new Error('Invalid UTF-8 in a CBOR text string.')
-        }
-      }
       return token
     },
   }

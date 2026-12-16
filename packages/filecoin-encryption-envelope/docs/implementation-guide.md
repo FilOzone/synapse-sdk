@@ -330,7 +330,13 @@ transfer; omit it when unsure and the object is valid, just without the commitme
 When the field is present, recompute `N` and `C` from `P` and compare `C` against the observed
 detached ciphertext length for the same object version. Reject a negative, non-integer or unsafe
 `P`, a derived count outside the format range of 1 … 2³² − 1, an unsafe derived length
-or offset, and any mismatch. The mapping is unambiguous:
+or offset, and any mismatch. A shorter ciphertext than `C` raises `TruncatedCiphertextError` and a
+longer one raises `ExcessCiphertextError` (both subclasses of `InvalidCiphertextLengthError`); as
+`P` is unauthenticated until a chunk tag verifies, these report a mismatch with the declared length
+rather than proof of a transport failure. In streaming decryption `TruncatedCiphertextError` means
+the input stream ended early; in range planning (`planRange` / `decryptRange`) it means the reported
+`source.size` itself is shorter than declared (a short stored object rather than a transient read
+cutoff). The mapping is unambiguous:
 `P + 16 × max(1, ceil(P / S))` is strictly increasing in `P`, so one ciphertext length admits
 exactly one valid `P`.
 
@@ -409,7 +415,8 @@ namespace recipients {
   }
 
   type Unwrapper = (
-    recipients: readonly RecipientInfo[]
+    recipients: readonly RecipientInfo[],
+    signal?: AbortSignal
   ) => Promise<Uint8Array | undefined>
 
   interface A256KWKey {
@@ -443,16 +450,32 @@ interface ChunkedEncryptOptions {
 
 // ── chunked decryption, exported at the root as fee.decrypt / fee.decryptWith
 // Use as encrypted.pipeThrough(fee.decrypt(cek)).
-function decrypt(key: Uint8Array | KeyResolver): ReadableWritablePair<Uint8Array, Uint8Array>
-function decryptWith(unwrapper: recipients.Unwrapper): ReadableWritablePair<Uint8Array, Uint8Array>
+interface DecryptOptions {
+  signal?: AbortSignal
+}
+
+function decrypt(
+  key: Uint8Array | KeyResolver,
+  options?: DecryptOptions
+): ReadableWritablePair<Uint8Array, Uint8Array>
+function decryptWith(
+  unwrapper: recipients.Unwrapper,
+  options?: DecryptOptions
+): ReadableWritablePair<Uint8Array, Uint8Array>
 
 // Derives or fetches the CEK from the decoded envelope, e.g. from a salt and
 // scope in appMetadata. Called at most once, after the envelope decodes and
-// before any chunk is decrypted, with the same EnvelopeInfo parse() returns.
-// That info is unauthenticated: check it (an allowed scope, say) before
-// fetching a key. A returned key is borrowed until the stream settles. A
-// resolver failure becomes KeyResolutionError; an invalid key, InvalidKeyError.
-type KeyResolver = (info: EnvelopeInfo) => Promise<Uint8Array> | Uint8Array
+// before any chunk is decrypted, with the same EnvelopeInfo parse() returns
+// and an AbortSignal that aborts if the stream is cancelled, aborted (including
+// via options.signal), or fails (never on successful EOF). That info is
+// unauthenticated: check it (an allowed scope, say) before fetching a key. FEE
+// borrows the returned bytes only long enough to import them into a
+// non-extractable CryptoKey and never zeroes the caller's buffer; the caller
+// owns every key it returns — including one FEE discards after cancellation —
+// and should zero it once the stream settles.
+// A resolver failure becomes KeyResolutionError unless the signal aborted; an
+// invalid key, InvalidKeyError.
+type KeyResolver = (info: EnvelopeInfo, signal: AbortSignal) => Promise<Uint8Array> | Uint8Array
 
 // ── whole-object AES-GCM (scheme 1), exported as fee.aesGcm ─────────────────
 namespace aesGcm {
@@ -473,7 +496,11 @@ namespace aesGcm {
 }
 
 // ── inspection, no key required, exported at the root as fee.parse ──────────
-function parse(source: Uint8Array | RandomAccessSource): Promise<EnvelopeInfo>
+interface ParseOptions {
+  signal?: AbortSignal
+}
+
+function parse(source: Uint8Array | RandomAccessSource, options?: ParseOptions): Promise<EnvelopeInfo>
 
 interface EnvelopeInfoBase {
   contentType?: string | number     // tstr / uint; a number must be a non-negative safe integer
@@ -488,11 +515,16 @@ type EnvelopeInfo =
   | (EnvelopeInfoBase & { scheme: 'chunked'; params: ChunkedEnvelopeParams })
 
 // ── range decryption, exported at the root ──────────────────────────────────
+interface RangeDecryptOptions {
+  params?: ChunkedEnvelopeParams
+  signal?: AbortSignal
+}
+
 function decryptRange(
   source: RandomAccessSource | Uint8Array,
   cek: Uint8Array,
   range: ByteRange,
-  options?: { params?: ChunkedEnvelopeParams }
+  options?: RangeDecryptOptions
 ): Promise<RangeResult>
 
 // Same, recovering the CEK through an unwrapper (tag 96 only), like decryptWith.
@@ -500,7 +532,7 @@ function decryptRangeWith(
   source: RandomAccessSource | Uint8Array,
   unwrapper: recipients.Unwrapper,
   range: ByteRange,
-  options?: { params?: ChunkedEnvelopeParams }
+  options?: RangeDecryptOptions
 ): Promise<RangeResult>
 
 interface ByteRange {
@@ -528,7 +560,7 @@ interface RandomAccessSource {
   readonly size: number
 
   /** Open the half-open byte range [offset, offset + length). */
-  openRange(offset: number, length: number): Promise<ReadableStream<Uint8Array>>
+  openRange(offset: number, length: number, signal?: AbortSignal): Promise<ReadableStream<Uint8Array>>
 }
 
 // ── cached chunked-envelope parameters ──────────────────────────────────────
@@ -581,8 +613,10 @@ the unwrapper; it is not an unsupported content scheme.
 
 Operations borrow caller inputs while they may still read them. Callers MUST NOT modify plaintext,
 encoded bytes, keys, recipient objects, or metadata until the returned promise settles. The library
-does not modify caller-owned inputs or retain key bytes after the operation settles; callers may
-clear their keys afterward. Values retained
+does not modify or zero caller-owned inputs and does not retain key bytes after the operation
+settles; raw keys are borrowed only long enough to import them into a non-extractable `CryptoKey`
+(unless recipient wrapping requires extractability), and callers own the buffers and may zero them
+afterward. Values retained
 beyond a call or passed to an unwrapper are copied where needed. Byte inputs passed to Web Crypto
 MUST be backed by an ordinary `ArrayBuffer`; a `SharedArrayBuffer`-backed view is rejected with the
 relevant input error.
@@ -590,10 +624,22 @@ relevant input error.
 Streaming operations follow the same rule, with the stream in place of the promise: option buffers
 (CEK, recipient KEKs and kids, metadata) stay borrowed until the returned stream closes or errors, and
 may be read as late as its first read. A source block may be reused once its `write()` resolves. A key
-returned by a `KeyResolver` is borrowed the same way as a directly passed one.
+returned by a `KeyResolver` or custom `Unwrapper` is caller-owned and borrowed the same way as a
+directly passed one: the library borrows the bytes only long enough to import them into a
+non-extractable `CryptoKey`, never zeroes the buffer, and skips validation and import if the stream
+or signal aborted before recovery settled. The caller owns every key it returns — including one the
+library discards after cancellation — and should zero it once the operation settles. When the
+built-in unwrapper from `recipients.createA256KWUnwrapper`
+is passed directly to `decryptWith`, `decryptRangeWith`, or `aesGcm.decryptWith`, the library zeroes
+its own temporary unwrapped key buffer after importing it (and on any abort or validation discard
+path), and skips raw export if aborted before export.
 
 Range reads split the two: the CEK is borrowed until the `decryptRange` promise settles, since the key
 is imported before it resolves, and the source is borrowed until the result stream closes or errors.
+When `options.signal` is supplied to `decrypt`, `decryptWith`, `decryptRange`, or `decryptRangeWith`,
+its abort listener retains the stream (and, for range reads, its `source`) until the stream settles
+or `signal` aborts; callers sharing a long-lived `AbortSignal` should consume or explicitly cancel
+unused streams (or use an operation-scoped signal).
 
 ### Random-access source contract
 
@@ -621,8 +667,14 @@ A response with extra bytes after the requested length is rejected before the la
 is released. Errors from the source's own stream propagate unchanged, and a failure while reading an
 opened range cancels that stream. An `openRange` that fails before returning a stream has nothing to
 cancel. Cancelling a range read never waits on a pending `openRange`; a stream that arrives
-after cancellation is cancelled too. Stopping a hung open itself is left to the adapter, for example
-with a fetch timeout.
+after cancellation is cancelled too. When `options.signal` is passed to `parse`, `decryptRange`, or
+`decryptRangeWith`, that signal is forwarded to `openRange` during envelope setup (omitted when
+none is provided) and to any `Unwrapper`, aborts setup or errors an active result stream with the
+exact `signal.reason`, cancels active or late-arriving source streams, and discards late key results
+without importing them. For ciphertext spans opened by `RangeResult.stream`, the stream always passes
+its own stream-scoped `AbortSignal` to `openRange`, which mirrors `options.signal` when supplied and
+also aborts if the result stream is cancelled or fails. Adapters that ignore the third `signal`
+argument remain supported; stopping a hung transport request itself is still up to the adapter.
 
 The source contract provides consistent layout input; it does not authenticate the source. The
 library still treats `size` and returned bytes as untrusted, validates all derived offsets, and

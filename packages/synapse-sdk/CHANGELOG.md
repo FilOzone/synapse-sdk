@@ -1,5 +1,46 @@
 # Changelog
 
+## [3.2.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.2.0...synapse-sdk-v3.2.1) (2026-12-15)
+
+
+### Chores
+
+* **sdk:** bump multiformats to ^14.0.8 ([be3eed0](https://github.com/FilOzone/synapse-sdk/commit/be3eed0a7ab0f5ab532459bd3996ed54272b7594))
+
+## [3.2.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.1.0...synapse-sdk-v3.2.0) (2026-12-03)
+
+
+### Features
+
+* **synapse-sdk:** pass a payee signature through SPRegistryService.removeProvider ([d614381](https://github.com/FilOzone/synapse-sdk/commit/d6143819956eb98d8c136bd33cceb1ca915261e4))
+
+
+### Bug Fixes
+
+* **synapse-sdk:** expose provider removal by ID ([0901bc7](https://github.com/FilOzone/synapse-sdk/commit/0901bc7bb392112904b9251f775b4e0c038351ff))
+
+
+### Chores
+
+* **deps:** bump multiformats from 14.0.5 to 14.0.7 ([#1184](https://github.com/FilOzone/synapse-sdk/issues/1184)) ([780e40f](https://github.com/FilOzone/synapse-sdk/commit/780e40fd6aaeba29407d03a2c23b6a9343188c9d))
+
+## [3.1.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.0.1...synapse-sdk-v3.1.0) (2026-12-01)
+
+
+### Features
+
+* **core:** retrieve pieces from /public and send read: public on upload ([#1161](https://github.com/FilOzone/synapse-sdk/issues/1161)) ([60e4d2f](https://github.com/FilOzone/synapse-sdk/commit/60e4d2f8ae97b816b1159c55b46919d6e56c4dbe))
+
+
+### Bug Fixes
+
+* **sdk:** sign data set creation with the registered payee ([#1180](https://github.com/FilOzone/synapse-sdk/issues/1180)) ([0c8da60](https://github.com/FilOzone/synapse-sdk/commit/0c8da60c746c3fb7b36b705db704a5486a248ec4))
+
+
+### Chores
+
+* **deps:** bump minor and patch dependencies ([#1155](https://github.com/FilOzone/synapse-sdk/issues/1155)) ([63f145e](https://github.com/FilOzone/synapse-sdk/commit/63f145ea9bbb316093bc7fed6669de9f9bc64bc9))
+
 ## [3.0.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.0.0...synapse-sdk-v3.0.1) (2026-11-18)
 
 

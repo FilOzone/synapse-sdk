@@ -792,6 +792,7 @@ export const presets = {
     },
     sessionKeyRegistry: {
       authorizationExpiry: () => [BigInt(0)],
+      login: () => [],
     },
     endorsements: {
       getProviderIds: () => [[]],
