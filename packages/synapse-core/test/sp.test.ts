@@ -1604,6 +1604,64 @@ InvalidSignature(address expected, address actual)
       assert.strictEqual(result.size, testData.length)
     })
 
+    it('should reject empty Uint8Array before creating an upload session', async () => {
+      let sessionCalls = 0
+      server.use(
+        http.post('https://pdp.example.com/pdp/piece/uploads', () => {
+          sessionCalls++
+          return HttpResponse.text('Created', {
+            status: 201,
+            headers: { Location: `/pdp/piece/uploads/${mockUuid}` },
+          })
+        })
+      )
+
+      try {
+        await uploadPieceStreaming({
+          serviceURL: 'https://pdp.example.com',
+          data: new Uint8Array(0),
+        })
+        assert.fail('Should have thrown InvalidUploadSizeError')
+      } catch (error) {
+        assert.instanceOf(error, InvalidUploadSizeError)
+        assert.include(error.message, 'Empty data cannot be uploaded')
+      }
+      assert.strictEqual(sessionCalls, 0)
+    })
+
+    it('should reject out-of-range known size before creating an upload session and cancel the stream', async () => {
+      let sessionCalls = 0
+      let cancelled = false
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelled = true
+        },
+      })
+      server.use(
+        http.post('https://pdp.example.com/pdp/piece/uploads', () => {
+          sessionCalls++
+          return HttpResponse.text('Created', {
+            status: 201,
+            headers: { Location: `/pdp/piece/uploads/${mockUuid}` },
+          })
+        })
+      )
+
+      try {
+        await uploadPieceStreaming({
+          serviceURL: 'https://pdp.example.com',
+          data: stream,
+          size: 0,
+        })
+        assert.fail('Should have thrown InvalidUploadSizeError')
+      } catch (error) {
+        assert.instanceOf(error, InvalidUploadSizeError)
+        assert.include(error.message, 'Empty data cannot be uploaded')
+      }
+      assert.strictEqual(sessionCalls, 0)
+      assert.isTrue(cancelled)
+    })
+
     it('should upload an AsyncIterable and calculate its PieceCID', async () => {
       const chunk = new Uint8Array(SIZE_CONSTANTS.MIN_UPLOAD_SIZE).fill(0x42)
       const expected = await Piece.calculate(new Uint8Array([...chunk, ...chunk]))
