@@ -107,6 +107,13 @@ export async function uploadPieceStreaming(
   // with its own error and never reaches the provider.
   const dataStream = await toReadableStream(options.data, options.signal)
 
+  const size = isUint8Array(options.data) ? options.data.length : options.size
+  if (size != null && (size < SIZE_CONSTANTS.MIN_UPLOAD_SIZE || size > SIZE_CONSTANTS.MAX_UPLOAD_SIZE)) {
+    const error = new InvalidUploadSizeError(size)
+    dataStream.cancel(error).catch(() => undefined)
+    throw error
+  }
+
   let uploadUuid: string
   try {
     uploadUuid = await createUploadSession(options)
@@ -125,8 +132,6 @@ export async function uploadPieceStreaming(
     pieceCidStream = transform
     pieceCidPromise = result
   }
-
-  const size = isUint8Array(options.data) ? options.data.length : options.size
 
   // Add size tracking and progress reporting
   let bytesUploaded = 0
