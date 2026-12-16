@@ -185,10 +185,10 @@ export async function uploadPieceStreaming(
     : dataStream.pipeThrough(trackingStream)
 
   // Determine fetch body: stream it directly when the environment supports
-  // ReadableStream as a request body (Chrome, Node.js, Deno, Bun, newer Safari),
-  // otherwise drain the pipeline into a Blob first (Firefox, older Safari).
-  // Draining still runs the full TransformStream chain so CommP calculation and
-  // progress tracking both execute regardless of path.
+  // ReadableStream as a request body (Chrome, Firefox 162+, Safari 27.3+,
+  // Node.js, Deno, Bun), otherwise drain the pipeline into a Blob first
+  // (older browsers). Draining still runs the full TransformStream chain so
+  // CommP calculation and progress tracking both execute regardless of path.
   let fetchBody: ReadableStream | Blob
   let fetchOptions: { duplex?: 'half'; redirect?: RequestRedirect } = {}
   // PUT /pdp/piece/uploads/{uuid}
