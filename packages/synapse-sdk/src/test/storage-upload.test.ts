@@ -270,6 +270,28 @@ describe('Storage Upload', () => {
     }
   })
 
+  it('should reject empty stream', async () => {
+    server.use(
+      Mocks.JSONRPC({ ...Mocks.presets.basic, debug: false }),
+      Mocks.PING(),
+      ...Mocks.pdp.streamingUploadHandlers()
+    )
+    const synapse = new Synapse({ client, source: null })
+    const context = await synapse.storage.createContext({ withCDN: true })
+    const emptyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close()
+      },
+    })
+
+    try {
+      await context.upload(emptyStream)
+      assert.fail('Should have thrown for empty stream')
+    } catch (error: any) {
+      assert.include(error.message, 'Empty data cannot be uploaded')
+    }
+  })
+
   it('should accept data up to 200 MiB', async () => {
     let addPiecesCalls = 0
     const landed: Record<Hex, Mocks.LandedTransaction> = {}

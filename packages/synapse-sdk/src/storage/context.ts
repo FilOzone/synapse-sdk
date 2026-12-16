@@ -952,6 +952,10 @@ export class StorageContext {
    * @returns Upload result with pieceCid, size, and a single-element copies array
    */
   async upload(data: UploadPieceStreamingData, options?: UploadOptions): Promise<UploadResult> {
+    if (data instanceof Uint8Array) {
+      StorageContext.validateRawSize({ sizeBytes: data.length, context: 'store' })
+    }
+
     const batching = getPieceBatchingService(this._synapse)
     if (batching != null) {
       let parked = false
