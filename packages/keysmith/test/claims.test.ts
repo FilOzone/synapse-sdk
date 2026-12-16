@@ -21,7 +21,9 @@ import {
   READ_GRANT_TYPES,
   reaches,
   rootClaim,
+  scopeAuthorizationHeader,
   signRequest,
+  signScopeRequest,
   type VerifiedClaim,
   verifyChain,
   verifyPresentation,
@@ -429,6 +431,39 @@ describe('claims', () => {
     await assert.rejects(
       authorizationHeader(a, chain, { pieceCid: PIECE, now: expires + 1 }),
       /get a new grant to fetch from a gating provider/
+    )
+  })
+
+  it('signs one header without a piece for every piece the chain reaches', async () => {
+    const { chain } = await root('groupKey', 0)
+    const header = await scopeAuthorizationHeader(a, chain, { now })
+    const bytes = Uint8Array.from(atob(header.slice('FOC-Grant '.length).replace(/-/g, '+').replace(/_/g, '/')), (c) =>
+      c.charCodeAt(0)
+    )
+    assert.equal(decodePresentation(bytes).request.pieceCid, undefined)
+    for (const pieceCid of [PIECE, PIECE.subarray(1)]) {
+      assert.equal((await verifyPresentation(bytes, { pieceCid, piece: labels(), chainId, now })).bearer, a.address)
+    }
+    await assert.rejects(authorizationHeader(a, chain, { pieceCid: new Uint8Array(), now }), /non-empty bytes/)
+    await assert.rejects(authorizationHeader(a, chain, { now } as never), /needs a piece CID/)
+    await assert.rejects(signRequest(a, chain, { expires: now + 120, now } as never), /needs a piece CID/)
+
+    // It holds for the grant it was signed for only, even under another grant with the same final bearer
+    const { chain: narrow } = await root('group:team', 0)
+    const scoped = await signScopeRequest(a, narrow, { expires: now + 120, now })
+    assert.equal(scoped.pieceCid, undefined)
+    // A per-piece request keeps a required pieceCid in its type
+    const named: Uint8Array = (await signRequest(a, narrow, { pieceCid: PIECE, expires: now + 120, now })).pieceCid
+    assert.deepEqual(named, PIECE)
+    await verifyPresentation(encodePresentation(narrow, scoped), {
+      pieceCid: PIECE,
+      piece: labels('team'),
+      chainId,
+      now,
+    })
+    await assert.rejects(
+      verifyPresentation(encodePresentation(chain, scoped), { pieceCid: PIECE, piece: labels('other'), chainId, now }),
+      (err: unknown) => err instanceof KeysmithError && err.code === 'wrong-signer'
     )
   })
 
