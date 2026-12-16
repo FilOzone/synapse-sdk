@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.3.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.3.0...synapse-sdk-v3.3.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **synapse-sdk:** accept uploads down to 1 byte ([32b28c3](https://github.com/FilOzone/synapse-sdk/commit/32b28c3623fa0188cfc6d2b85fdf2b90c23b3e67)), refs [#1151](https://github.com/FilOzone/synapse-sdk/issues/1151)
+* **synapse-sdk:** validate Uint8Array size before batched upload ([69a5873](https://github.com/FilOzone/synapse-sdk/commit/69a5873a4fd098460e750ca22eafae18414940b8))
+
 ## [3.3.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.2.1...synapse-sdk-v3.3.0) (2026-12-16)
 
 
