@@ -44,14 +44,18 @@ const { chain, nodeKey } = await Keysmith.rootClaim(account, {
   groupKey,
   node: 'group:agent-memory',
   bearer: sessionAddress,
-  maxDepth: 1, // the session key may delegate one more level; 0 forbids it
+  // The session key may delegate one more level, to a sub-agent say. 0 means a stolen session key can't hand out
+  // access of its own, so use the smallest number your app needs.
+  maxDepth: 1,
   expires: Math.floor(Date.now() / 1000) + 24 * 60 * 60, // unix seconds: use the session key's expiry
 })
 const grant = await Keysmith.wrapTo(sessionPublicKey, nodeKey, Keysmith.grantDescriptor(ref, 'group:agent-memory'))
 
-// Bytes to send or store. Use Base64 or similar over a text channel.
+// Bytes to send or store.
 const delivery = Keysmith.encodeDelivery(chain, grant)
 ```
+
+Over a text channel, send a delivery as `fgr1_` followed by the unpadded base64url of its bytes. That's the form the Filecoin Pay Console hands out and `filecoin-pin login --grant` reads, so other tools can open what your app sends.
 
 The delivery covers reading: decrypting, and fetching from restricted data sets until the claim expires. To store encrypted data the session key also needs the `CreateDataSet` and `AddPieces` [permissions](/developer-guides/session-keys/#permissions). Always keep the two in step: the Filecoin Pay Console does this for you on `filecoin-pin login`, but if you do your own session key management or use the owner key directly, you'll need to take care of this yourself.
 
@@ -59,11 +63,12 @@ The delivery covers reading: decrypting, and fetching from restricted data sets 
 
 The recipient opens the delivery with its private key. [`openDelivery()`](/reference/filoz/keysmith/functions/opendelivery/) checks the chain's signatures, expiry and narrowing, that the recipient is its final bearer, and that the key matches the commitment the owner signed. [`writeTarget()`](/reference/filoz/keysmith/functions/writetarget/) then picks the key for a new piece: it takes the group key id from the grant and refuses a group the grant does not cover.
 
-Anyone can send anyone a delivery, so check that it names the owner and group key id you expect before writing with it.
+Anyone can send anyone a delivery, so check that it names the owner, group key id and network you expect before writing with it. `openDelivery()` can't check the network for you, as it doesn't know which one you're on.
 
 ```ts twoslash
 // @lib: esnext,dom
 import * as Keysmith from '@filoz/keysmith'
+import { calibration } from '@filoz/synapse-sdk'
 import * as fee from 'filecoin-encryption-envelope'
 import type { Hex } from 'viem'
 
@@ -79,6 +84,9 @@ declare function fromCar(car: Uint8Array): Promise<Uint8Array>
 const { key, grant, claim } = await Keysmith.openDelivery(sessionPrivateKey, delivery)
 if (claim.owner.toLowerCase() !== expected.owner.toLowerCase() || claim.groupKeyId !== expected.groupKeyId) {
   throw new Error('This delivery is for another group key')
+}
+if (claim.chainId !== BigInt(calibration.id)) {
+  throw new Error('This delivery is for another network')
 }
 
 // Encrypt a new piece in the agent-memory group, packed CAR-in-CAR.
@@ -193,7 +201,9 @@ A piece grant is a bare grant, with no claim chain: it decrypts the piece, but c
 
 ### Share link a single piece
 
-A **share link** shares one piece with someone who has no key pair, such as a person opening a link in a browser. It is a piece grant wrapped to a throwaway key pair made for that link. The throwaway private key, the **access key**, is handed over too, so whoever holds both can read the piece, like a bearer token.
+A **share link** shares one piece with someone who has no key pair, such as a person opening a link in a browser. It's a delivery for that piece, made out to a throwaway key pair created just for the link: the piece's key wrapped to it, and a claim naming it as the bearer. The throwaway private key, the **access key**, is handed over too, so whoever holds both can read the piece, like a bearer token.
+
+Because the access key is also the chain's bearer, it can fetch the piece from a restricted data set as well as decrypt it: the viewer signs a fresh request with it, as in [Fetch a gated piece](/developer-guides/encryption/access-control/#fetch-a-gated-piece). A restricted piece can't be fetched through a public gateway, so the link also carries the providers that hold it.
 
 * **Open link:** the link carries the access key, so the link alone opens the piece, like "anyone with the link".
 * **Restricted link:** the access key is sent separately, by another channel, so the link alone opens nothing.
@@ -204,18 +214,17 @@ The key material sits in the URL fragment, which browsers do not send to any ser
 
 ## From the command line
 
-:::note[]
-At the current time the packaged `filecoin-pin` utility and Filecoin Pay login console only support sharing the entire group key, meaning that all delegated sessions have access to all data in a user's dataset. However the Keysmith API supports finer-grained sharing of just a subset of data uploads for fine-grained encryption control.
-:::
-
-Filecoin Pin encrypts, shares and decrypts without any code:
+Filecoin Pin encrypts, shares and decrypts without any code. A session key can be given the whole group key, or just one group with `--group`:
 
 ```sh
-# Log in with a session key that can encrypt. The console sends it a grant.
+# Log in with a session key that can encrypt. The console sends it a delivery as `fgr1_…` text.
 filecoin-pin login --scopes createDataSet,addPieces,encrypt
+filecoin-pin login --group team/design   # only this group and those beneath it
 
 # Encrypt and upload, then share one upload.
 filecoin-pin add ./report.pdf --encrypt
+filecoin-pin add ./report.pdf --private                        # to a restricted data set
+filecoin-pin add ./report.pdf --private --group team/design    # under one group
 filecoin-pin get-share-link <encrypted-root-cid>               # open link
 filecoin-pin get-share-link <encrypted-root-cid> --restricted  # link and a separate access key
 

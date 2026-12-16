@@ -156,7 +156,7 @@ owner wallet ──root claim──▶ session key ──link──▶ sub-agent
 
 * **The grant decrypts; the chain fetches.** A grant on its own is enough to decrypt, but nothing in it shows who made it, and a Storage Provider cannot check it. The chain proves the owner allowed this bearer, and providers check it before serving [restricted data sets](/developer-guides/encryption/access-control/).
 * **They check each other.** Each link commits to its node's key, so `openDelivery()` checks that the unwrapped key is the one the claim's signer committed to, and that the recipient is the chain's final bearer.
-* **The key never travels to a provider.** To fetch, the bearer signs a short-lived request for the CID it fetches and sends it with the chain as a *presentation*, in the `Authorization` header. The grant stays with the bearer.
+* **The key never travels to a provider.** To fetch, the bearer signs a short-lived request for the CID it fetches and sends it with the chain as a *presentation*, in the `Authorization` header. The grant stays with the bearer. (A [scope request](/developer-guides/encryption/access-control/#scope-requests) leaves the CID out and covers everything the chain reaches, for moving many pieces at once.)
 * **Use deliveries by default.** A bare grant suits encryption-only sharing, such as a [share link's](/developer-guides/encryption/share-encrypted-data/#share-link-a-single-piece) access key. Anything that may fetch from a restricted data set needs a delivery.
 
 The recipient's key-agreement public key comes from [`publicKeyOf()`](/reference/filoz/keysmith/functions/publickeyof/), derived from its private key. It is not the public key behind its address, so the recipient publishes it alongside its address.

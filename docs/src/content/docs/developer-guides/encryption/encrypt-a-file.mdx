@@ -42,8 +42,8 @@ cd filecoin-encryption
 npm init -y
 npm pkg set type=module
 npm pkg set overrides.zod=4.6.6
-npm install @filoz/synapse-sdk@2.0.2 @filoz/keysmith@0.2.0 filecoin-encryption-envelope@0.1.0 viem@2.55.19 \
-  @ipld/car@5.4.7 @ipld/dag-pb@4.1.7 ipfs-unixfs-importer@16.1.5 ipfs-unixfs-exporter@15.0.4 multiformats@14.0.5
+npm install @filoz/synapse-sdk@3.2.1 @filoz/keysmith@0.3.0 filecoin-encryption-envelope@0.1.2 viem@2.58.10 \
+  @ipld/car@5.4.7 @ipld/dag-pb@4.1.7 ipfs-unixfs-importer@16.1.5 ipfs-unixfs-exporter@15.0.4 multiformats@14.0.8
 printf '.env\nnode_modules/\n' > .gitignore
 ```
 
@@ -85,7 +85,9 @@ file or folder
 2. **Envelope.** Encrypt the inner CAR with FEE, setting `contentType` to `application/vnd.ipld.car` and `appMetadata` to Keysmith's [`pieceMetadata()`](/reference/filoz/keysmith/functions/piecemetadata/).
 3. **Outer CAR.** Import the envelope as a single UnixFS file, and upload it as a CAR file as the piece. Its root CID is the upload's *encrypted root CID*, which IPFS gateways serve when the data set has IPFS indexing and is not [restricted](/developer-guides/encryption/access-control/).
 
-The example below builds this for one file, with `toCar()` and `fromCar()` helpers at the end of the script. For a folder, the inner CAR holds the whole tree: use `filecoin-pin add --encrypt`, or follow [the full format description](https://github.com/filecoin-project/filecoin-pin/blob/master/documentation/encryption.md#format-for-integrators). A shared package for reading and writing it is planned ([#1040](https://github.com/FilOzone/synapse-sdk/issues/1040)).
+The example below builds this for one file, with `toCar()` and `fromCar()` helpers at the end of the script. For a folder, the inner CAR holds the whole tree: use `filecoin-pin add --encrypt`, or follow [the full format description](https://github.com/filecoin-project/filecoin-pin/blob/master/documentation/encryption.md#format-for-integrators). The [`@filecoin-project/encryption`](https://www.npmjs.com/package/@filecoin-project/encryption) package reads and writes it too, if you'd rather not carry your own helpers.
+
+`toCar()` writes the root block first, while Filecoin Pin writes it last. Both are valid CARs with the same root CID, and providers and readers take either. The piece CID covers the CAR's exact bytes, though, so the same content packed both ways ends up with two different piece CIDs.
 
 Note: once encrypted, the inner car is treated as a single entry to fetch all or none of. Fetching sub-graphs or individual files from an encrypted folder is not supported. If individual fetching is required, encrypt and upload files separately.
 
@@ -139,7 +141,9 @@ const envelope = await through(inner, fee.encrypt({
   contentType: 'application/vnd.ipld.car',
 }))
 const piece = await toCar(envelope)
-const metadata = Keysmith.dataSetMetadata(ref, commitment)
+const [encryptedRoot] = await (await CarReader.fromBytes(piece)).getRoots()
+// foc/enc marks the data set as encrypted for other tools; withIPFSIndexing lets gateways find the encrypted root.
+const metadata = { ...Keysmith.dataSetMetadata(ref, commitment), 'foc/enc': '1', withIPFSIndexing: '' }
 const contexts = await synapse.storage.createContexts({ metadata })
 const preparation = await synapse.storage.prepare({
   context: contexts,
@@ -148,8 +152,12 @@ const preparation = await synapse.storage.prepare({
 if (preparation.transaction) await preparation.transaction.execute()
 
 // 3. Upload with the default two copies and check the result.
-const result = await synapse.storage.upload(piece, { metadata })
+const result = await synapse.storage.upload(piece, {
+  metadata,
+  pieceMetadata: { ipfsRootCID: String(encryptedRoot) },
+})
 console.log('PieceCID:', result.pieceCid.toString())
+console.log('Encrypted root CID:', String(encryptedRoot))
 console.log('Data sets:', result.copies.map(copy => copy.dataSetId.toString()))
 if (!result.complete) {
   throw new Error(`Incomplete upload: stored ${result.copies.length} of ${result.requestedCopies} requested copies`)
@@ -265,9 +273,9 @@ Storage preparation uses the size of the piece, including the CAR, envelope and 
 node --env-file=.env encrypt-file.ts
 ```
 
-Success prints a PieceCID, the replica data set IDs, and a verification message. `restored.txt` matches `sample.txt` byte for byte. Because the piece is CAR-in-CAR, `filecoin-pin decrypt` also opens it with the same account. Keep the PieceCID and data set IDs to retrieve this upload later.
+Success prints a PieceCID, the encrypted root CID, the replica data set IDs, and a verification message. `restored.txt` matches `sample.txt` byte for byte. Because the piece is CAR-in-CAR, `filecoin-pin decrypt` also opens it with the same account. Keep the PieceCID and data set IDs to retrieve this upload later.
 
-Each run creates a new group key and new data sets. In an application, read and reuse existing data set metadata when adding files to that group key. Generate a fresh salt and piece key for every encryption attempt.
+Each run creates a new group key and new data sets. In an application, stick to one group key per owner, and read and reuse existing data set metadata when adding files to it. Filecoin Pin and the Filecoin Pay Console pick the owner's oldest group key that has data sets, or for a new owner a default id, `keccak256(utf8("filecoin/default-group-key") ‖ owner)[0:16]`. Do the same and your app shares group keys with those tools, rather than scattering new ones. Generate a fresh salt and piece key for every encryption attempt.
 
 ## If the example fails
 
