@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.0](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.2.1...synapse-sdk-v3.3.0) (2026-12-16)
+
+
+### Features
+
+* **synapse-sdk:** restricted uploads with pullAuthorization for copies ([1c4f278](https://github.com/FilOzone/synapse-sdk/commit/1c4f27823f04e3364b297c40dd0f43fc2a824c32))
+
 ## [3.2.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.2.0...synapse-sdk-v3.2.1) (2026-12-15)
 
 
