@@ -154,7 +154,7 @@ const header = await Keysmith.scopeAuthorizationHeader(account, chain, { expires
 
 It's also dangerous. Whoever sees the header, including the provider you send it to, can fetch anything the chain reaches until it expires, not just the pieces you had in mind. So use it sparingly: only where the recipient may fetch all of that anyway, with the narrowest chain that covers the job and a short `expiresIn`. Everywhere else, name the piece.
 
-A scope request is signed for its own chain. Presented with any other chain, even one held by the same bearer, it's refused.
+A scope request is signed for its own claim chain. Presented with any other claim chain, even one granted to the same bearer, it's refused.
 
 ### What the provider checks
 
