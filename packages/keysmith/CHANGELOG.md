@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.3.0...keysmith-v0.3.1) (2026-12-16)
+
+
+### Features
+
+* **keysmith:** scope requests that cover every piece under a group key ([dc84215](https://github.com/FilOzone/synapse-sdk/commit/dc84215f6dacc04807d389d1d0bfc9f23effa735))
+
 ## [0.3.0](https://github.com/FilOzone/synapse-sdk/compare/keysmith-v0.2.1...keysmith-v0.3.0) (2026-12-08)
 
 
