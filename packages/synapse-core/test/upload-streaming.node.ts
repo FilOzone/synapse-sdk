@@ -67,6 +67,79 @@ function drainBody(req: Request): Promise<unknown> {
 }
 
 describe('uploadPieceStreaming over HTTP', () => {
+  it('streams bytes to the server before the source stream closes', async () => {
+    const firstChunk = new Uint8Array(64).fill(0x11)
+    const secondChunk = new Uint8Array(64).fill(0x22)
+    const expected = new Uint8Array(firstChunk.length + secondChunk.length)
+    expected.set(firstChunk, 0)
+    expected.set(secondChunk, firstChunk.length)
+
+    const firstBytesArrived = Promise.withResolvers<void>()
+    const receivedChunks: Buffer[] = []
+    let sourceClosed = false
+    let arrivedBeforeClose = false
+
+    const server = createServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/pdp/piece/uploads') {
+        req.resume()
+        req.on('end', () => {
+          res.writeHead(201, { Location: '/pdp/piece/uploads/0123abcd' }).end()
+        })
+        return
+      }
+      if (req.method === 'PUT') {
+        req.on('data', (chunk: Buffer) => {
+          if (receivedChunks.length === 0) {
+            arrivedBeforeClose = !sourceClosed
+            firstBytesArrived.resolve()
+          }
+          receivedChunks.push(chunk)
+        })
+        req.on('end', () => {
+          res.writeHead(204).end()
+        })
+        return
+      }
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end('{}')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const serviceURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`
+
+    try {
+      const data = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(firstChunk)
+          // Only close once the server has observed the first chunk in flight.
+          let timer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              firstBytesArrived.promise,
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error('server did not receive bytes before source closed')), 2_000)
+              }),
+            ])
+          } finally {
+            clearTimeout(timer)
+          }
+          controller.enqueue(secondChunk)
+          sourceClosed = true
+          controller.close()
+        },
+      })
+
+      const result = await uploadPieceStreaming({ serviceURL, data })
+      assert.isTrue(arrivedBeforeClose)
+      assert.strictEqual(result.size, expected.length)
+      assert.strictEqual(result.pieceCid.toString(), (await Piece.calculate(expected)).toString())
+      assert.deepStrictEqual(new Uint8Array(Buffer.concat(receivedChunks)), expected)
+    } finally {
+      server.close()
+    }
+  })
+
   it('does not buffer the streamed body', async function () {
     this.timeout(60_000)
     const total = 512 * MiB
