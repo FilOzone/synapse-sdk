@@ -58,9 +58,7 @@ Pieces in a restricted data set are served only from `/download/<cid>`, where `<
 
 ## Store more than one copy
 
-Each extra copy is made by a second provider pulling the piece from the first one's `/download` path, so that provider needs a grant too. Pass `transformSourceUrl` to `upload()`, and add one to the URL. The SDK calls it when it sends the pull request, and calls it again if the provider has to retry later, so return a fresh header each time.
-
-Put the header in the URL as userinfo, `FOC%20Grant:<token>@`. The pulling provider sends it on to the source as its `Authorization` header.
+Each extra copy is made by a second provider pulling the piece from the first one's `/download` path, so that provider needs a grant too. Pass `pullAuthorization` to `upload()`. It returns an `Authorization` header, which the SDK sends with each pull request and the pulling provider passes on when it fetches the pieces. A pull request can carry several pieces, so the header is a [scope request](#scope-requests), which covers every piece the chain reaches.
 
 ```ts twoslash
 // @lib: esnext,dom
@@ -75,7 +73,7 @@ declare const groupKey: Uint8Array
 declare const metadata: Record<string, string> // as above, with read: restricted
 declare const piece: Uint8Array
 // ---cut---
-// A claim for the uploader itself, which signs the pull requests' grants.
+// A claim for the uploader itself, which signs the pull requests' headers.
 const { chain } = await Keysmith.rootClaim(account, {
   ...ref,
   chainId: BigInt(calibration.id),
@@ -89,17 +87,13 @@ const { chain } = await Keysmith.rootClaim(account, {
 const result = await synapse.storage.upload(piece, {
   metadata,
   copies: 2,
-  transformSourceUrl: async (url, pieceCid) => {
-    const header = await Keysmith.authorizationHeader(account, chain, { pieceCid: pieceCid.bytes })
-    const withGrant = new URL(url)
-    withGrant.username = 'FOC%20Grant'
-    withGrant.password = header.slice('FOC-Grant '.length)
-    return withGrant.toString()
-  },
+  pullAuthorization: () => Keysmith.scopeAuthorizationHeader(account, chain, { expiresIn: 120 }),
 })
 ```
 
-Without `transformSourceUrl`, a restricted upload of more than one copy is refused before anything is sent. This signs a request for each piece. When a lot of pieces move at once, a [scope request](#scope-requests) covers them all with one signature.
+The SDK calls `pullAuthorization` when it sends a pull request, and again if the provider asks it to retry later, so a short `expiresIn` is enough. For those two minutes, the pulling provider can fetch anything under the group key, not just this upload. [Scope requests](#scope-requests) explains when that's acceptable.
+
+Without `pullAuthorization`, a restricted upload of more than one copy is refused before anything is sent.
 
 ## Give a reader a delivery
 
@@ -140,7 +134,7 @@ A header names one CID and expires within five minutes (four by default), so mak
 
 ## Scope requests
 
-A scope request leaves the CID out. [`scopeAuthorizationHeader()`](/reference/filoz/keysmith/functions/scopeauthorizationheader/) makes one: a single header that fetches every piece the chain reaches until it expires. It's useful where many pieces move at once, such as one provider copying a data set from another: one signature covers the whole batch instead of one per piece.
+A scope request leaves the CID out. [`scopeAuthorizationHeader()`](/reference/filoz/keysmith/functions/scopeauthorizationheader/) makes one: a single header that fetches every piece the chain reaches until it expires. It's useful where many pieces move at once, such as one provider copying pieces from another: one signature covers the whole batch instead of one per piece. That's why `pullAuthorization` uses one.
 
 ```ts twoslash
 // @lib: esnext,dom
