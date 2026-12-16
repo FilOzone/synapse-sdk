@@ -17,7 +17,17 @@
  *   - Final session key signs a request for a piece to prove it holds the key delegated to
  */
 import { decode, encode } from 'cborg'
-import { type Address, bytesToHex, getAddress, type Hex, hexToBytes, isAddress, recoverTypedDataAddress } from 'viem'
+import {
+  type Address,
+  bytesToHex,
+  getAddress,
+  type Hex,
+  hashTypedData,
+  hexToBytes,
+  isAddress,
+  recoverTypedDataAddress,
+  type TypedDataDefinition,
+} from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import {
   assertFormatVersion,
@@ -88,6 +98,40 @@ export const READ_REQUEST_TYPES = {
     { name: 'expires', type: 'uint64' },
   ],
 } as const
+/** A request for any piece a grant reaches. `grant` is the ReadGrant hash of the chain's final link. */
+export const READ_SCOPE_REQUEST_TYPES = {
+  ReadScopeRequest: [
+    { name: 'chainId', type: 'uint256' },
+    { name: 'grant', type: 'bytes32' },
+    { name: 'expires', type: 'uint64' },
+  ],
+} as const
+
+/** The typed data a request is signed as: a ReadRequest for one piece, or a ReadScopeRequest bound to `chain`. */
+function requestTypedData(chain: ClaimChain, pieceCid: Uint8Array | undefined, expires: number): TypedDataDefinition {
+  if (pieceCid !== undefined) {
+    return {
+      domain: DOMAIN,
+      types: READ_REQUEST_TYPES,
+      primaryType: 'ReadRequest',
+      message: { chainId: chain.chainId, pieceCid: bytesToHex(pieceCid), expires: BigInt(expires) },
+    } as const
+  }
+  const last = chain.links[chain.links.length - 1]
+  if (last === undefined) throw new KeysmithError('malformed', 'A chain has at least one link')
+  const grant = hashTypedData({
+    domain: DOMAIN,
+    types: READ_GRANT_TYPES,
+    primaryType: 'ReadGrant',
+    message: grantMessage(chain, last),
+  })
+  return {
+    domain: DOMAIN,
+    types: READ_SCOPE_REQUEST_TYPES,
+    primaryType: 'ReadScopeRequest',
+    message: { chainId: chain.chainId, grant, expires: BigInt(expires) },
+  } as const
+}
 
 /** One link: what its bearer may read, and how much further they may delegate. */
 export interface Claim {
@@ -120,6 +164,13 @@ export interface ReadRequest {
   pieceCid: Uint8Array // The piece asked for, as a binary CID
   expires: number // Unix seconds; at most MAX_REQUEST_LIFETIME ahead
   signature: Hex // The final bearer's EIP-712 ReadRequest signature
+}
+
+/** A request for every piece its chain reaches, signed by the chain's final bearer. */
+export interface ReadScopeRequest {
+  pieceCid?: never
+  expires: number // Unix seconds; at most MAX_REQUEST_LIFETIME ahead
+  signature: Hex // The final bearer's EIP-712 ReadScopeRequest signature
 }
 
 /**
@@ -464,10 +515,31 @@ export async function signRequest(
   chain: ClaimChain,
   input: { pieceCid: Uint8Array; expires: number; now?: number }
 ): Promise<ReadRequest> {
+  if (input.pieceCid === undefined) throw new KeysmithError('malformed', 'A request needs a piece CID')
+  return (await signAnyRequest(signer, chain, input)) as ReadRequest
+}
+
+/**
+ * Sign a scope request, as the chain's final bearer: it serves every piece the chain reaches until it expires.
+ * It is a bearer token for the chain's whole scope, so use it sparingly. See {@link scopeAuthorizationHeader}.
+ *
+ * @throws As {@link signRequest} does.
+ */
+export async function signScopeRequest(
+  signer: ClaimSigner,
+  chain: ClaimChain,
+  input: { expires: number; now?: number }
+): Promise<ReadScopeRequest> {
+  return (await signAnyRequest(signer, chain, { expires: input.expires, now: input.now })) as ReadScopeRequest
+}
+
+async function signAnyRequest(
+  signer: ClaimSigner,
+  chain: ClaimChain,
+  input: { pieceCid?: Uint8Array; expires: number; now?: number }
+): Promise<ReadRequest | ReadScopeRequest> {
   safeChainId(chain.chainId)
-  if (!isUint8Array(input.pieceCid)) {
-    throw new KeysmithError('malformed', 'A request needs a piece CID')
-  }
+  assertRequestPiece(input.pieceCid)
   const now = input.now ?? Math.floor(Date.now() / 1000)
   if (!Number.isSafeInteger(input.expires) || input.expires < 0 || !Number.isSafeInteger(now) || now < 0) {
     throw new KeysmithError('malformed', 'A request expiry and now must be whole Unix seconds', {
@@ -482,19 +554,15 @@ export async function signRequest(
       { value: input.expires }
     )
   }
-  const signature = normalSignature(
-    await signer.signTypedData({
-      domain: DOMAIN,
-      types: READ_REQUEST_TYPES,
-      primaryType: 'ReadRequest',
-      message: {
-        chainId: chain.chainId,
-        pieceCid: bytesToHex(input.pieceCid),
-        expires: BigInt(input.expires),
-      },
-    })
-  )
-  return { pieceCid: input.pieceCid, expires: input.expires, signature }
+  const signature = normalSignature(await signer.signTypedData(requestTypedData(chain, input.pieceCid, input.expires)))
+  return { ...(input.pieceCid === undefined ? {} : { pieceCid: input.pieceCid }), expires: input.expires, signature }
+}
+
+/** A request's piece CID is absent, or non-empty bytes. */
+function assertRequestPiece(pieceCid: unknown): void {
+  if (pieceCid !== undefined && !(isUint8Array(pieceCid) && pieceCid.length > 0)) {
+    throw new KeysmithError('malformed', "A request's piece CID is non-empty bytes", { value: pieceCid })
+  }
 }
 
 // ── coverage ─────────────────────────────────────────────────────────────
@@ -625,6 +693,30 @@ export async function authorizationHeader(
   chain: ClaimChain,
   input: { pieceCid: Uint8Array; expiresIn?: number; now?: number }
 ): Promise<string> {
+  if (input.pieceCid === undefined) throw new KeysmithError('malformed', 'A request needs a piece CID')
+  return anyAuthorizationHeader(signer, chain, input)
+}
+
+/**
+ * The `Authorization` header for a scope request: one header that serves every piece the chain reaches until it
+ * expires, `expiresIn` seconds after `now` (default 240). Anyone who sees it can read the chain's whole scope until
+ * then, so use it sparingly. See the README's "Scope requests".
+ *
+ * @throws As {@link authorizationHeader} does.
+ */
+export async function scopeAuthorizationHeader(
+  signer: ClaimSigner,
+  chain: ClaimChain,
+  input: { expiresIn?: number; now?: number } = {}
+): Promise<string> {
+  return anyAuthorizationHeader(signer, chain, { expiresIn: input.expiresIn, now: input.now })
+}
+
+async function anyAuthorizationHeader(
+  signer: ClaimSigner,
+  chain: ClaimChain,
+  input: { pieceCid?: Uint8Array; expiresIn?: number; now?: number }
+): Promise<string> {
   const now = input.now ?? Math.floor(Date.now() / 1000)
   const expiresIn = input.expiresIn ?? MAX_REQUEST_LIFETIME - SKEW
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(expiresIn) || expiresIn < 1) {
@@ -633,7 +725,11 @@ export async function authorizationHeader(
     })
   }
   const expires = now + expiresIn
-  const request = await signRequest(signer, chain, { pieceCid: input.pieceCid, expires, now })
+  const request = await signAnyRequest(signer, chain, {
+    ...(input.pieceCid === undefined ? {} : { pieceCid: input.pieceCid }),
+    expires,
+    now,
+  })
   return `FOC-Grant ${base64url(encodePresentation(chain, request))}`
 }
 
@@ -805,7 +901,7 @@ export async function verifyPresentation(
   if (chain.chainId !== options.chainId) {
     throw new KeysmithError('not-covered', 'The chain names another network', { value: chain.chainId })
   }
-  if (!bytesEqual(request.pieceCid, options.pieceCid)) {
+  if (request.pieceCid !== undefined && !bytesEqual(request.pieceCid, options.pieceCid)) {
     throw new KeysmithError('piece-mismatch', 'The request names another piece')
   }
   if (outsideRequestWindow(request.expires, now)) {
@@ -818,14 +914,7 @@ export async function verifyPresentation(
   let signer: Address
   try {
     signer = await recoverTypedDataAddress({
-      domain: DOMAIN,
-      types: READ_REQUEST_TYPES,
-      primaryType: 'ReadRequest',
-      message: {
-        chainId: chain.chainId,
-        pieceCid: bytesToHex(request.pieceCid),
-        expires: BigInt(request.expires),
-      },
+      ...requestTypedData(chain, request.pieceCid, request.expires),
       signature: request.signature,
     })
   } catch (cause) {
@@ -1206,19 +1295,20 @@ export function decodeDelivery(bytes: Uint8Array): { chain: ClaimChain; grant: G
 }
 
 /** A presentation: sent to a provider with each gated request, as `Authorization: FOC-Grant <base64url>`. */
-export function encodePresentation(chain: ClaimChain, request: ReadRequest): Uint8Array {
-  if (!isUint8Array(request.pieceCid)) {
-    throw new KeysmithError('malformed', 'A request needs a piece CID')
-  }
+export function encodePresentation(chain: ClaimChain, request: ReadRequest | ReadScopeRequest): Uint8Array {
+  assertRequestPiece(request.pieceCid)
   const req = new Map<number, unknown>([
-    [0, request.pieceCid],
+    ...(request.pieceCid === undefined ? [] : [[0, request.pieceCid] as const]),
     [1, unixSeconds(request.expires, 'expires')],
     [2, hexBytesField(request.signature, 65, "The request's signature", undefined, 'invalid-signature')],
   ])
   return encode([2, encodeChainLinks(chain), req])
 }
 
-export function decodePresentation(bytes: Uint8Array): { chain: ClaimChain; request: ReadRequest } {
+export function decodePresentation(bytes: Uint8Array): {
+  chain: ClaimChain
+  request: ReadRequest | ReadScopeRequest
+} {
   const [, chain, req] = decodeArray(bytes, 'presentation')
   if (!(req instanceof Map)) throw new KeysmithError('malformed', 'A request is a map', { value: req })
   for (const key of req.keys()) {
@@ -1227,13 +1317,11 @@ export function decodePresentation(bytes: Uint8Array): { chain: ClaimChain; requ
     }
   }
   const pieceCid = req.get(0)
-  if (!(pieceCid instanceof Uint8Array)) {
-    throw new KeysmithError('malformed', 'A request needs a piece CID', { value: pieceCid })
-  }
+  if (req.has(0)) assertRequestPiece(pieceCid instanceof Uint8Array ? pieceCid : null)
   return {
     chain: decodeChainLinks(chain),
     request: {
-      pieceCid,
+      ...(req.has(0) ? { pieceCid: pieceCid as Uint8Array } : {}),
       expires: uintField(req, 1, "The request's expiry"),
       signature: signatureField(req as Map<number, unknown>, 2, "The request's signature"),
     },
