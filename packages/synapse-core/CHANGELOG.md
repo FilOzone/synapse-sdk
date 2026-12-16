@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.3](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.2...synapse-core-v0.13.3) (2026-12-16)
+
+
+### Features
+
+* **synapse-core:** restricted data sets and pull authorization ([112b94c](https://github.com/FilOzone/synapse-sdk/commit/112b94c545129b535f28d739582602b3bce74dc8))
+
+
+### Bug Fixes
+
+* **core:** detect streaming fetch body support on Deno and Bun ([#1223](https://github.com/FilOzone/synapse-sdk/issues/1223)) ([ce09179](https://github.com/FilOzone/synapse-sdk/commit/ce0917949faee78936d785a555363baa3dcba494)), refs [#1218](https://github.com/FilOzone/synapse-sdk/issues/1218)
+
 ## [0.13.2](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.1...synapse-core-v0.13.2) (2026-12-15)
 
 
