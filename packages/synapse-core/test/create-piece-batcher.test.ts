@@ -270,6 +270,48 @@ describe('createPieceBatcher', () => {
     assert.equal(streamed.txHash, uploaded.txHash)
   })
 
+  it('should upload with the read mode of the data set', async () => {
+    server.use(
+      ...streamingUploadHandlers({ baseUrl: pdpBase, read: 'restricted' }),
+      findAnyPieceHandler(true, { baseUrl: pdpBase }),
+      addPiecesCaptureHandler(() => undefined)
+    )
+    const batcher = createPieceBatcher(client, {
+      dataSet: { ...createDataSet(), metadata: { read: 'restricted' } },
+      wait: { kind: 'limiter' },
+    })
+    const uploaded = batcher.upload({ data: new Uint8Array(127).fill(1), pieceCid: pieceCidA })
+    await batcher.close()
+    await uploaded
+  })
+
+  it('should upload with the read mode of the data set it will create', async () => {
+    server.use(
+      ...streamingUploadHandlers({ baseUrl: pdpBase, read: 'restricted' }),
+      findAnyPieceHandler(true, { baseUrl: pdpBase })
+    )
+    const batcher = createPieceBatcher(client, { ...newDataSetOptions, metadata: { read: 'restricted' } })
+    // Stop each piece once it is parked: only the upload is checked here.
+    await assert.rejects(
+      batcher.upload({
+        data: new Uint8Array(127).fill(1),
+        pieceCid: pieceCidA,
+        onParked: () => {
+          throw new Error('parked')
+        },
+      }),
+      /^Error: parked$/
+    )
+    await batcher.close()
+  })
+
+  it('should refuse an unknown read mode when created', () => {
+    assert.throws(
+      () => createPieceBatcher(client, { ...newDataSetOptions, metadata: { read: 'private' } }),
+      ValidationError
+    )
+  })
+
   it('should flush after one macrotask when wait is delay 0', async () => {
     const bodies: addPiecesApiRequest.RequestBody[] = []
     server.use(addPiecesCaptureHandler((body) => bodies.push(body)))
@@ -1107,6 +1149,44 @@ describe('createPieceBatcher', () => {
       assert.ok(failed?.status === 'rejected' && PullError.is(failed.reason))
       assert.equal(addBodies.length, 1)
       assert.equal(addBodies[0]?.pieces.length, 2)
+    })
+
+    it('should send pulls with different authorization in separate requests, each with its header', async () => {
+      const pulls: { header: string | null; pieces: string[] }[] = []
+      server.use(
+        // Records the header, then falls through to the per-piece handler
+        http.post(`${pdpBase}/pdp/piece/pull`, async ({ request }) => {
+          const body = (await request.clone().json()) as PullRequestCapture
+          pulls.push({
+            header: request.headers.get('authorization'),
+            pieces: body.pieces.map((piece) => piece.pieceCid),
+          })
+        }),
+        pullPiecesPerPieceHandler(() => 'complete', undefined, { baseUrl: pdpBase }),
+        addPiecesCaptureHandler(() => undefined)
+      )
+      const calls = { a: 0, b: 0 }
+      const a = async () => `FOC-Grant a${++calls.a}`
+      const b = async () => `FOC-Grant b${++calls.b}`
+      const [p0, p1, p2] = pullCids.slice(0, 3) as [PieceCID, PieceCID, PieceCID]
+
+      const batcher = createPieceBatcher(client, { dataSet: createDataSet(), wait: { kind: 'limiter' } })
+      const pulled = Promise.all([
+        batcher.pull({ pieceCid: p0, sourceUrl: pullSource(p0), authorization: a }),
+        batcher.pull({ pieceCid: p1, sourceUrl: pullSource(p1), authorization: b }),
+        batcher.pull({ pieceCid: p2, sourceUrl: pullSource(p2), authorization: a }),
+      ])
+      await batcher.close()
+      await pulled
+
+      assert.deepEqual(calls, { a: 1, b: 1 })
+      assert.deepEqual(
+        pulls.sort((x, y) => String(x.header).localeCompare(String(y.header))),
+        [
+          { header: 'FOC-Grant a1', pieces: [p0.toString(), p2.toString()] },
+          { header: 'FOC-Grant b1', pieces: [p1.toString()] },
+        ]
+      )
     })
 
     it('should reject every piece when the pull request itself fails', async () => {

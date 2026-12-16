@@ -5,9 +5,28 @@ import {
   type MetadataArray,
   metadataArrayToObject,
   pieceMetadataObjectToEntry,
+  readModeFromMetadata,
 } from '../src/utils/metadata.ts'
 
 describe('Metadata Utils', () => {
+  describe('readModeFromMetadata', () => {
+    it('defaults to public', () => {
+      assert.strictEqual(readModeFromMetadata(undefined), 'public')
+      assert.strictEqual(readModeFromMetadata({}), 'public')
+      assert.strictEqual(readModeFromMetadata({ read: '' }), 'public')
+    })
+
+    it('trims and ignores case, as Curio does', () => {
+      assert.strictEqual(readModeFromMetadata({ read: 'restricted' }), 'restricted')
+      assert.strictEqual(readModeFromMetadata({ read: ' RESTRICTED\n' }), 'restricted')
+      assert.strictEqual(readModeFromMetadata({ read: 'Public ' }), 'public')
+    })
+
+    it('rejects other values', () => {
+      assert.throws(() => readModeFromMetadata({ read: 'private' }), /must be "public" or "restricted"/)
+    })
+  })
+
   describe('metadataArrayToObject', () => {
     it('should convert metadata array to object', () => {
       const data: MetadataArray = [

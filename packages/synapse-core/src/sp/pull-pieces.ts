@@ -70,6 +70,8 @@ export namespace pullPiecesApiRequest {
     dataSetId?: bigint
     /** Pieces to pull with their source URLs. */
     pieces: PullPieceInput[]
+    /** Returns the request's `Authorization` header. See {@link PullAuthorization}. */
+    authorization?: PullAuthorization
     /** Optional AbortSignal to cancel the request. */
     signal?: AbortSignal
     /** The number of retries. Defaults to 2. */
@@ -130,6 +132,25 @@ async function parsePullResponse(
 }
 
 /**
+ * A `fetch` that sets a new `Authorization` header on each attempt until the SP accepts the pull, then reuses that
+ * header. A grant can expire while a full pull queue (429) clears, so each retry needs a new one. Once the SP has
+ * accepted the pull it keys it by `extraData` and ignores the header, so status polls do not call `authorization`.
+ */
+function authorizationFetch(authorization: PullAuthorization): typeof fetch {
+  let accepted: string | undefined
+  return async (input, init) => {
+    const request = new Request(input, init)
+    const header = accepted ?? (await authorization())
+    request.headers.set('Authorization', header)
+    const response = await fetch(request)
+    if (response.ok) {
+      accepted = header
+    }
+    return response
+  }
+}
+
+/**
  * Initiate a piece pull request or get status of an existing one.
  *
  * POST /pdp/piece/pull
@@ -147,6 +168,7 @@ export async function pullPiecesApiRequest(
 ): Promise<pullPiecesApiRequest.ReturnType> {
   const response = await request.post(serviceURLJoin('pdp/piece/pull', options.serviceURL), {
     json: buildPullRequestBody(options),
+    ...(options.authorization && { fetch: authorizationFetch(options.authorization) }),
     timeout: RETRY_CONSTANTS.TIMEOUT,
     retry: {
       methods: ['post'],
@@ -240,6 +262,7 @@ export async function waitForPullPiecesApiRequest(
 
   const response = await request.post(url, {
     json: buildPullRequestBody(options),
+    ...(options.authorization && { fetch: authorizationFetch(options.authorization) }),
     retry: pullWaitRetryOptions(options),
     poll: {
       limit: RETRY_CONSTANTS.POLL_LIMIT,
@@ -263,12 +286,20 @@ export async function waitForPullPiecesApiRequest(
 }
 
 /**
+ * Returns the `Authorization` header for a pull request, such as a FOC grant (`FOC-Grant <token>`) that lets the SP
+ * fetch every piece in the request from another provider's `/download`. It is called when the request is sent, and
+ * again only if the SP did not accept it (after a 429 or 5xx), never for status polls, so a short-lived grant is
+ * fresh when it arrives.
+ */
+export type PullAuthorization = () => Promise<string>
+
+/**
  * Input piece for a pull request with typed PieceCID.
  */
 export type PullPieceInput = {
   /** PieceCID for the piece */
   pieceCid: PieceCID
-  /** HTTPS URL to pull the piece from (must end in /piece/{pieceCid}) */
+  /** HTTPS URL to pull the piece from (`/public/{pieceCid}`, or `/download/{pieceCid}` with a grant) */
   sourceUrl: string
   /** Optional metadata for the piece */
   metadata?: MetadataObject
@@ -282,6 +313,8 @@ export type BasePullPiecesOptions = {
   serviceURL: string
   /** Pieces to pull with their source URLs. */
   pieces: PullPieceInput[]
+  /** Returns the `Authorization` header for the request. See {@link PullAuthorization}. */
+  authorization?: PullAuthorization
   /** Optional nonce for the add pieces signature. Ignored when extraData is provided. */
   nonce?: bigint
   /** The address of the record keeper. If not provided, the default is the Warm Storage contract address. */
@@ -468,6 +501,7 @@ async function resolvePullParams(
     extraData: options.extraData ?? (await signPullExtraData(client, options)),
     dataSetId: isExistingDataSet(options) ? options.dataSetId : undefined,
     pieces: toPullPieces(options.pieces),
+    authorization: options.authorization,
     signal: options.signal,
   }
 }

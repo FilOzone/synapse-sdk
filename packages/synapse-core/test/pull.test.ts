@@ -393,6 +393,97 @@ describe('Pull', () => {
     })
   })
 
+  describe('authorization', () => {
+    const client = createWalletClient({
+      account: privateKeyToAccount(Mocks.PRIVATE_KEYS.key1),
+      chain: calibration,
+      transport: viemHttp(),
+    })
+    const existing = { serviceURL: TEST_ENDPOINT, dataSetId: 1n, clientDataSetId: 1n, extraData: TEST_EXTRA_DATA }
+    const pieces = [
+      { pieceCid: Piece.from(TEST_PIECE_CID), sourceUrl: `https://other-sp.example.com/download/${TEST_PIECE_CID}` },
+    ]
+    /** Returns a new header on each call. */
+    const grants = () => {
+      let calls = 0
+      const authorization = async () => `FOC-Grant grant${++calls}`
+      return { authorization, calls: () => calls }
+    }
+
+    it('sends the header once and polls with the accepted one', async () => {
+      const headers: (string | null)[] = []
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, ({ request }) => {
+          headers.push(request.headers.get('authorization'))
+          const status = headers.length < 3 ? 'inProgress' : 'complete'
+          return HttpResponse.json(Mocks.pdp.createPullResponse(status, [{ pieceCid: TEST_PIECE_CID }]))
+        })
+      )
+      const { authorization, calls } = grants()
+
+      const result = await waitForPullPieces(client, { ...existing, pieces, authorization, pollInterval: 10 })
+
+      assert.strictEqual(result.status, 'complete')
+      assert.strictEqual(calls(), 1)
+      assert.deepStrictEqual(headers, ['FOC-Grant grant1', 'FOC-Grant grant1', 'FOC-Grant grant1'])
+    })
+
+    it('asks for a new header after a 429, keeping extraData', async () => {
+      const requests: { header: string | null; extraData: string }[] = []
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, async ({ request }) => {
+          const body = (await request.json()) as Mocks.pdp.PullRequestCapture
+          requests.push({ header: request.headers.get('authorization'), extraData: body.extraData })
+          if (requests.length <= 2) {
+            return new HttpResponse('pull queue backpressure', { status: 429, headers: { 'Retry-After': '0' } })
+          }
+          return HttpResponse.json(Mocks.pdp.createPullResponse('complete', [{ pieceCid: TEST_PIECE_CID }]))
+        })
+      )
+      const { authorization } = grants()
+
+      await waitForPullPieces(client, { ...existing, pieces, authorization, pollInterval: 10 })
+
+      assert.deepStrictEqual(
+        requests.map((r) => r.header),
+        ['FOC-Grant grant1', 'FOC-Grant grant2', 'FOC-Grant grant3']
+      )
+      assert.ok(requests.every((r) => r.extraData === TEST_EXTRA_DATA))
+    })
+
+    it('pullPieces asks for a new header when it retries after a 429', async () => {
+      const headers: (string | null)[] = []
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, ({ request }) => {
+          headers.push(request.headers.get('authorization'))
+          if (headers.length === 1) {
+            return new HttpResponse('pull queue backpressure', { status: 429, headers: { 'Retry-After': '0' } })
+          }
+          return HttpResponse.json(Mocks.pdp.createPullResponse('pending', [{ pieceCid: TEST_PIECE_CID }]))
+        })
+      )
+      const { authorization } = grants()
+
+      await pullPieces(client, { ...existing, pieces, authorization })
+
+      assert.deepStrictEqual(headers, ['FOC-Grant grant1', 'FOC-Grant grant2'])
+    })
+
+    it('sends no header without authorization', async () => {
+      const headers: (string | null)[] = []
+      server.use(
+        http.post(`${TEST_ENDPOINT}/pdp/piece/pull`, ({ request }) => {
+          headers.push(request.headers.get('authorization'))
+          return HttpResponse.json(Mocks.pdp.createPullResponse('complete', [{ pieceCid: TEST_PIECE_CID }]))
+        })
+      )
+
+      await waitForPullPieces(client, { ...existing, pieces, pollInterval: 10 })
+
+      assert.deepStrictEqual(headers, [null])
+    })
+  })
+
   describe('input index and dedupe', () => {
     const PIECE_CID_2 = 'bafkzcibdy4hapci46px57mg3znrwydsv7x7rxisg7l7ti245wxwwfmiftgmdmbqk'
     const sourceUrl = (pieceCid: string, host = 'other-sp.example.com') => `https://${host}/public/${pieceCid}`

@@ -7,6 +7,7 @@ import type { Limit } from '../utils/concurrency.ts'
 import { SIZE_CONSTANTS } from '../utils/constants.ts'
 import type { MetadataObject } from '../utils/metadata.ts'
 import {
+  type PullAuthorization,
   type PullPieceInput,
   type PullToExistingDataSetOptions,
   type PullToNewDataSetOptions,
@@ -16,6 +17,11 @@ import {
 export type PullBatchInput = {
   pieceCid: PieceCID
   sourceUrl: string
+  /**
+   * Returns the `Authorization` header for the pull request carrying this piece. Pulls with different functions go in
+   * different requests. See {@link PullAuthorization}.
+   */
+  authorization?: PullAuthorization
   metadata?: MetadataObject
   /** Called on each poll of the batched pull request, with this piece's status only. */
   onStatus?: (response: waitForPullPieces.ReturnType) => void
@@ -113,15 +119,24 @@ export function createPullBatcher(
   function flush(): void {
     clearTimeout(timer)
     timer = undefined
-    while (queue.length > 0) {
-      const batch = queue.slice(0, SIZE_CONSTANTS.PULL_BATCH_SIZE)
-      queue = queue.slice(SIZE_CONSTANTS.PULL_BATCH_SIZE)
-      // `send` settles every pull itself and never rejects.
-      void limit(() => send(batch))
+    // One request carries one `Authorization` header, so pulls are grouped by their `authorization` function.
+    const groups = new Map<PullAuthorization | undefined, QueuedPull[]>()
+    for (const queued of queue) {
+      const group = groups.get(queued.input.authorization) ?? []
+      group.push(queued)
+      groups.set(queued.input.authorization, group)
+    }
+    queue = []
+    for (const [authorization, group] of groups) {
+      for (let i = 0; i < group.length; i += SIZE_CONSTANTS.PULL_BATCH_SIZE) {
+        const batch = group.slice(i, i + SIZE_CONSTANTS.PULL_BATCH_SIZE)
+        // `send` settles every pull itself and never rejects.
+        void limit(() => send(batch, authorization))
+      }
     }
   }
 
-  async function send(batch: QueuedPull[]): Promise<void> {
+  async function send(batch: QueuedPull[], authorization: PullAuthorization | undefined): Promise<void> {
     // Pulls aborted while waiting for a `limit` slot are left out of the request.
     const pulls = batch.filter((queued) => !queued.settled)
     if (pulls.length === 0) {
@@ -162,6 +177,7 @@ export function createPullBatcher(
       await waitForPullPieces(client, {
         ...options.target(),
         pieces: pulls.map((queued) => queued.piece),
+        authorization,
         // Curio answers 400 to a request that repeats a PieceCID; the repeat shares the kept piece's status.
         dedupe: true,
         signal: controller.signal,
