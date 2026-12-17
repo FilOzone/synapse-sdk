@@ -201,9 +201,9 @@ A piece grant is a bare grant, with no claim chain: it decrypts the piece, but c
 
 ### Share link a single piece
 
-A **share link** shares one piece with someone who has no key pair, such as a person opening a link in a browser. It's a delivery for that piece, made out to a throwaway key pair created just for the link: the piece's key wrapped to it, and a claim naming it as the bearer. The throwaway private key, the **access key**, is handed over too, so whoever holds both can read the piece, like a bearer token.
+A **share link** shares one piece with someone who has no key pair, such as a person opening a link in a browser. It's made out to a throwaway key pair created just for the link. For a piece in a public data set, it's a bare piece grant: the piece's key wrapped to that key pair. For a piece in a restricted data set, it's a delivery: the wrapped key, plus a claim naming the key pair as the bearer. The throwaway private key, the **access key**, is handed over too, so whoever holds both can read the piece, like a bearer token.
 
-Because the access key is also the chain's bearer, it can fetch the piece from a restricted data set as well as decrypt it: the viewer signs a fresh request with it, as in [Fetch a gated piece](/developer-guides/encryption/access-control/#fetch-a-gated-piece). A restricted piece can't be fetched through a public gateway, so the link also carries the providers that hold it.
+For a restricted piece, the access key is also the chain's bearer, so it can fetch the piece from a restricted data set as well as decrypt it: the viewer signs a fresh request with it, as in [Fetch a gated piece](/developer-guides/encryption/access-control/#fetch-a-gated-piece). A restricted piece can't be fetched through a public gateway, so the link also carries the providers that hold it.
 
 * **Open link:** the link carries the access key, so the link alone opens the piece, like "anyone with the link".
 * **Restricted link:** the access key is sent separately, by another channel, so the link alone opens nothing.
