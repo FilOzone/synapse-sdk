@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.5](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.4...synapse-core-v0.13.5) (2026-12-17)
+
+
+### Bug Fixes
+
+* larger multi-copy deposit buffer and keep the commit error cause ([#1206](https://github.com/FilOzone/synapse-sdk/issues/1206)) ([5813dac](https://github.com/FilOzone/synapse-sdk/commit/5813dac65f583cb03d0036e6e07730aefcb67701))
+
+
+### Documentation
+
+* update streaming fetch browser support comments and docs ([#1228](https://github.com/FilOzone/synapse-sdk/issues/1228)) ([abf35d7](https://github.com/FilOzone/synapse-sdk/commit/abf35d7cccc797e1af42531e249edc0cd394dea6))
+
 ## [0.13.4](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.3...synapse-core-v0.13.4) (2026-12-16)
 
 
