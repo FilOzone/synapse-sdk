@@ -1376,7 +1376,6 @@ InvalidSignature(address expected, address actual)
     const mockPieceCidStr = 'bafkzcibcd4bdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy'
     const mockUuid = '12345678-1234-1234-1234-123456789012'
 
-    // Create valid test data (minimum 127 bytes)
     function createTestData(size: number): Uint8Array {
       return new Uint8Array(size).fill(0x42)
     }
@@ -1424,6 +1423,7 @@ InvalidSignature(address expected, address actual)
       } catch (error) {
         assert.instanceOf(error, InvalidUploadSizeError)
         assert.include(error.message, 'Invalid upload size')
+        assert.include(error.message, 'Empty data cannot be uploaded')
       }
     })
 
@@ -1602,6 +1602,64 @@ InvalidSignature(address expected, address actual)
 
       assert.strictEqual(result.pieceCid.toString(), mockPieceCidStr)
       assert.strictEqual(result.size, testData.length)
+    })
+
+    it('should reject empty Uint8Array before creating an upload session', async () => {
+      let sessionCalls = 0
+      server.use(
+        http.post('https://pdp.example.com/pdp/piece/uploads', () => {
+          sessionCalls++
+          return HttpResponse.text('Created', {
+            status: 201,
+            headers: { Location: `/pdp/piece/uploads/${mockUuid}` },
+          })
+        })
+      )
+
+      try {
+        await uploadPieceStreaming({
+          serviceURL: 'https://pdp.example.com',
+          data: new Uint8Array(0),
+        })
+        assert.fail('Should have thrown InvalidUploadSizeError')
+      } catch (error) {
+        assert.instanceOf(error, InvalidUploadSizeError)
+        assert.include(error.message, 'Empty data cannot be uploaded')
+      }
+      assert.strictEqual(sessionCalls, 0)
+    })
+
+    it('should reject out-of-range known size before creating an upload session and cancel the stream', async () => {
+      let sessionCalls = 0
+      let cancelled = false
+      const stream = new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelled = true
+        },
+      })
+      server.use(
+        http.post('https://pdp.example.com/pdp/piece/uploads', () => {
+          sessionCalls++
+          return HttpResponse.text('Created', {
+            status: 201,
+            headers: { Location: `/pdp/piece/uploads/${mockUuid}` },
+          })
+        })
+      )
+
+      try {
+        await uploadPieceStreaming({
+          serviceURL: 'https://pdp.example.com',
+          data: stream,
+          size: 0,
+        })
+        assert.fail('Should have thrown InvalidUploadSizeError')
+      } catch (error) {
+        assert.instanceOf(error, InvalidUploadSizeError)
+        assert.include(error.message, 'Empty data cannot be uploaded')
+      }
+      assert.strictEqual(sessionCalls, 0)
+      assert.isTrue(cancelled)
     })
 
     it('should upload an AsyncIterable and calculate its PieceCID', async () => {

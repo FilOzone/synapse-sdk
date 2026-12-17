@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { intro, log, outro, text } from '@clack/prompts'
+import { cancel, intro, isCancel, log, outro, text } from '@clack/prompts'
 import { type Command, command } from 'cleye'
 import { generatePrivateKey } from 'viem/accounts'
 
@@ -67,6 +67,10 @@ export const init: Command = command(
         }
       },
     })
+    if (isCancel(privateKeyInput)) {
+      cancel('Operation cancelled.')
+      return
+    }
     config.set('privateKey', privateKeyInput)
     config.delete('keystore')
     outro(`You're all set!`)

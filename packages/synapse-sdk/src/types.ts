@@ -8,7 +8,7 @@
 import type { FilecoinChain } from '@filoz/synapse-core/chains'
 import type { PieceCID } from '@filoz/synapse-core/piece'
 import type { Permission, SessionKey, SessionKeyAccount } from '@filoz/synapse-core/session-key'
-import type { Commit, PieceBatcherWait, pullPiecesApiRequest } from '@filoz/synapse-core/sp'
+import type { Commit, PieceBatcherWait, PullAuthorization, pullPiecesApiRequest } from '@filoz/synapse-core/sp'
 import type { PDPProvider } from '@filoz/synapse-core/sp-registry'
 import type { DroppedPiece, MetadataObject } from '@filoz/synapse-core/utils'
 import type { getPriceList, getUploadCosts } from '@filoz/synapse-core/warm-storage'
@@ -635,6 +635,8 @@ export interface StoreResult {
  */
 export type PullSource = string | ((pieceCid: PieceCID) => string)
 
+export type { PullAuthorization }
+
 /**
  * Options for pulling pieces from a source provider.
  *
@@ -678,6 +680,11 @@ export type PullOptions = PullBaseOptions &
 export interface PullBaseOptions {
   /** Source provider to pull from (URL or context with getPieceUrl) */
   from: PullSource
+  /**
+   * Returns the pull request's `Authorization` header, such as a FOC grant that lets the provider fetch from the
+   * source's `/download`. See {@link PullAuthorization}.
+   */
+  pullAuthorization?: PullAuthorization
   /** Optional AbortSignal */
   signal?: AbortSignal
   /** Pull progress callback */

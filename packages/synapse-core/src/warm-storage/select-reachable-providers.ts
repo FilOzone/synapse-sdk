@@ -1,7 +1,9 @@
+import { request } from 'iso-web/http'
 import type { Address, Chain, Client, Transport } from 'viem'
 import { NoEndorsedProviderError, type UnreachableProvider } from '../errors/warm-storage.ts'
 import { ping } from '../sp/ping.ts'
-import type { MetadataObject } from '../utils/metadata.ts'
+import { type MetadataObject, readModeFromMetadata } from '../utils/metadata.ts'
+import { serviceURLJoin } from '../utils/service-url.ts'
 import { fetchProviderSelectionInput } from './fetch-provider-selection-input.ts'
 import type { ResolvedLocation } from './location-types.ts'
 import { selectProviders } from './select-providers.ts'
@@ -10,7 +12,10 @@ export namespace selectReachableProviders {
   export type OptionsType = {
     /** Client wallet address (for dataset lookup) */
     address: Address
-    /** Desired metadata for dataset matching (empty object matches only empty-metadata datasets). Defaults to `{}`. */
+    /**
+     * Desired metadata for dataset matching (empty object matches only empty-metadata datasets). Defaults to `{}`.
+     * With `read: restricted`, only providers that support restricted data sets are selected.
+     */
     metadata?: MetadataObject
     /** Number of providers to select. Defaults to 1. */
     count?: number
@@ -37,6 +42,28 @@ export namespace selectReachableProviders {
 
   /** Also rejects with `signal.reason` when `signal` aborts. */
   export type ErrorType = fetchProviderSelectionInput.ErrorType | NoEndorsedProviderError
+}
+
+/**
+ * Check that a provider supports restricted data sets: Curio v1.29.5 or later. Before v1.29.4 Curio ignores `read`, so
+ * restricted uploads would be public there and pulls from `/download` would fail. v1.29.5 also accepts scope
+ * requests, so one grant can serve a whole pull batch.
+ *
+ * Remove this check once we're confident all approved providers have upgraded.
+ */
+async function assertSupportsRestricted(serviceURL: string, options: { timeout?: number; signal?: AbortSignal }) {
+  const response = await request.get(serviceURLJoin('version', serviceURL), {
+    signal: options.signal,
+    timeout: options.timeout ?? 8000,
+  })
+  if (response.error) throw response.error
+  // Curio answers like `1.29.5+mainnet+git_<commit>_<date>`.
+  const version = (await response.result.text()).trim().slice(0, 64)
+  const [major, minor, patch] = (/^(\d+)\.(\d+)\.(\d+)/.exec(version) ?? []).slice(1).map(Number)
+  if (major * 1e6 + minor * 1e3 + patch >= 1_029_005) return
+  throw new Error(
+    `Provider version ${JSON.stringify(version)} does not support restricted data sets (needs Curio v1.29.5+).`
+  )
 }
 
 type PingOutcome = { ok: true; location: ResolvedLocation } | ({ ok: false } & UnreachableProvider)
@@ -91,6 +118,7 @@ export async function selectReachableProviders(
   const { signal, timeout } = options
   const count = options.count ?? 1
   const metadata = options.metadata ?? {}
+  const restricted = readModeFromMetadata(metadata) === 'restricted'
 
   signal?.throwIfAborted()
   const input = await fetchProviderSelectionInput(client, { address: options.address })
@@ -124,6 +152,9 @@ export async function selectReachableProviders(
       const checks = candidates.map(async (location): Promise<PingOutcome> => {
         try {
           await ping(location.provider.pdp.serviceURL, { timeout, signal: batchSignal })
+          if (restricted) {
+            await assertSupportsRestricted(location.provider.pdp.serviceURL, { timeout, signal: batchSignal })
+          }
           return { ok: true, location }
         } catch (error) {
           return { ok: false, location, error }

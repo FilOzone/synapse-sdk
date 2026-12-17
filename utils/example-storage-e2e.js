@@ -22,7 +22,7 @@
 import fs from 'fs'
 import fsPromises from 'fs/promises'
 import { Readable } from 'stream'
-import { http as viemHttp } from 'viem'
+import { isAddress, isHex, http as viemHttp } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { calibration, mainnet } from '../packages/synapse-core/src/chains.ts'
 import { SIZE_CONSTANTS, Synapse } from '../packages/synapse-sdk/src/index.ts'
@@ -70,7 +70,7 @@ async function main() {
   // Check balances
   console.log('\n--- Checking Balances ---')
   const filBalance = await synapse.payments.walletBalance()
-  const usdfcBalance = await synapse.payments.walletBalance('USDFC')
+  const usdfcBalance = await synapse.payments.walletBalance({ token: 'USDFC' })
   console.log(`FIL balance: ${Number(filBalance) / 1e18} FIL`)
   console.log(`USDFC balance: ${formatUSDFC(usdfcBalance)}`)
 
@@ -122,8 +122,7 @@ async function main() {
           console.log(`  Selected SP ${provider.id} (${provider.serviceProvider})`)
         },
         onDataSetResolved: (info) => {
-          const verb = info.isExisting ? 'Using existing' : 'Creating new'
-          console.log(`  ${verb} data set: ${info.dataSetId}`)
+          console.log(`  Using existing data set: ${info.dataSetId}`)
         },
         onProgress: (bytesUploaded) => {
           if (bytesUploaded - lastReportedBytes >= PROGRESS_CHUNK_SIZE || bytesUploaded === file.length) {
@@ -177,8 +176,7 @@ async function main() {
           console.log(`  Selected SP ${provider.id} (${provider.serviceProvider})`)
         },
         onDataSetResolved: (info) => {
-          const verb = info.isExisting ? 'Using existing' : 'Creating new'
-          console.log(`  ${verb} data set: ${info.dataSetId}`)
+          console.log(`  Using existing data set: ${info.dataSetId}`)
         },
       },
     })
@@ -225,7 +223,7 @@ async function main() {
           console.log(`  Pull failed for ${failedPieces.length} piece(s)`)
         }
       } catch (error) {
-        console.log(`  Pull failed: ${error.message}`)
+        console.log(`  Pull failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
 
@@ -244,7 +242,9 @@ async function main() {
         console.log(`  Committed on SP ${context.provider.id} (tx: ${result.txHash.slice(0, 18)}...)`)
         secondaryCommits.push({ context, result })
       } catch (error) {
-        console.log(`  Commit failed on SP ${context.provider.id}: ${error.message}`)
+        console.log(
+          `  Commit failed on SP ${context.provider.id}: ${error instanceof Error ? error.message : String(error)}`
+        )
       }
     }
 
@@ -352,6 +352,13 @@ function formatUSDFC(amount) {
   return `${usdfc.toFixed(6)} USDFC`
 }
 
+function contractAddressFromEnv(name) {
+  const address = process.env[name]
+  if (!address) return undefined
+  if (!isAddress(address, { strict: false })) throw new Error(`${name} must be an EVM address`)
+  return address
+}
+
 /**
  * Resolve chain, private key, and file paths from environment and CLI args.
  *
@@ -421,10 +428,10 @@ async function resolveConfig() {
 
     chain = RPC_URL ? { ...baseChain, rpcUrls: { ...baseChain.rpcUrls, default: { http: [RPC_URL] } } } : baseChain
 
-    const WARM_STORAGE_ADDRESS = process.env.WARM_STORAGE_ADDRESS
-    const MULTICALL3_ADDRESS = process.env.MULTICALL3_ADDRESS
-    const USDFC_ADDRESS = process.env.USDFC_ADDRESS
-    const ENDORSEMENTS_ADDRESS = process.env.ENDORSEMENTS_ADDRESS
+    const WARM_STORAGE_ADDRESS = contractAddressFromEnv('WARM_STORAGE_ADDRESS')
+    const MULTICALL3_ADDRESS = contractAddressFromEnv('MULTICALL3_ADDRESS')
+    const USDFC_ADDRESS = contractAddressFromEnv('USDFC_ADDRESS')
+    const ENDORSEMENTS_ADDRESS = contractAddressFromEnv('ENDORSEMENTS_ADDRESS')
     if (WARM_STORAGE_ADDRESS || MULTICALL3_ADDRESS || USDFC_ADDRESS || ENDORSEMENTS_ADDRESS) {
       chain = {
         ...chain,
@@ -447,6 +454,7 @@ async function resolveConfig() {
     console.error('       NETWORK=devnet node utils/example-storage-e2e.js <file-path> ...')
     process.exit(1)
   }
+  if (!isHex(privateKey)) throw new Error('PRIVATE_KEY must be a 0x-prefixed hexadecimal string')
 
   return { chain, privateKey, filePaths }
 }

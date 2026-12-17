@@ -10,6 +10,7 @@ import {
 import * as Piece from '../piece/index.ts'
 import type { PieceCID } from '../piece/piece-cid.ts'
 import { RETRY_CONSTANTS, SIZE_CONSTANTS } from '../utils/constants.ts'
+import type { PieceRead } from '../utils/metadata.ts'
 import { serviceURLJoin } from '../utils/service-url.ts'
 import {
   isAsyncIterable,
@@ -47,6 +48,12 @@ export namespace uploadPieceStreaming {
     onProgress?: (bytesUploaded: number) => void
     /** The piece CID to upload. */
     pieceCid?: PieceCID
+    /**
+     * How the piece is read. A `restricted` piece is served only on `/download/{cid}`, to holders of a FOC grant. Curio
+     * refuses one that is not a CAR holding a Keysmith-labelled encryption envelope. Use the read mode of the data set
+     * it will be added to. Defaults to `public`.
+     */
+    read?: PieceRead
     /** The signal to abort the request. */
     signal?: AbortSignal
     /** The number of retries. Defaults to 2. */
@@ -107,6 +114,13 @@ export async function uploadPieceStreaming(
   // with its own error and never reaches the provider.
   const dataStream = await toReadableStream(options.data, options.signal)
 
+  const size = isUint8Array(options.data) ? options.data.length : options.size
+  if (size != null && (size < SIZE_CONSTANTS.MIN_UPLOAD_SIZE || size > SIZE_CONSTANTS.MAX_UPLOAD_SIZE)) {
+    const error = new InvalidUploadSizeError(size)
+    dataStream.cancel(error).catch(() => undefined)
+    throw error
+  }
+
   let uploadUuid: string
   try {
     uploadUuid = await createUploadSession(options)
@@ -125,8 +139,6 @@ export async function uploadPieceStreaming(
     pieceCidStream = transform
     pieceCidPromise = result
   }
-
-  const size = isUint8Array(options.data) ? options.data.length : options.size
 
   // Add size tracking and progress reporting
   let bytesUploaded = 0
@@ -178,10 +190,10 @@ export async function uploadPieceStreaming(
     : dataStream.pipeThrough(trackingStream)
 
   // Determine fetch body: stream it directly when the environment supports
-  // ReadableStream as a request body (Chrome, Node.js), otherwise drain the
-  // pipeline into a Blob first (Firefox, Safari). Draining still runs the
-  // full TransformStream chain so CommP calculation and progress tracking
-  // both execute regardless of path.
+  // ReadableStream as a request body (Chrome, Firefox 162+, Safari 27.3+,
+  // Node.js, Deno, Bun), otherwise drain the pipeline into a Blob first
+  // (older browsers). Draining still runs the full TransformStream chain so
+  // CommP calculation and progress tracking both execute regardless of path.
   let fetchBody: ReadableStream | Blob
   let fetchOptions: { duplex?: 'half'; redirect?: RequestRedirect } = {}
   // PUT /pdp/piece/uploads/{uuid}
@@ -259,8 +271,8 @@ export async function uploadPieceStreaming(
   const finalizeResponse = await request.post(serviceURLJoin(`pdp/piece/uploads/${uploadUuid}`, options.serviceURL), {
     json: {
       pieceCid: pieceCid.toString(),
-      // Curio places a public piece in open-pieces on arrival, so /public serves it before commit.
-      read: 'public',
+      // Curio serves a public piece on /public as soon as it arrives, before commit.
+      read: options.read ?? 'public',
     },
     timeout: RETRY_CONSTANTS.TIMEOUT,
     retry: {

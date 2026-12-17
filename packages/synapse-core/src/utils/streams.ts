@@ -79,26 +79,25 @@ export function isUint8Array(value: unknown): value is Uint8Array {
 
 let _supportsStreamBody: boolean | undefined
 
+type StreamingFetchEnv = {
+  Request?: typeof Request
+  Deno?: { version?: { deno?: unknown } }
+  Bun?: { version?: unknown }
+}
+
 /**
- * Detect whether the current environment supports ReadableStream as a fetch
- * request body. Firefox stringifies the stream to "[object ReadableStream]"
- * instead of consuming it, and Safari silently ignores the stream body and
- * the duplex option. This check catches both: a browser that stringifies will
- * set Content-Type to text/plain (string body), and one that ignores duplex
- * will fail the duplexAccessed gate. The try/catch handles any future browser
- * that throws on the Request constructor.
+ * Unmemoized probe for {@link supportsStreamingFetchBody}. Accepts an environment
+ * object so tests can simulate runtimes without mutating globals.
  *
- * Result is memoized after the first call.
- *
- * @see https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests
- * @see https://bugzilla.mozilla.org/show_bug.cgi?id=1387483
+ * @internal
  */
-export function supportsStreamingFetchBody(): boolean {
-  if (_supportsStreamBody !== undefined) return _supportsStreamBody
+export function detectStreamingFetchBody(env: StreamingFetchEnv = globalThis as StreamingFetchEnv): boolean {
+  const RequestCtor = env.Request
+  if (typeof RequestCtor !== 'function') return false
   try {
     let duplexAccessed = false
     // Absolute URL required: Node throws on `''` (no base URL).
-    const hasContentType = new Request('http://x', {
+    const hasContentType = new RequestCtor('http://x', {
       body: new ReadableStream(),
       method: 'POST',
       get duplex() {
@@ -106,10 +105,38 @@ export function supportsStreamingFetchBody(): boolean {
         return 'half'
       },
     } as RequestInit).headers.has('Content-Type')
-    _supportsStreamBody = duplexAccessed && !hasContentType
+    // Deno and Bun stream ReadableStream request bodies without reading the `duplex`
+    // getter during Request construction, so bypass only the duplex gate for them
+    // while keeping the Request and Content-Type checks intact.
+    const isDenoOrBun = typeof env.Deno?.version?.deno === 'string' || typeof env.Bun?.version === 'string'
+    return (duplexAccessed || isDenoOrBun) && !hasContentType
   } catch {
-    _supportsStreamBody = false
+    return false
   }
+}
+
+/**
+ * Detect whether the current environment supports ReadableStream as a fetch
+ * request body (Chrome, Firefox 162+, Safari 27.3+, Node.js, Deno, Bun).
+ * Older Firefox (< 162) stringifies the stream to "[object ReadableStream]"
+ * instead of consuming it, and older Safari (< 27.3) ignores the duplex option
+ * and throws on fetch(). This check catches both: a browser that stringifies
+ * sets Content-Type to text/plain (string body), and one that ignores duplex
+ * fails the duplexAccessed gate. Deno and Bun stream request bodies without
+ * reading the duplex getter during Request construction, so they bypass only
+ * the duplexAccessed gate while keeping the Request and Content-Type checks
+ * intact. The try/catch handles any environment that throws on the Request
+ * constructor. In browsers, streaming request bodies require HTTP/2 or HTTP/3.
+ *
+ * Result is memoized after the first call.
+ *
+ * @see https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests
+ * @see https://bugzilla.mozilla.org/show_bug.cgi?id=2089458
+ * @see https://bugs.webkit.org/show_bug.cgi?id=319891
+ */
+export function supportsStreamingFetchBody(): boolean {
+  if (_supportsStreamBody !== undefined) return _supportsStreamBody
+  _supportsStreamBody = detectStreamingFetchBody()
   return _supportsStreamBody
 }
 

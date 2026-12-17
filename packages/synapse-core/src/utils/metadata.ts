@@ -1,3 +1,5 @@
+import { ValidationError } from '../errors/base.ts'
+
 export type MetadataEntry = {
   readonly key: string
   readonly value: string
@@ -28,6 +30,29 @@ export function metadataArrayToObject(metadataArray: MetadataArray): Record<stri
     metadata[keys[i]] = values[i]
   }
   return metadata
+}
+
+/** How a piece is read: on `/public/{cid}` by anyone, or on `/download/{cid}` by holders of a FOC grant. */
+export type PieceRead = 'public' | 'restricted'
+
+/**
+ * The read mode set by a data set's `read` metadata. No `read` means public.
+ *
+ * The value is trimmed and compared case-insensitively, for compatibility with Curio, which reads it the same way.
+ *
+ * @param metadata - The data set metadata.
+ * @returns The read mode.
+ * @throws ValidationError if `read` is set to anything other than `public` or `restricted`.
+ */
+export function readModeFromMetadata(metadata?: MetadataObject): PieceRead {
+  const value = metadata?.read
+  if (value == null) return 'public'
+  const read = value.trim().toLowerCase()
+  if (read === '' || read === 'public') return 'public'
+  if (read === 'restricted') return 'restricted'
+  throw new ValidationError(
+    `Data set metadata \`read\` must be "public" or "restricted", got ${JSON.stringify(value)}.`
+  )
 }
 
 export interface MetadataDataSetInternal {

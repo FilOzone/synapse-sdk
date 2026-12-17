@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.13.4](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.3...synapse-core-v0.13.4) (2026-12-16)
+
+
+### Bug Fixes
+
+* **synapse-core:** lower MIN_UPLOAD_SIZE from 127 to 1 byte ([393a2b1](https://github.com/FilOzone/synapse-sdk/commit/393a2b12a0535a009621dfce9967f36abbae5a36)), refs [#1151](https://github.com/FilOzone/synapse-sdk/issues/1151)
+* **synapse-core:** validate known upload size before creating session ([df6ad36](https://github.com/FilOzone/synapse-sdk/commit/df6ad36f9fd0f52fc4d7f6603ba93d706c8051b2))
+
+## [0.13.3](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.2...synapse-core-v0.13.3) (2026-12-16)
+
+
+### Features
+
+* **synapse-core:** restricted data sets and pull authorization ([112b94c](https://github.com/FilOzone/synapse-sdk/commit/112b94c545129b535f28d739582602b3bce74dc8))
+
+
+### Bug Fixes
+
+* **core:** detect streaming fetch body support on Deno and Bun ([#1223](https://github.com/FilOzone/synapse-sdk/issues/1223)) ([ce09179](https://github.com/FilOzone/synapse-sdk/commit/ce0917949faee78936d785a555363baa3dcba494)), refs [#1218](https://github.com/FilOzone/synapse-sdk/issues/1218)
+
+## [0.13.2](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.1...synapse-core-v0.13.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **core:** include type-fest for published declarations ([00f7bef](https://github.com/FilOzone/synapse-sdk/commit/00f7bef312b0cd4af430d267d7f1bf5256ab9b19))
+
+
+### Chores
+
+* **core:** bump multiformats to ^14.0.8 ([e8c4b03](https://github.com/FilOzone/synapse-sdk/commit/e8c4b034d0740522b431d274b7d832360a3dbd12))
+* **core:** bump type-fest to ^6.0.3 ([53b60d8](https://github.com/FilOzone/synapse-sdk/commit/53b60d8305fb69a6913c13657899ec57df1fa73e))
+
 ## [0.13.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-core-v0.13.0...synapse-core-v0.13.1) (2026-12-11)
 
 

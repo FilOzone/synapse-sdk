@@ -10,6 +10,7 @@ export type {
   InspectedDelivery,
   PieceLabels,
   ReadRequest,
+  ReadScopeRequest,
   VerifiedClaim,
 } from './claims.ts'
 export {
@@ -27,9 +28,12 @@ export {
   pickGrant,
   READ_GRANT_TYPES,
   READ_REQUEST_TYPES,
+  READ_SCOPE_REQUEST_TYPES,
   reaches,
   rootClaim,
+  scopeAuthorizationHeader,
   signRequest,
+  signScopeRequest,
   verifyChain,
   verifyPresentation,
 } from './claims.ts'

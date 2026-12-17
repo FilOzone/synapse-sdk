@@ -13,7 +13,7 @@ import {
   type LimiterPiece,
 } from '../utils/add-pieces-fits.ts'
 import { createLimit, type Limit } from '../utils/concurrency.ts'
-import { type MetadataObject, pieceMetadataObjectToEntry } from '../utils/metadata.ts'
+import { type MetadataObject, pieceMetadataObjectToEntry, readModeFromMetadata } from '../utils/metadata.ts'
 import { randU256 } from '../utils/rand.ts'
 import { isUint8Array } from '../utils/streams.ts'
 import { getPdpDataSet } from '../warm-storage/get-pdp-data-set.ts'
@@ -180,6 +180,10 @@ export namespace createPieceBatcher {
     /** Required when `dataSet` is undefined. */
     payee?: Address
     payer?: Address
+    /**
+     * Metadata for the data set to create. Uploads use the `read` mode of `dataSet`'s metadata, or of this when
+     * `dataSet` is undefined.
+     */
     metadata?: MetadataObject
     cdn?: boolean
     /**
@@ -249,6 +253,8 @@ export function createPieceBatcher(
   const unlimited: Limit = (task) => task()
   const legacyPieceStorageIdLimit = asChain(client.chain).legacyPieceStorageIdLimit
   const datasetMetadata = options.metadata
+  // Uploads use the read mode of the data set they join, so a restricted data set never has a public copy.
+  const read = readModeFromMetadata(options.dataSet?.metadata ?? datasetMetadata)
   const cdn = options.cdn
   const payee = options.payee
   const payer = options.payer
@@ -587,6 +593,7 @@ export function createPieceBatcher(
         data,
         size,
         pieceCid: input.pieceCid,
+        read,
         onProgress: input.onProgress,
         signal: input.signal,
         waitForParked: true,

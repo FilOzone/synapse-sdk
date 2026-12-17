@@ -48,8 +48,10 @@ import {
   epochToDate,
   getPayerAddress,
   type MetadataObject,
+  type PieceRead,
   pieceMetadataObjectToEntry,
   readAllBytes,
+  readModeFromMetadata,
   timeUntilEpoch,
 } from '@filoz/synapse-core/utils'
 import {
@@ -85,7 +87,7 @@ import type {
   UploadOptions,
   UploadResult,
 } from '../types.ts'
-import { createError, SIZE_CONSTANTS, throwIfAborted } from '../utils/index.ts'
+import { createError, METADATA_KEYS, SIZE_CONSTANTS, throwIfAborted } from '../utils/index.ts'
 import { combineMetadata } from '../utils/metadata.ts'
 import type { WarmStorageService } from '../warm-storage/index.ts'
 import { type BatchedUploadResult, getPieceBatchingService } from './piece-batching.ts'
@@ -120,6 +122,7 @@ export class StorageContext {
   private _dataSetId: bigint | undefined
   private _clientDataSetId: bigint | undefined
   private readonly _dataSetMetadata: Record<string, string>
+  private readonly _read: PieceRead
 
   // Public properties from interface
   public readonly serviceProvider: Address
@@ -213,7 +216,9 @@ export class StorageContext {
       throw createError(
         'StorageContext',
         context,
-        `Data size ${sizeBytes} bytes is below minimum allowed size of ${SIZE_CONSTANTS.MIN_UPLOAD_SIZE} bytes`
+        sizeBytes === 0
+          ? 'Empty data cannot be uploaded: PDP cannot prove possession of a piece with no data'
+          : `Data size ${sizeBytes} bytes is below minimum allowed size of ${SIZE_CONSTANTS.MIN_UPLOAD_SIZE} bytes`
       )
     }
 
@@ -239,6 +244,12 @@ export class StorageContext {
     this._withCDN = options.options.withCDN ?? false
     this._warmStorageService = options.warmStorageService
     this._dataSetMetadata = options.dataSetMetadata
+    // Checked here so a bad `read` value or `withCDN` on a restricted data set fails before anything is uploaded.
+    // A `withCDN` metadata key turns CDN on as the option does, so it is refused too.
+    this._read = readModeFromMetadata(options.dataSetMetadata)
+    if (this._read === 'restricted' && (this._withCDN || METADATA_KEYS.WITH_CDN in this._dataSetMetadata)) {
+      throw createError('StorageContext', 'constructor', 'withCDN is not supported for restricted data sets')
+    }
     this._dataSetId = options.dataSetId
     this.serviceProvider = options.provider.serviceProvider
     this._pdpEndpoint = options.provider.pdp.serviceURL
@@ -594,6 +605,7 @@ export class StorageContext {
         serviceURL: this._pdpEndpoint,
         data,
         pieceCid: options?.pieceCid,
+        read: this._read,
         signal: options?.signal,
         onProgress: options?.onProgress,
         waitForParked: true,
@@ -721,16 +733,13 @@ export class StorageContext {
       extraData = options.commit.extraData
     }
 
-    const getSourceUrl = (pieceCid: PieceCID): string => {
-      if (typeof from === 'string') {
-        return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from })
-      }
-      return from(pieceCid)
-    }
-
+    // A service URL `from` serves this data set's pieces from `/download` when it is restricted.
     const pullPiecesInput = pieces.map((pieceCid) => ({
       pieceCid,
-      sourceUrl: getSourceUrl(pieceCid),
+      sourceUrl:
+        typeof from === 'string'
+          ? createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: from, read: this._read })
+          : from(pieceCid),
     }))
 
     const handleProgressResponse = onProgress
@@ -745,6 +754,7 @@ export class StorageContext {
       const sharedOptions = {
         serviceURL: this._pdpEndpoint,
         pieces: pullPiecesInput,
+        authorization: options.pullAuthorization,
         signal,
         onStatus: handleProgressResponse,
         extraData,
@@ -908,13 +918,19 @@ export class StorageContext {
   }
 
   /**
-   * Get the retrieval URL for a piece on this provider.
+   * Get the retrieval URL for a piece on this provider: `/download/{cid}` for a restricted data set, which needs a FOC
+   * grant, and `/public/{cid}` otherwise.
    *
    * Used by pull() to construct source URLs when pulling from this context
    * to another provider.
    */
   getPieceUrl(pieceCid: PieceCID): string {
-    return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: this._pdpEndpoint })
+    return createPieceUrlPDP({ cid: pieceCid.toString(), serviceURL: this._pdpEndpoint, read: this._read })
+  }
+
+  /** How pieces in this data set are read, from its `read` metadata. */
+  get read(): PieceRead {
+    return this._read
   }
 
   // ==========================================================================
@@ -936,6 +952,10 @@ export class StorageContext {
    * @returns Upload result with pieceCid, size, and a single-element copies array
    */
   async upload(data: UploadPieceStreamingData, options?: UploadOptions): Promise<UploadResult> {
+    if (data instanceof Uint8Array) {
+      StorageContext.validateRawSize({ sizeBytes: data.length, context: 'store' })
+    }
+
     const batching = getPieceBatchingService(this._synapse)
     if (batching != null) {
       let parked = false
@@ -1251,6 +1271,7 @@ export class StorageContext {
       retrievalUrl = createPieceUrlPDP({
         cid: parsedPieceCID.toString(),
         serviceURL: providerInfo.pdp.serviceURL,
+        read: this._read,
       })
     }
 

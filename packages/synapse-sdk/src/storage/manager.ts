@@ -55,6 +55,7 @@ import type {
   PieceCID,
   PrepareOptions,
   PrepareResult,
+  PullAuthorization,
   PullStatus,
   StorageContextCallbacks,
   StorageInfo,
@@ -144,6 +145,12 @@ export interface StorageManagerUploadOptions extends CreateContextsOptions {
 
   /** Custom metadata for pieces being uploaded (key-value pairs) */
   pieceMetadata?: Record<string, string>
+
+  /**
+   * Returns the `Authorization` header for each secondary's pull from the primary, such as a FOC grant for a restricted
+   * data set. Used for this upload only, including by replacement secondaries. See {@link PullAuthorization}.
+   */
+  pullAuthorization?: PullAuthorization
 }
 
 export interface StorageManagerDownloadOptions extends DownloadOptions {
@@ -276,6 +283,7 @@ export class StorageManager {
         onSuccess: options?.callbacks?.onCopyComplete,
         onFailure: options?.callbacks?.onCopyFailed,
         pieceInputs,
+        pullAuthorization: options?.pullAuthorization,
       })
       successfulSecondaries = pullResult.successful
       pullFailures = pullResult.failedAttempts
@@ -476,6 +484,7 @@ export class StorageManager {
             metadata: options?.metadata,
             pieceMetadata: options?.pieceMetadata,
             callbacks: options?.callbacks,
+            pullAuthorization: options?.pullAuthorization,
           })
           if (outcome != null) {
             secondaryOperations.push(outcome)
@@ -600,6 +609,7 @@ export class StorageManager {
       metadata?: Record<string, string>
       pieceMetadata?: Record<string, string>
       callbacks?: Partial<CombinedCallbacks>
+      pullAuthorization?: PullAuthorization
     }
   ): Promise<{ context: StorageContext; committed: Promise<BatchedCommitResult> } | undefined> {
     let context = initialSecondary
@@ -611,6 +621,7 @@ export class StorageManager {
       const task = options.batching.pull(context, {
         pieceCid,
         sourceUrl: primary.getPieceUrl(pieceCid),
+        authorization: options.pullAuthorization,
         metadata: options.pieceMetadata,
         signal: options.signal,
         onStatus: (response) => {
@@ -713,6 +724,20 @@ export class StorageManager {
         callbacks: options?.callbacks,
       }))
 
+    // Checked before anything is uploaded. A public copy would expose a restricted piece, and secondaries can only
+    // pull a restricted piece from the primary's /download only with a grant, which pullAuthorization provides.
+    const read = contexts[0]?.read
+    if (contexts.some((context) => context.read !== read)) {
+      throw createError('StorageManager', 'upload', 'All copies must have the same `read` mode')
+    }
+    if (read === 'restricted' && contexts.length > 1 && options?.pullAuthorization == null) {
+      throw createError(
+        'StorageManager',
+        'upload',
+        'Restricted uploads with more than one copy need `pullAuthorization` to give secondaries a grant'
+      )
+    }
+
     return { contexts, explicitProviders }
   }
 
@@ -737,6 +762,7 @@ export class StorageManager {
       onSuccess?: (providerId: bigint, pieceCid: PieceCID) => void
       onFailure?: (providerId: bigint, pieceCid: PieceCID, error: Error) => void
       pieceInputs?: Array<{ pieceCid: PieceCID; pieceMetadata?: Record<string, string> }>
+      pullAuthorization?: PullAuthorization
     }
   ): Promise<{
     successful: StorageContext[]
@@ -766,6 +792,7 @@ export class StorageManager {
           const pullResult = await currentSecondary.pull({
             ...(commit == null ? { pieces: pieceCids } : { commit }),
             from: (pieceCid) => primary.getPieceUrl(pieceCid),
+            pullAuthorization: options.pullAuthorization,
             signal: options.signal,
             onProgress: options.onProgress
               ? (cid, status) => safeInvoke(options.onProgress, providerId, cid, status)
