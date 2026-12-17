@@ -23,11 +23,11 @@ function fakeRequest({
 }
 
 describe('supportsStreamingFetchBody', () => {
-  it('returns true when Request reads duplex and does not set Content-Type (Chrome, Node, modern Safari)', () => {
+  it('returns true when Request reads duplex and does not set Content-Type (Chrome, Firefox 162+, Safari 27.3+, Node)', () => {
     assert.isTrue(detectStreamingFetchBody({ Request: fakeRequest({ readDuplex: true }) }))
   })
 
-  it('returns false when Request stringifies the stream to text/plain (Firefox)', () => {
+  it('returns false when Request stringifies the stream to text/plain (older Firefox)', () => {
     assert.isFalse(
       detectStreamingFetchBody({
         Request: fakeRequest({ readDuplex: false, contentType: 'text/plain;charset=UTF-8' }),

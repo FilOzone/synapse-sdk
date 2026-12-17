@@ -150,6 +150,8 @@ Upload size limits:
 
 :::note
 These limits are defined in the SDK constants (`SIZE_CONSTANTS.MIN_UPLOAD_SIZE` and `SIZE_CONSTANTS.MAX_UPLOAD_SIZE`). The maximum accounts for fr32 padding, so a 64 GiB raw payload exceeds the limit. Use a `ReadableStream` for large uploads.
+
+Streaming request bodies require Chrome, Firefox 162+, Safari 27.3+ (over HTTP/2 or HTTP/3), or a server runtime (Node.js, Deno, Bun). Older browsers fall back to buffering the entire upload into memory before sending.
 :::
 
 ### PieceCID
