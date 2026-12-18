@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.2](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.3.1...synapse-sdk-v3.3.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* larger multi-copy deposit buffer and keep the commit error cause ([#1206](https://github.com/FilOzone/synapse-sdk/issues/1206)) ([5813dac](https://github.com/FilOzone/synapse-sdk/commit/5813dac65f583cb03d0036e6e07730aefcb67701))
+
 ## [3.3.1](https://github.com/FilOzone/synapse-sdk/compare/synapse-sdk-v3.3.0...synapse-sdk-v3.3.1) (2026-12-16)
 
 
