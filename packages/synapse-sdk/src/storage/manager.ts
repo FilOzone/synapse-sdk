@@ -1189,8 +1189,8 @@ export class StorageManager {
   async createContexts(options?: CreateContextsOptions): Promise<StorageContext[]> {
     const withCDN = options?.withCDN ?? this._withCDN
     const combinedMetadata = combineMetadata(options?.metadata, { withCDN, source: this._source })
-    const canUseDefault = options == null || (options.providerIds == null && options.dataSetIds == null)
-    if (this._defaultContexts != null) {
+    const canUseDefault = !options?.providerIds?.length && !options?.dataSetIds?.length
+    if (canUseDefault && this._defaultContexts != null) {
       const expectedSize = options?.copies ?? DEFAULT_COPY_COUNT
       if (
         this._defaultContexts.length === expectedSize &&

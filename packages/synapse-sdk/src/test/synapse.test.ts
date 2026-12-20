@@ -792,6 +792,44 @@ describe('Synapse', () => {
       // should return the same contexts when invoked again
       const defaultContexts = await synapse.storage.createContexts()
       assert.isTrue(defaultContexts === contexts)
+      assert.strictEqual(await synapse.storage.createContexts({ providerIds: [], dataSetIds: [] }), contexts)
+    })
+
+    it('selects explicit dataSetIds after caching default contexts', async () => {
+      endorsedProviderIds.push(...providerIds)
+      const defaultContexts = await synapse.storage.createContexts()
+      assert.lengthOf(defaultContexts, 2)
+
+      const contexts = await synapse.storage.createContexts({ dataSetIds: [1n] })
+      assert.deepEqual(
+        contexts.map((context) => context.dataSetId),
+        [1n]
+      )
+      assert.strictEqual(await synapse.storage.createContexts(), defaultContexts)
+    })
+
+    it('selects explicit providerIds after caching default contexts', async () => {
+      endorsedProviderIds.push(...providerIds)
+      const defaultContexts = await synapse.storage.createContexts()
+      assert.lengthOf(defaultContexts, 2)
+
+      const providerId = Mocks.PROVIDERS.provider2.providerId
+      const contexts = await synapse.storage.createContexts({ providerIds: [providerId] })
+      assert.deepEqual(
+        contexts.map((context) => context.provider.id),
+        [providerId]
+      )
+    })
+
+    it('rejects conflicting IDs after caching default contexts', async () => {
+      endorsedProviderIds.push(...providerIds)
+      const defaultContexts = await synapse.storage.createContexts()
+      assert.lengthOf(defaultContexts, 2)
+
+      await rejects(
+        synapse.storage.createContexts({ dataSetIds: [1n], providerIds: [Mocks.PROVIDERS.provider1.providerId] }),
+        /Cannot specify both 'dataSetIds' and 'providerIds'/
+      )
     })
 
     it('throws when no endorsed providers are available', async () => {
