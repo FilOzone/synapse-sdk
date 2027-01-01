@@ -27,7 +27,7 @@
     "wagmi": "catalog:"
   },
   "devDependencies": {
-    "@astrojs/markdown-satteri": "0.4.10",
+    "@astrojs/markdown-satteri": "0.5.1",
     "@astrojs/starlight": "0.43.2",
     "@hugomrdias/docs": "0.2.1",
     "@shikijs/twoslash": "4.6.1",
